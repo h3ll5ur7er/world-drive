@@ -99,8 +99,13 @@ map tiles, ~1.7 km at 47°N); for each chunk:
 The car is a Rapier rigid body with a custom suspension / tyre / drivetrain
 model (`src/vehicle`) that queries one ground function for both roads and
 terrain, so what you see is what the wheels touch. Everything else — car
-model, textures, audio — is generated procedurally; the repository contains
-no binary assets.
+model, textures, audio — is generated procedurally; the only binary files in
+the repository are test fixtures.
+
+Elevation tiles are decoded by the game's own lossless-WebP decoder
+(`src/data/webpLossless.ts`) and never read back through a canvas: browsers
+with fingerprinting protection (Brave, Safari, Firefox) add ±1 noise to canvas
+read-backs, which in a height-encoded tile becomes ±256 m spikes.
 
 ## Data sources and attribution
 

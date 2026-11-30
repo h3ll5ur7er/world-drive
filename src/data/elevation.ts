@@ -8,6 +8,7 @@
  */
 import { SOURCES, fillUrl } from '../core/config';
 import { GeoFrame, tileKey } from '../core/geo';
+import { decodeWebpLossless } from './webpLossless';
 
 export interface DemTile {
   z: number;
@@ -53,15 +54,8 @@ export async function fetchDemTile(z: number, x: number, y: number, signal?: Abo
   const xx = ((x % n) + n) % n;
   const res = await fetch(fillUrl(SOURCES.elevation.url, z, xx, y), { signal });
   if (!res.ok) throw new Error(`DEM ${z}/${x}/${y}: HTTP ${res.status}`);
-  const blob = await res.blob();
-  const bmp = await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
-  const size = bmp.width;
-  const ctx = getScratch(size);
-  ctx.globalCompositeOperation = 'copy';
-  ctx.drawImage(bmp, 0, 0);
-  bmp.close();
-  const img = ctx.getImageData(0, 0, size, size);
-  const data = decodeTerrarium(img.data);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  const { size, data } = decodeDemBytes(bytes) ?? (await decodeDemViaCanvas(bytes));
   let min = Infinity;
   let max = -Infinity;
   for (let i = 0; i < data.length; i++) {
@@ -70,6 +64,64 @@ export async function fetchDemTile(z: number, x: number, y: number, signal?: Abo
     if (v > max) max = v;
   }
   return { z, x, y, size, data, min, max };
+}
+
+/**
+ * Exact decode of a lossless-WebP Terrarium tile without touching a canvas.
+ * This matters: browsers with fingerprinting protection (Brave, Safari, Firefox)
+ * add ±1 noise to canvas read-backs, which turns into ±256 m spikes in a
+ * height tile. Returns null if the bytes are not a lossless WebP.
+ */
+export function decodeDemBytes(bytes: Uint8Array): { size: number; data: Float32Array } | null {
+  const img = decodeWebpLossless(bytes);
+  if (!img || img.width !== img.height) return null;
+  const argb = img.argb;
+  const data = new Float32Array(argb.length);
+  for (let i = 0; i < argb.length; i++) {
+    const p = argb[i];
+    data[i] = ((p >>> 16) & 255) * 256 + ((p >>> 8) & 255) + (p & 255) / 256 - 32768;
+  }
+  return { size: img.width, data };
+}
+
+/**
+ * Fallback for tile formats we cannot decode ourselves (lossy WebP, PNG):
+ * browser decode + canvas read-back, followed by a repair pass for the
+ * read-back noise some browsers inject.
+ */
+async function decodeDemViaCanvas(bytes: Uint8Array): Promise<{ size: number; data: Float32Array }> {
+  const bmp = await createImageBitmap(new Blob([bytes as BlobPart]), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+  const size = bmp.width;
+  const ctx = getScratch(size);
+  ctx.globalCompositeOperation = 'copy';
+  ctx.drawImage(bmp, 0, 0);
+  bmp.close();
+  const data = decodeTerrarium(ctx.getImageData(0, 0, size, size).data);
+  despike(data, size);
+  return { size, data };
+}
+
+/**
+ * Replace isolated outliers (a pixel far from the median of its neighbours)
+ * by that median. Read-back noise of ±1 in the high byte shows up as ±256 m.
+ */
+function despike(h: Float32Array, size: number): void {
+  const nb = new Float64Array(8);
+  for (let j = 0; j < size; j++)
+    for (let i = 0; i < size; i++) {
+      let k = 0;
+      for (let dj = -1; dj <= 1; dj++)
+        for (let di = -1; di <= 1; di++) {
+          if (!di && !dj) continue;
+          const ii = i + di;
+          const jj = j + dj;
+          if (ii < 0 || jj < 0 || ii >= size || jj >= size) continue;
+          nb[k++] = h[jj * size + ii];
+        }
+      const sorted = nb.subarray(0, k).sort();
+      const med = sorted[k >> 1];
+      if (Math.abs(h[j * size + i] - med) > 120) h[j * size + i] = med;
+    }
 }
 
 /** Offsets (unit disc) for the smooth-height kernel: centre + two rings. */

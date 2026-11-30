@@ -2,7 +2,7 @@
 /**
  * Scripted play-test in headless Chromium (software WebGL).
  *
- *   node scripts/play.mjs <url> "<step>;;<step>;;…" [--w=960] [--h=540] [--timeout=180000]
+ *   node scripts/play.mjs <url> "<step>;;<step>;;…" [--w=960] [--h=540] [--timeout=180000] [--novite] [--farble]
  *
  * Steps:  wait:<ms> | shot:<file.png> | key:<Code> | down:<Code> | up:<Code> | hold:<Code>:<ms>
  *         | eval:<js expression> (result printed) | evalfile:<path to a .js file holding one expression>
@@ -38,6 +38,25 @@ const quiet = /GPU stall|\[vite\]/;
 page.on('console', (m) => !quiet.test(m.text()) && console.log(`[console.${m.type()}] ${m.text()}`));
 page.on('pageerror', (e) => ((failed = true), console.log(`[pageerror] ${e.stack || e.message}`)));
 if (flags.novite) await page.route('**/@vite/client', (r) => r.fulfill({ contentType: 'application/javascript', body: 'export const createHotContext=()=>({accept(){},dispose(){},prune(){},on(){},off(){},invalidate(){},send(){},data:{}});export const updateStyle=(id,css)=>{let s=document.querySelector(`style[data-id="${id}"]`);if(!s){s=document.createElement("style");s.dataset.id=id;document.head.appendChild(s);}s.textContent=css;};export const removeStyle=()=>{};export const injectQuery=(u)=>u;' }));
+// --farble: imitate browsers that add fingerprinting noise to canvas read-backs (Brave, Safari, Firefox):
+// flip the lowest bit of one colour channel in a random ~4 % of pixels.
+if (flags.farble) {
+  await page.addInitScript(() => {
+    for (const proto of [OffscreenCanvasRenderingContext2D.prototype, CanvasRenderingContext2D.prototype]) {
+      const orig = proto.getImageData;
+      proto.getImageData = function (...a) {
+        const img = orig.apply(this, a);
+        const d = img.data;
+        let seed = 12345;
+        for (let i = 0; i < d.length; i += 4) {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          if (seed % 25 === 0) d[i + ((seed >>> 8) % 3)] ^= 1;
+        }
+        return img;
+      };
+    }
+  });
+}
 await page.goto(url, { waitUntil: 'load', timeout });
 for (const step of script.split(';;').map((s) => s.trim()).filter(Boolean)) {
   const i = step.indexOf(':');
