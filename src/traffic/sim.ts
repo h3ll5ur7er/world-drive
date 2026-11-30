@@ -994,8 +994,11 @@ export class TrafficSim {
     // their arrival time at the conflict point, assuming they accelerate
     const ea = isPlayer ? 2.5 : e.car!.aMax;
     const tIn = dIn <= 0 ? 0 : (Math.sqrt(ev * ev + 2 * ea * dIn) - ev) / ea;
-    if (e.committed) return dIn <= 0 || tIn < tOut + 1;
-    if (!this.yields(c, p, e)) return false;
+    const yields = this.yields(c, p, e);
+    // a committed car we must give way to is always waited for; one that should give way
+    // to us but has gone anyway only if it reaches the conflict point before we clear it
+    if (e.committed) return dIn <= 0 || yields || tIn < tOut + 1;
+    if (!yields) return false;
     if (e.eta === Infinity) return false; // queued behind a waiting car
     // impatience: after a long wait drivers accept shorter (still safe) gaps
     const gapT = c.wait > 8 ? Math.max(1.0, GAP_T - (c.wait - 8) * 0.1) : GAP_T;

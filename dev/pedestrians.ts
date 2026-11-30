@@ -161,6 +161,8 @@ function runTown() {
   tert.sort((a, b) => a.x[0] - b.x[0]);
   const player = new CarBox(actors, 'player', 0xb02a2a, graph, rng);
   player.route = tert;
+  player.e = tert[0];
+  player.dir = 1;
   player.v0 = num('v', 8);
   player.s = num('px', 40);
   const cars: CarBox[] = [];
