@@ -175,15 +175,44 @@ async function main() {
   if (P.get('walk')) {
     const [x0, z0, x1, z1] = P.get('walk')!.split(',').map(Number);
     const hit = makeGroundHit();
-    const bt = built[0];
+    const bt = built.find((b) => x0 >= b.vc.bounds.minX && x0 < b.vc.bounds.maxX && z0 >= b.vc.bounds.minZ && z0 < b.vc.bounds.maxZ) ?? built[0];
     let prev = NaN;
     const q = (bt.rc as any).queries;
-    for (let t = 0; t <= 1.0001; t += 0.05) {
+    const nst = Number(P.get('wn') ?? 20);
+    for (let t = 0; t <= 1.0001; t += 1 / nst) {
       const x = x0 + (x1 - x0) * t, z = z0 + (z1 - z0) * t;
       const ok = bt.rc.sample(x, z, hit, prev === prev ? prev + 0.4 : undefined);
       const items = q.debugAt(x, z).map((d: any) => `${d[1]}:${d[2].toFixed(2)}`).join(' ');
       log(`walk ${x.toFixed(2)},${z.toFixed(2)} -> ${ok ? hit.height.toFixed(3) : '-'} | ${items}`);
       if (ok) prev = hit.height;
+    }
+  }
+  if (P.get('nodes')) {
+    // edge-end heights at shared nodes (e.h) and sample() along each incident edge's first metres
+    for (const bt of built) {
+      const net = bt.net;
+      let n = 0, bad = 0, worst: string[] = [];
+      const list: [number, string][] = [];
+      net.nodes.forEach((nd, nid) => {
+        if (nd.clip) return;
+        const hs: number[] = [];
+        const lab: string[] = [];
+        for (const r of nd.ends) {
+          const e = net.edges[r >> 1];
+          if (e.hidden || e.n < 2) continue;
+          const h = r & 1 ? e.h[e.n - 1] : e.h[0];
+          hs.push(h);
+          lab.push(`#${e.id}${e.chain ? '/' + e.chain : ''}:${e.style.key.split(':')[0]}:${h.toFixed(2)}${(r & 1 ? e.b1 : e.b0) ? 'B' : ''} L${e.len.toFixed(0)}`);
+        }
+        if (hs.length < 2) return;
+        n++;
+        const d = Math.max(...hs) - Math.min(...hs);
+        if (d > 0.01) { bad++; list.push([d, `node ${nid} (${nd.x.toFixed(0)},${nd.z.toFixed(0)}) Δ${d.toFixed(2)}: ${lab.join(' ')}`]); }
+      });
+      list.sort((a, b) => b[0] - a[0]);
+      log(`CHECK node-agreement ${bt.vc.tx}/${bt.vc.ty}: ${n} nodes with ≥ 2 ends, ${bad} disagree by > 1 cm; ${list.filter((l) => l[0] > 0.06).length} by > 6 cm`);
+      for (const l of list.slice(0, Number(P.get('nodes')))) log('   ' + l[1]);
+      void worst;
     }
   }
   if (P.get('scan')) wheelScan(built);

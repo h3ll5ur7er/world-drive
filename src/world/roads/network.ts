@@ -165,6 +165,9 @@ export class RoadNet {
     t.push(performance.now());
     this.chains();
     this.companions();
+    this.contacts();
+    this.agreeNodes();
+    this.syncSegHeights();
     t.push(performance.now());
     this.junctions();
     this.crossSlopes();
@@ -613,7 +616,10 @@ export class RoadNet {
   private chains(): void {
     const nodes = this.nodes, edges = this.edges, hf = this.hf;
     const chainEdges = edges.filter((e) => e.chain && !e.hidden);
-    if (!chainEdges.length) return;
+    if (!chainEdges.length) {
+      this.separate();
+      return;
+    }
     // graph vertices: network node ids, plus virtual ids for border crossings
     type Stop = { v: number; s: number };
     const anchorH = new Map<number, number>();
@@ -1227,6 +1233,124 @@ export class RoadNet {
           if (v > of[i]) of[i] = v;
         }
       }
+    }
+  }
+
+  /** importance for surface ownership: bridges / tunnels / piers, then car roads, paths, rail; then priority */
+  private surfRank(e: Edge): number {
+    const car = e.style.kind === 'road' && e.style.drivable;
+    return (e.chain ? 1000 : 0) + (car ? 100 : e.style.kind === 'rail' ? 0 : 50) + e.style.prio;
+  }
+
+  /**
+   * Ribbons overlapping in plan (one's centreline inside the other's ribbon) whose surfaces are
+   * less than SEP_MIN apart vertically are one driving surface: the less important one follows
+   * the more important one through the overlap and ramps back out (≤ 8 % cars, ≤ 20 % others,
+   * across nodes). Covers what the centreline-crossing pass in separate() cannot see: parallel /
+   * merging carriageways, side-by-side ribbons, paths on a road, approaches next to portals and
+   * decks. Surfaces SEP_MIN or more apart are separate levels and left alone.
+   */
+  private contacts(): void {
+    const SEP_MIN = 2.2;
+    const edges = this.edges, grid = this.grid;
+    type C = { a: Edge; b: Edge; sa: number; sb: number; g: number };
+    const best = new Map<number, C>();
+    const ne = edges.length;
+    for (const e of edges) {
+      if (e.hidden || e.n < 2 || e.chain === 'pier') continue;
+      const hw = e.style.hw;
+      for (let i = 0; i < e.n; i++) {
+        const x = e.x[i], z = e.z[i];
+        const r = hw + 8;
+        grid.forBox(x - r, z - r, x + r, z + r, (k) => {
+          const f = edges[this.sEdge[k]];
+          if (f === e || f.hidden || f.chain === 'pier') return;
+          const lim = hw + f.style.hw;
+          const L = this.slen[k];
+          let t = L > 0 ? ((x - this.sx0[k]) * this.sdx[k] + (z - this.sz0[k]) * this.sdz[k]) / L : 0;
+          t = t < 0 ? 0 : t > 1 ? 1 : t;
+          const px = this.sx0[k] + (this.sx1[k] - this.sx0[k]) * t - x, pz = this.sz0[k] + (this.sz1[k] - this.sz0[k]) * t - z;
+          if (px * px + pz * pz > lim * lim) return;
+          const g = Math.abs(this.sh0[k] + (this.sh1[k] - this.sh0[k]) * t - e.h[i]);
+          if (g < 0.03 || g >= SEP_MIN) return;
+          // one contact per (pair, 40 m stretch of the lower-id edge), the worst one
+          const lo = e.id < f.id ? e : f;
+          const sLo = lo === e ? e.s[i] : this.ss0[k] + t * L;
+          const key = (Math.min(e.id, f.id) * ne + Math.max(e.id, f.id)) * 4096 + Math.floor(sLo / 40);
+          const c = best.get(key);
+          if (!c || g > c.g) best.set(key, { a: e, b: f, sa: e.s[i], sb: this.ss0[k] + t * L, g });
+        });
+      }
+    }
+    if (!best.size) return;
+    const list = [...best.values()];
+    const rk = (e: Edge) => this.surfRank(e);
+    list.sort((p, q) => Math.max(rk(q.a), rk(q.b)) - Math.max(rk(p.a), rk(p.b)) || Math.min(rk(q.a), rk(q.b)) - Math.min(rk(p.a), rk(p.b)) || q.g - p.g || p.a.id - q.a.id);
+    const arr = (m: Map<Edge, Float64Array>, e: Edge) => {
+      let a = m.get(e);
+      if (!a) m.set(e, (a = new Float64Array(e.n)));
+      return a;
+    };
+    const tmp = { x: 0, z: 0, h: 0, i: 0 };
+    const isCar = (e: Edge) => e.style.kind === 'road' && e.style.drivable;
+    for (const c of list) {
+      const minor = rk(c.a) !== rk(c.b) ? (rk(c.a) < rk(c.b) ? c.a : c.b) : c.a.id < c.b.id ? c.b : c.a;
+      const dom = minor === c.a ? c.b : c.a;
+      if (minor.chain === 'bridge' && dom.chain !== 'bridge') continue; // decks are never pulled down
+      const sm = minor === c.a ? c.sa : c.sb, sd = minor === c.a ? c.sb : c.sa;
+      this.pointAt(minor, sm, tmp);
+      const hm = tmp.h;
+      this.pointAt(dom, sd, tmp);
+      const g = Math.abs(tmp.h - hm);
+      if (g < 0.03 || g >= SEP_MIN) continue;
+      const cr = new Map<Edge, Float64Array>(), dp = new Map<Edge, Float64Array>();
+      this.adopt(minor, sm, dom, sd, isCar(minor) ? 0.08 : 0.2, arr, cr, dp);
+      for (const [e, o] of cr) { for (let i = 0; i < e.n; i++) e.h[i] += o[i]; this.syncEdge(e); }
+      for (const [e, o] of dp) { for (let i = 0; i < e.n; i++) e.h[i] -= o[i]; this.syncEdge(e); }
+    }
+  }
+
+  /**
+   * Final guarantee: every edge meeting at a node has exactly the same height there. One height
+   * per node (its master end: bridge / tunnel / pier first, then car roads, then priority); every
+   * other edge gets a correction equal to its mismatch at the node, fading out smoothly along the
+   * edge over max(12 m, 1.5·|mismatch| / 8 %) (clipped to the edge length, so a short edge between
+   * two corrected nodes is carried by both ends' corrections and meets both exactly).
+   */
+  agreeNodes(): void {
+    const nodes = this.nodes, edges = this.edges;
+    const H = new Float64Array(nodes.length).fill(NaN);
+    for (let nid = 0; nid < nodes.length; nid++) {
+      const nd = nodes[nid];
+      if (nd.clip) continue;
+      let bestR = -Infinity, h = NaN, cnt = 0;
+      for (const r of nd.ends) {
+        const e = edges[r >> 1];
+        if (e.hidden || e.n < 2) continue;
+        cnt++;
+        const rr = this.surfRank(e) * 1000 + e.style.hw - (r >> 1) * 1e-6;
+        if (rr > bestR) { bestR = rr; h = r & 1 ? e.h[e.n - 1] : e.h[0]; }
+      }
+      if (cnt >= 2) H[nid] = h;
+    }
+    for (const e of edges) {
+      if (e.hidden || e.n < 2) continue;
+      const d0 = H[e.n0] === H[e.n0] ? H[e.n0] - e.h[0] : 0;
+      const d1 = H[e.n1] === H[e.n1] ? H[e.n1] - e.h[e.n - 1] : 0;
+      if (Math.abs(d0) < 1e-9 && Math.abs(d1) < 1e-9) continue;
+      const g = e.style.kind === 'road' && e.style.drivable ? 0.08 : 0.2;
+      const R0 = Math.min(e.len, Math.max(12, (1.5 * Math.abs(d0)) / g));
+      const R1 = Math.min(e.len, Math.max(12, (1.5 * Math.abs(d1)) / g));
+      for (let i = 0; i < e.n; i++) {
+        const s = e.s[i];
+        let c = 0;
+        if (d0 !== 0 && s < R0) { const t = 1 - s / R0; c += d0 * t * t * (3 - 2 * t); }
+        if (d1 !== 0 && e.len - s < R1) { const t = 1 - (e.len - s) / R1; c += d1 * t * t * (3 - 2 * t); }
+        e.h[i] += c;
+      }
+      // exact ends (float noise)
+      if (H[e.n0] === H[e.n0]) e.h[0] = H[e.n0];
+      if (H[e.n1] === H[e.n1]) e.h[e.n - 1] = H[e.n1];
     }
   }
 
