@@ -111,6 +111,10 @@ export class SimCar {
   tx = 0;
   tz = -1;
   heading = 0;
+  /** render pose: body origin height and pitch / roll (set by the owner; defaults to the path) */
+  ry = 0;
+  pitch = 0;
+  roll = 0;
   // perception (refreshed when the car thinks, then dead-reckoned)
   /** gap from the front bumper to the nearest obstacle on the path, m */
   gap = Infinity;
@@ -141,6 +145,8 @@ export class SimCar {
   stuck = 0;
   /** > 0 while stopped after a collision with the player, s */
   hit = 0;
+  /** touching the player (one toast per incident) */
+  contact = false;
   /** metres still to back up (making room for a vehicle stuck in a junction) */
   backUp = 0;
   reversing = false;
@@ -327,6 +333,7 @@ export class TrafficSim {
     c.prevActive = false;
     c.stuck = 0;
     c.hit = 0;
+    c.contact = false;
     c.backUp = 0;
     c.reversing = false;
     c.indicator = 0;
@@ -1277,6 +1284,7 @@ export class TrafficSim {
     c.tx = P.tx;
     c.tz = P.tz;
     c.heading = Math.atan2(P.tx, -P.tz);
+    c.ry = P.y;
     const a = c.actor;
     a.x = P.x;
     a.y = P.y;
