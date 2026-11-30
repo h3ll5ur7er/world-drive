@@ -4,7 +4,7 @@ const edge = (x: number) => { const a = Math.abs(x); return a < 3.5 ? 0 : a > 3.
 test('trace', async () => {
   const R = await initRapier();
   const tuning: any = JSON.parse(process.env.TU ?? '{}');
-  for (const [ang, kmh, up] of [[45, 30, true]] as const) {
+  for (const [ang, kmh, up] of [[20, 30, true]] as const) {
   const a = ang * Math.PI / 180, heading = up ? -a : a, x0 = up ? 3.6 + 4 * Math.sin(a) + 2 : 0;
   const s = new Sim(R, new FnGround((x) => edge(x)), { mode: 'automatic', x: x0, heading, tuning });
   s.input.brake = 1; s.run(0.3); s.input.brake = 0; s.input.gearSelect = 0; s.run(0.1);

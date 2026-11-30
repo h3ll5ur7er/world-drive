@@ -57,6 +57,8 @@ export class RoadQueries {
   private readonly dS0 = new Float64Array(48);
   /** tolerance on caps from ribbons other than the vertex owner (trade-off poke ↔ edge step) */
   capTol = 0;
+  /** scale of the sag slack (diagnostics) */
+  slackK = (globalThis as any).__roadSlackK ?? 1;
   /** diagnostics: when set, deform() appends its candidates here */
   debug: [string, number, number, number][] | null = null;
 
@@ -130,7 +132,7 @@ export class RoadQueries {
           if (l0 < 1e-6 || l1 < 1e-6) continue;
           const kap = ((hb[i + 1] - hb[i]) / l1 - (hb[i] - hb[i - 1]) / l0) / ((l0 + l1) / 2);
           if (kap <= 0) continue;
-          const sl = Math.min(0.3, (kap * chord * chord) / 8);
+          const sl = Math.min(0.3, (kap * chord * chord) / 8) * this.slackK;
           for (let j = i; j >= 0 && e.s[i] - e.s[j] <= chord; j--) if (sl > slack[j]) slack[j] = sl;
           for (let j = i + 1; j < n && e.s[j] - e.s[i] <= chord; j++) if (sl > slack[j]) slack[j] = sl;
         }

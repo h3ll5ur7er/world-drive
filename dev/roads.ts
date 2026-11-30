@@ -19,6 +19,7 @@ const TERRAIN_RES: Record<Quality, number> = { low: 128, medium: 256, high: 384 
 interface Built { vc: VectorChunk; rc: RoadChunk; net: RoadNet; N: number; size: number; hb: Float32Array; mesh: THREE.Mesh }
 
 async function main() {
+  if (P.get('slack')) (globalThis as any).__roadSlackK = Number(P.get('slack'));
   const frame = new GeoFrame(DEFAULT_START.lat, DEFAULT_START.lon);
   const elev = new ElevationSource(frame);
   const vec = new VectorTileSource(frame);
