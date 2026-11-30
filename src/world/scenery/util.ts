@@ -329,11 +329,15 @@ export function rasterizePolyline(grid: GridSpec, mask: Uint8Array, pts: Float32
  * Chamfer (3-4) distance transform: distance in metres from each cell to the
  * nearest cell where `isSource` is true, capped at `cap`.
  */
-export function distanceField(grid: GridSpec, isSource: (k: number) => boolean, cap: number): Float32Array {
+export function distanceField(grid: GridSpec, isSource: ((k: number) => boolean) | { mask: Uint8Array; value: number }, cap: number): Float32Array {
   const { nx, nz, cell } = grid;
   const n = nx * nz;
   const d = new Float32Array(n);
-  for (let k = 0; k < n; k++) d[k] = isSource(k) ? 0 : cap;
+  if (typeof isSource === 'function') for (let k = 0; k < n; k++) d[k] = isSource(k) ? 0 : cap;
+  else {
+    const { mask, value } = isSource;
+    for (let k = 0; k < n; k++) d[k] = mask[k] === value ? 0 : cap;
+  }
   const a = cell;
   const b = cell * Math.SQRT2;
   for (let j = 0; j < nz; j++) {

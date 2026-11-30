@@ -81,6 +81,7 @@ export function focusables(root: HTMLElement): HTMLElement[] {
   );
   const out: HTMLElement[] = [];
   list.forEach((e) => {
+    if (e instanceof HTMLInputElement && e.type === 'radio' && !e.checked) return;
     if (e.offsetParent !== null || e === document.activeElement) out.push(e);
   });
   return out;

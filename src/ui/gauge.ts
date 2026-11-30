@@ -118,9 +118,9 @@ export class Gauge {
       c.lineTo(Math.cos(a) * tickOuter, Math.sin(a) * tickOuter);
       c.stroke();
       if (major) {
-        const lr = r * 0.66;
+        const lr = r * 0.69;
         c.fillStyle = red ? '#ff8a80' : 'rgba(255,255,255,0.78)';
-        c.font = `600 ${Math.round(r * 0.13)}px ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+        c.font = `600 ${Math.round(r * 0.12)}px ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
         c.textAlign = 'center';
         c.textBaseline = 'middle';
         c.fillText(String(Math.round(v / o.labelDiv)), Math.cos(a) * lr, Math.sin(a) * lr);

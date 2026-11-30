@@ -39,6 +39,7 @@ export interface WaterStats {
   triangles: number;
   waterCells: number;
   polygons: number;
+  timings?: Record<string, number>;
 }
 
 export function buildWater(vc: VectorChunk, elevation: ElevationSource, opts: { quality: Quality }): WaterChunk & { stats: WaterStats } {
@@ -64,6 +65,13 @@ export function buildWater(vc: VectorChunk, elevation: ElevationSource, opts: { 
     };
   }
 
+  const tm: Record<string, number> = {};
+  let tl = performance.now();
+  const lap = (k: string) => {
+    const n2 = performance.now();
+    tm[k] = n2 - tl;
+    tl = n2;
+  };
   // ── mask + carve ──
   const grid = new GridSpec(b.minX - MARGIN, b.minZ - MARGIN, b.maxX + MARGIN, b.maxZ + MARGIN, MASK_CELL);
   const n = grid.nx * grid.nz;
@@ -72,12 +80,14 @@ export function buildWater(vc: VectorChunk, elevation: ElevationSource, opts: { 
   let waterCells = 0;
   for (let k = 0; k < n; k++) waterCells += mask[k];
 
-  const dist = distanceField(grid, (k) => mask[k] === 0, CARVE_RAMP);
+  lap('raster');
+  const dist = distanceField(grid, { mask, value: 0 }, CARVE_RAMP);
   const carve = new Float32Array(n);
   for (let k = 0; k < n; k++) {
     if (mask[k]) carve[k] = CARVE_MIN + (CARVE_MAX - CARVE_MIN) * Math.min(1, (dist[k] - MASK_CELL) / (CARVE_RAMP - MASK_CELL));
   }
 
+  lap('carve');
   // ── level grid (nodes at multiples of LEVEL_CELL) ──
   const lx0 = Math.floor((b.minX - MARGIN) / LEVEL_CELL) * LEVEL_CELL;
   const lz0 = Math.floor((b.minZ - MARGIN) / LEVEL_CELL) * LEVEL_CELL;
@@ -106,6 +116,7 @@ export function buildWater(vc: VectorChunk, elevation: ElevationSource, opts: { 
         if (h === h) lv[j * lnx + i] = h;
       }
     }
+  lap('levelSample');
   // erosion (min filter, radius R nodes) over wet nodes: removes the bank rise of rivers
   const R = 2;
   const tmp = new Float32Array(ln);
@@ -182,6 +193,7 @@ export function buildWater(vc: VectorChunk, elevation: ElevationSource, opts: { 
       }
   }
 
+  lap('levelFilter');
   /** bilinear level; falls back to the raw DEM when no node is defined */
   const levelRaw = (x: number, z: number): number => {
     const fx = (x - lx0) / LEVEL_CELL;
@@ -311,6 +323,7 @@ export function buildWater(vc: VectorChunk, elevation: ElevationSource, opts: { 
     }
   }
 
+  lap('mesh');
   let triangles = 0;
   if (pos.length > 0) {
     const geo = new THREE.BufferGeometry();
@@ -337,7 +350,7 @@ export function buildWater(vc: VectorChunk, elevation: ElevationSource, opts: { 
       for (const c of group.children) (c as THREE.Mesh).geometry?.dispose();
       group.clear();
     },
-    stats: { ms: performance.now() - t0, triangles, waterCells, polygons: polys.length },
+    stats: { ms: performance.now() - t0, triangles, waterCells, polygons: polys.length, timings: tm },
   };
 }
 
@@ -347,12 +360,12 @@ let waterMaterial: THREE.ShaderMaterial | null = null;
 let waterNormalTex: THREE.DataTexture | null = null;
 
 /** Tileable procedural ripple normal map (sum of integer-frequency waves). */
-function makeRippleNormals(size = 256): THREE.DataTexture {
+function makeRippleNormals(size = 128): THREE.DataTexture {
   const h = new Float32Array(size * size);
   const waves: [number, number, number, number][] = [];
   let seed = 1234567;
   const rnd = () => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) / 4294967296);
-  for (let w = 0; w < 28; w++) {
+  for (let w = 0; w < 18; w++) {
     const f = 1 + Math.floor(rnd() * (w < 10 ? 4 : 11));
     const a = rnd() * Math.PI * 2;
     const kx = Math.round(Math.cos(a) * f);

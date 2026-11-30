@@ -104,11 +104,27 @@ export class Uploader {
     dst.painted = true;
   }
 
+  /** Immediately execute every queued copy into `dst` (e.g. before reading it back on the GPU). */
+  flushInto(dst: StorageTexture): void {
+    const mine: Upload[] = [];
+    let w = 0;
+    for (let r = 0; r < this.q.length; r++) {
+      const u = this.q[r];
+      if (u.dst === dst) mine.push(u);
+      else this.q[w++] = u;
+    }
+    this.q.length = w;
+    this.run(mine);
+  }
+
   /** Execute up to `budget` queued copies (call once per frame). */
   flush(budget: number): void {
     const n = Math.min(budget, this.q.length);
     if (!n) return;
-    const batch = this.q.splice(0, n);
+    this.run(this.q.splice(0, n));
+  }
+
+  private run(batch: Upload[]): void {
     for (let i = 0; i < batch.length; i++) {
       const u = batch[i];
       // regenerate mips only on the last copy into each texture in this batch

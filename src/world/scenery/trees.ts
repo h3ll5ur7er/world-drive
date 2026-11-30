@@ -74,11 +74,11 @@ const TRUNK: [number, number, number] = [0.3, 0.2, 0.13];
 function makeSpecies(): THREE.BufferGeometry[] {
   const lin = (hex: number) => new THREE.Color(hex);
   // conifer: unit height
-  const cTrunk = new THREE.CylinderGeometry(0.022, 0.032, 0.3, 5, 1, true).translate(0, 0.15, 0);
+  const cTrunk = new THREE.CylinderGeometry(0.022, 0.032, 0.3, 4, 1, true).translate(0, 0.15, 0);
   const cones = [
-    new THREE.ConeGeometry(0.23, 0.5, 7, 1, false).translate(0, 0.12 + 0.25, 0),
-    new THREE.ConeGeometry(0.175, 0.42, 7, 1, false).translate(0, 0.38 + 0.21, 0).rotateY(0.45),
-    new THREE.ConeGeometry(0.115, 0.36, 6, 1, false).translate(0, 0.64 + 0.18, 0).rotateY(0.9),
+    new THREE.ConeGeometry(0.23, 0.5, 7, 1, true).translate(0, 0.12 + 0.25, 0),
+    new THREE.ConeGeometry(0.175, 0.42, 6, 1, true).translate(0, 0.38 + 0.21, 0).rotateY(0.45),
+    new THREE.ConeGeometry(0.115, 0.36, 5, 1, true).translate(0, 0.64 + 0.18, 0).rotateY(0.9),
   ];
   const needle = lin(0x2a4a24);
   const conifer = mergeGeometries([
@@ -92,7 +92,7 @@ function makeSpecies(): THREE.BufferGeometry[] {
   ])!;
 
   // broadleaf: unit height, two jittered blobs
-  const bTrunk = new THREE.CylinderGeometry(0.025, 0.04, 0.5, 5, 1, true).translate(0, 0.25, 0);
+  const bTrunk = new THREE.CylinderGeometry(0.025, 0.04, 0.5, 4, 1, true).translate(0, 0.25, 0);
   const leaf = lin(0x4a6e2c);
   const blob = (r: number, x: number, y: number, z: number, sy: number, seed: number) => {
     const g = new THREE.IcosahedronGeometry(r, 0);
@@ -105,13 +105,12 @@ function makeSpecies(): THREE.BufferGeometry[] {
   };
   const broadleaf = mergeGeometries([
     colorize(bTrunk, () => TRUNK),
-    blob(0.3, 0.02, 0.62, 0, 0.85, 3),
-    blob(0.22, -0.12, 0.8, 0.08, 0.9, 11),
-    blob(0.2, 0.14, 0.75, -0.1, 0.9, 23),
+    blob(0.32, 0.03, 0.62, 0, 0.82, 3),
+    blob(0.24, -0.1, 0.8, 0.06, 0.9, 11),
   ])!;
 
   // poplar: narrow
-  const pTrunk = new THREE.CylinderGeometry(0.018, 0.028, 0.3, 5, 1, true).translate(0, 0.15, 0);
+  const pTrunk = new THREE.CylinderGeometry(0.018, 0.028, 0.3, 4, 1, true).translate(0, 0.15, 0);
   const pleaf = lin(0x4f7330);
   const pg = new THREE.IcosahedronGeometry(0.5, 0);
   jitter(pg, 0.12, 41);
@@ -196,7 +195,7 @@ export async function buildTrees(
     if (!DRIVABLE.has(r.cls) || r.brunnel === 'tunnel') continue;
     rasterizePolyline(vg, roadMask, r.points, Math.max(2.5, ROAD_HW[r.cls] ?? 3), 1);
   }
-  const roadDist = distanceField(vg, (k) => roadMask[k] === 1, 400);
+  const roadDist = distanceField(vg, { mask: roadMask, value: 1 }, 400);
   if (slicer.due()) await slicer.yield();
 
   const roadDistAt = (x: number, z: number): number => {

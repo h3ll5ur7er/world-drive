@@ -286,7 +286,8 @@ export class LocationPicker {
     this.abort = ac;
     lastGeocode = performance.now();
     try {
-      const url = SOURCES.geocoder.url.replace('{q}', encodeURIComponent(q));
+      const langs = (navigator.languages?.length ? navigator.languages : [navigator.language || 'en']).slice(0, 3).join(',');
+      const url = SOURCES.geocoder.url.replace('{q}', encodeURIComponent(q)) + '&accept-language=' + encodeURIComponent(langs || 'en');
       const res = await fetch(url, { signal: ac.signal, headers: { Accept: 'application/json' } });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const hits = (await res.json()) as NominatimHit[];

@@ -128,6 +128,8 @@ export interface VehicleTuning {
   brakeTorqueRear: number;
   handbrakeTorque: number;
   absEnabled: boolean;
+  /** trims throttle when a driven wheel spins (all transmission modes) */
+  tractionControl: boolean;
 
   // ── aero ──
   dragArea: number;
@@ -211,9 +213,9 @@ export function makeTuning(spec: CarSpec, o: Partial<VehicleTuning> = {}): Vehic
     engineDragB: 0.0048,
     engineBreakaway: 75,
     stallRpm: 450,
-    idleMaxThrottle: 0.22,
-    idleKp: 0.004,
-    idleKi: 0.006,
+    idleMaxThrottle: 0.5,
+    idleKp: 0.0012,
+    idleKi: 0.003,
     starterTorque: 70,
     revLimitRpm: spec.redlineRpm + 150,
     clutchMaxTorque: 360,
@@ -232,6 +234,7 @@ export function makeTuning(spec: CarSpec, o: Partial<VehicleTuning> = {}): Vehic
     brakeTorqueRear: 950,
     handbrakeTorque: 2200,
     absEnabled: true,
+    tractionControl: true,
     dragArea: 0.32 * 2.2,
     airDensity: 1.225,
     steerRateLow: 2.6,

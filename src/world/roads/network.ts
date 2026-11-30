@@ -1,0 +1,804 @@
+/**
+ * Road network preprocessing for one chunk:
+ *   features → ways → split at shared vertices → edges (merged through
+ *   degree-2 nodes) → rounded + resampled centrelines → height profile
+ *   (smoothed DEM, bridge/tunnel/pier chains, junction blends).
+ *
+ * Everything that influences heights is a function of position / local
+ * geometry only, so the same road built by two neighbouring chunks (which
+ * both see it inside their ~26 m buffer) gets the same heights.
+ */
+import type { Bounds2 } from '../../core/geo';
+import type { Brunnel, Quality, RoadFeature, VectorChunk } from '../../core/types';
+import type { ElevationSource } from '../../data/elevation';
+import { styleFor, type RoadStyle } from './classes';
+import type { HeightField } from './heightField';
+
+export type ChainType = 'bridge' | 'tunnel' | 'pier' | null;
+
+export interface Blend {
+  /** along-distance from the node at which the branch leaves the master road's footprint */
+  dExit: number;
+  /** height offset applied to the branch near the node (faded out over `fade`) */
+  delta: number;
+  fade: number;
+  /** along-distance beyond which the blend has no effect */
+  reach: number;
+  /** global segment ids of the master road near the node */
+  master: Int32Array;
+}
+
+export interface Edge {
+  id: number;
+  style: RoadStyle;
+  brunnel: Brunnel;
+  chain: ChainType;
+  oneway: 0 | 1;
+  name: string;
+  layer: number;
+  pts: number[];
+  n0: number;
+  n1: number;
+  // samples
+  n: number;
+  x: Float64Array;
+  z: Float64Array;
+  s: Float64Array;
+  h: Float64Array;
+  border: Uint8Array;
+  inside: Uint8Array;
+  len: number;
+  /** first global segment id; segments seg0 .. seg0+n-2 */
+  seg0: number;
+  b0: Blend | null;
+  b1: Blend | null;
+  trim0: number;
+  trim1: number;
+  /** colour multiplier (slight per-street variation) */
+  tint: number;
+}
+
+export interface NetNode {
+  x: number;
+  z: number;
+  clip: boolean;
+  /** raw vertex incidence count (interior vertex = 2, endpoint = 1) */
+  count: number;
+  /** edge ends: edgeId*2 + (0 start | 1 end) */
+  ends: number[];
+}
+
+export interface Fillet {
+  node: number;
+  /** branch A (edge end) and branch B, counter-clockwise from A */
+  ea: number;
+  eb: number;
+  r: number;
+}
+
+export interface Branch {
+  end: number; // edgeId*2+end
+  dx: number;
+  dz: number;
+  ang: number;
+}
+
+export interface BuildOpts {
+  terrainCellSize: number;
+  quality: Quality;
+}
+
+const SMALL = 0.05;
+
+export class RoadNet {
+  readonly bounds: Bounds2;
+  readonly hf: HeightField;
+  readonly es: ElevationSource;
+  nodes: NetNode[] = [];
+  edges: Edge[] = [];
+  fillets: Fillet[] = [];
+  /** edge ends of nodes that need a round cap (all non-clip ends) */
+  // segments
+  nSeg = 0;
+  sx0!: Float64Array;
+  sz0!: Float64Array;
+  sx1!: Float64Array;
+  sz1!: Float64Array;
+  sh0!: Float64Array;
+  sh1!: Float64Array;
+  ss0!: Float64Array;
+  slen!: Float64Array;
+  sdx!: Float64Array;
+  sdz!: Float64Array;
+  sEdge!: Int32Array;
+
+  constructor(vc: VectorChunk, es: ElevationSource, hf: HeightField, opts: BuildOpts) {
+    this.bounds = vc.bounds;
+    this.hf = hf;
+    this.es = es;
+    this.buildGraph(vc.roads, opts);
+    for (const e of this.edges) this.processGeometry(e, opts);
+    for (const e of this.edges) for (let i = 0; i < e.n; i++) e.h[i] = hf.at(e.x[i], e.z[i]);
+    this.buildSegments();
+    this.chains();
+    this.junctions();
+  }
+
+  // ───────────────────────────── graph ─────────────────────────────
+
+  private buildGraph(roads: RoadFeature[], opts: BuildOpts): void {
+    const b = this.bounds;
+    const over = (x: number, z: number) => Math.max(b.minX - x, x - b.maxX, b.minZ - z, z - b.maxZ);
+    let maxOver = 0;
+    for (const f of roads) {
+      const p = f.points;
+      for (let i = 0; i < p.length; i += 2) {
+        const o = over(p[i], p[i + 1]);
+        if (o > maxOver) maxOver = o;
+      }
+    }
+    const clipThr = maxOver > 3 ? maxOver - 1.5 : Infinity;
+
+    interface Way { style: RoadStyle; f: RoadFeature; pts: number[]; oneway: 0 | 1; keys: number[] }
+    const ways: Way[] = [];
+    const nodeMap = new Map<string, number>();
+    const nodes = this.nodes;
+    const nodeAt = (x: number, z: number, clip: boolean): number => {
+      if (clip) {
+        nodes.push({ x, z, clip: true, count: 0, ends: [] });
+        return nodes.length - 1;
+      }
+      const k = x + ',' + z;
+      let id = nodeMap.get(k);
+      if (id === undefined) {
+        id = nodes.length;
+        nodes.push({ x, z, clip: false, count: 0, ends: [] });
+        nodeMap.set(k, id);
+      }
+      return id;
+    };
+    for (const f of roads) {
+      const style = styleFor(f);
+      if (!style) continue;
+      const p = f.points;
+      const pts: number[] = [];
+      for (let i = 0; i < p.length; i += 2) {
+        const x = p[i], z = p[i + 1];
+        const m = pts.length;
+        if (m >= 2 && Math.abs(pts[m - 2] - x) < SMALL && Math.abs(pts[m - 1] - z) < SMALL) continue;
+        pts.push(x, z);
+      }
+      if (pts.length < 4) continue;
+      let oneway: 0 | 1 = 0;
+      if (f.oneway !== 0) {
+        oneway = 1;
+        if (f.oneway < 0) reversePts(pts);
+      }
+      const m = pts.length / 2;
+      const keys: number[] = [];
+      for (let i = 0; i < m; i++) {
+        const x = pts[2 * i], z = pts[2 * i + 1];
+        const end = i === 0 || i === m - 1;
+        const clip = end && over(x, z) >= clipThr;
+        const id = nodeAt(x, z, clip);
+        keys.push(id);
+        nodes[id].count += end ? 1 : 2;
+      }
+      ways.push({ style, f, pts, oneway, keys });
+    }
+    // split at shared interior vertices
+    interface Piece { w: Way; pts: number[]; n0: number; n1: number }
+    const pieces: Piece[] = [];
+    for (const w of ways) {
+      const m = w.keys.length;
+      let start = 0;
+      for (let i = 1; i < m; i++) {
+        if (i === m - 1 || nodes[w.keys[i]].count > 2) {
+          pieces.push({ w, pts: w.pts.slice(start * 2, i * 2 + 2), n0: w.keys[start], n1: w.keys[i] });
+          start = i;
+        }
+      }
+    }
+    for (let i = 0; i < pieces.length; i++) {
+      const pc = pieces[i];
+      nodes[pc.n0].ends.push(i * 2);
+      nodes[pc.n1].ends.push(i * 2 + 1);
+    }
+    // merge chains through compatible degree-2 nodes
+    const compatible = (a: Piece, b: Piece) =>
+      a.w.style === b.w.style &&
+      a.w.f.brunnel === b.w.f.brunnel &&
+      a.w.oneway === b.w.oneway &&
+      a.w.f.name === b.w.f.name &&
+      a.w.f.layer === b.w.f.layer;
+    const mergeable = (nid: number): boolean => {
+      const n = nodes[nid];
+      if (n.clip || n.ends.length !== 2) return false;
+      const ea = n.ends[0], eb = n.ends[1];
+      if (ea >> 1 === eb >> 1) return false;
+      const a = pieces[ea >> 1], b = pieces[eb >> 1];
+      if (!compatible(a, b)) return false;
+      if (a.w.oneway && (ea & 1) === (eb & 1)) return false;
+      return true;
+    };
+    const other = (nid: number, endRef: number) => {
+      const n = nodes[nid];
+      return n.ends[0] === endRef ? n.ends[1] : n.ends[0];
+    };
+    const visited = new Uint8Array(pieces.length);
+    const edges = this.edges;
+    for (let i = 0; i < pieces.length; i++) {
+      if (visited[i]) continue;
+      // walk backwards to the chain start
+      let cur = i;
+      let rev = false;
+      for (let guard = 0; guard < 10000; guard++) {
+        const pc = pieces[cur];
+        const sn = rev ? pc.n1 : pc.n0;
+        if (!mergeable(sn)) break;
+        const o = other(sn, cur * 2 + (rev ? 1 : 0));
+        const e2 = o >> 1;
+        if (e2 === i) break; // closed loop
+        cur = e2;
+        rev = (o & 1) === 0; // other must END at sn
+      }
+      // forward
+      const list: [number, boolean][] = [];
+      let c = cur, r = rev;
+      for (let guard = 0; guard < 10000; guard++) {
+        list.push([c, r]);
+        visited[c] = 1;
+        const pc = pieces[c];
+        const en = r ? pc.n0 : pc.n1;
+        if (!mergeable(en)) break;
+        const o = other(en, c * 2 + (r ? 0 : 1));
+        const e2 = o >> 1;
+        if (visited[e2]) break;
+        c = e2;
+        r = (o & 1) === 1;
+      }
+      const pts: number[] = [];
+      for (const [pi, rv] of list) {
+        const p = pieces[pi].pts.slice();
+        if (rv) reversePts(p);
+        if (pts.length) p.splice(0, 2);
+        for (const v of p) pts.push(v);
+      }
+      const first = pieces[list[0][0]], last = pieces[list[list.length - 1][0]];
+      const n0 = list[0][1] ? first.n1 : first.n0;
+      const n1 = list[list.length - 1][1] ? last.n0 : last.n1;
+      const w = first.w;
+      const brunnel = w.f.brunnel;
+      const chain: ChainType =
+        w.style.kind === 'pier' ? 'pier' : brunnel === 'bridge' ? 'bridge' : brunnel === 'tunnel' ? 'tunnel' : null;
+      edges.push({
+        id: edges.length,
+        style: w.style,
+        brunnel,
+        chain,
+        oneway: w.oneway,
+        name: w.f.name,
+        layer: w.f.layer,
+        pts,
+        n0,
+        n1,
+        n: 0,
+        x: EMPTY, z: EMPTY, s: EMPTY, h: EMPTY,
+        border: EMPTY8, inside: EMPTY8,
+        len: 0,
+        seg0: 0,
+        b0: null,
+        b1: null,
+        trim0: 0,
+        trim1: 0,
+        tint: 1,
+      });
+    }
+    // rebuild node ends for edges
+    for (const n of nodes) n.ends = [];
+    for (const e of edges) {
+      nodes[e.n0].ends.push(e.id * 2);
+      nodes[e.n1].ends.push(e.id * 2 + 1);
+    }
+    // tint: hash of name + style (identical in every chunk)
+    for (const e of edges) {
+      let hsh = 2166136261;
+      const str = e.name + '|' + e.style.key;
+      for (let i = 0; i < str.length; i++) hsh = Math.imul(hsh ^ str.charCodeAt(i), 16777619);
+      e.tint = 0.9 + ((hsh >>> 0) % 1000) / 1000 * 0.2;
+    }
+  }
+
+  // ───────────────────────────── geometry ─────────────────────────────
+
+  private processGeometry(e: Edge, opts: BuildOpts): void {
+    const nodes = this.nodes;
+    const clip0 = nodes[e.n0].clip, clip1 = nodes[e.n1].clip;
+    const src = e.pts;
+    const m = src.length / 2;
+    const maxStep = ((opts.quality === 'high' ? 7 : opts.quality === 'medium' ? 11 : 17) * Math.PI) / 180;
+    const R = Math.max(e.style.cornerR, e.style.hw * 1.4);
+    // 1) round interior corners
+    const rp: number[] = [src[0], src[1]];
+    for (let i = 1; i < m - 1; i++) {
+      const px = src[2 * i - 2], pz = src[2 * i - 1];
+      const vx = src[2 * i], vz = src[2 * i + 1];
+      const qx = src[2 * i + 2], qz = src[2 * i + 3];
+      let ux = vx - px, uz = vz - pz;
+      let wx = qx - vx, wz = qz - vz;
+      const l1 = Math.hypot(ux, uz), l2 = Math.hypot(wx, wz);
+      ux /= l1; uz /= l1; wx /= l2; wz /= l2;
+      const dot = Math.max(-1, Math.min(1, ux * wx + uz * wz));
+      const th = Math.acos(dot);
+      if (th < 0.03) {
+        rp.push(vx, vz);
+        continue;
+      }
+      const tanh = Math.tan(th / 2);
+      const lim1 = i === 1 && clip0 ? Infinity : l1 * 0.5;
+      const lim2 = i === m - 2 && clip1 ? Infinity : l2 * 0.5;
+      let t = R * tanh;
+      t = Math.min(t, lim1, lim2);
+      if (th > 2.6) t = Math.min(t, 0.5); // hairpin spikes in data: keep sharp
+      const r = t / tanh;
+      const ax = vx - ux * t, az = vz - uz * t;
+      // centre on the turning side
+      let nx = -uz, nz = ux;
+      if (nx * wx + nz * wz < 0) { nx = -nx; nz = -nz; }
+      const cx = ax + nx * r, cz = az + nz * r;
+      const a0x = ax - cx, a0z = az - cz;
+      const bx = vx + wx * t - cx, bz = vz + wz * t - cz;
+      const sgn = a0x * bz - a0z * bx >= 0 ? 1 : -1;
+      const steps = Math.max(1, Math.ceil(th / maxStep));
+      for (let k = 0; k <= steps; k++) {
+        const a = (sgn * th * k) / steps;
+        const ca = Math.cos(a), sa = Math.sin(a);
+        rp.push(cx + a0x * ca - a0z * sa, cz + a0x * sa + a0z * ca);
+      }
+    }
+    rp.push(src[2 * m - 2], src[2 * m - 1]);
+    // 2) resample: border crossings + max spacing
+    const b = this.bounds;
+    const sp = e.style.spacing * (opts.quality === 'low' ? 1.5 : 1);
+    const X: number[] = [], Z: number[] = [], B: number[] = [];
+    const push = (x: number, z: number, br: number) => {
+      const k = X.length;
+      if (k && Math.abs(X[k - 1] - x) < 1e-3 && Math.abs(Z[k - 1] - z) < 1e-3) {
+        if (br) B[k - 1] = 1;
+        return;
+      }
+      X.push(x); Z.push(z); B.push(br);
+    };
+    push(rp[0], rp[1], 0);
+    const cuts: number[] = [];
+    for (let i = 2; i < rp.length; i += 2) {
+      const x0 = rp[i - 2], z0 = rp[i - 1], x1 = rp[i], z1 = rp[i + 1];
+      cuts.length = 0;
+      const dx = x1 - x0, dz = z1 - z0;
+      for (const bx of [b.minX, b.maxX]) {
+        if ((x0 - bx) * (x1 - bx) < 0) cuts.push((bx - x0) / dx, 0, bx);
+      }
+      for (const bz of [b.minZ, b.maxZ]) {
+        if ((z0 - bz) * (z1 - bz) < 0) cuts.push((bz - z0) / dz, 1, bz);
+      }
+      // sort cut triples by t
+      const order: number[] = [];
+      for (let c = 0; c < cuts.length; c += 3) order.push(c);
+      order.sort((p, q) => cuts[p] - cuts[q]);
+      let pt = 0, ppx = x0, ppz = z0;
+      const emit = (tx: number, tz: number, br: number) => {
+        const L = Math.hypot(tx - ppx, tz - ppz);
+        const k = Math.ceil(L / sp - 1e-6);
+        for (let j = 1; j < k; j++) push(ppx + ((tx - ppx) * j) / k, ppz + ((tz - ppz) * j) / k, 0);
+        push(tx, tz, br);
+        ppx = tx; ppz = tz;
+      };
+      for (const c of order) {
+        const t = cuts[c];
+        if (t <= pt) continue;
+        let cx = x0 + dx * t, cz = z0 + dz * t;
+        if (cuts[c + 1] === 0) cx = cuts[c + 2];
+        else cz = cuts[c + 2];
+        emit(cx, cz, 1);
+        pt = t;
+      }
+      emit(x1, z1, 0);
+    }
+    const n = X.length;
+    e.n = n;
+    e.x = Float64Array.from(X);
+    e.z = Float64Array.from(Z);
+    e.border = Uint8Array.from(B);
+    e.s = new Float64Array(n);
+    e.h = new Float64Array(n);
+    e.inside = new Uint8Array(n);
+    for (let i = 1; i < n; i++) e.s[i] = e.s[i - 1] + Math.hypot(X[i] - X[i - 1], Z[i] - Z[i - 1]);
+    e.len = e.s[n - 1];
+    const eps = 1e-6;
+    for (let i = 0; i < n; i++) {
+      const x = X[i], z = Z[i];
+      e.inside[i] = x >= b.minX - eps && x <= b.maxX + eps && z >= b.minZ - eps && z <= b.maxZ + eps ? 1 : 0;
+    }
+  }
+
+  private buildSegments(): void {
+    let total = 0;
+    for (const e of this.edges) {
+      e.seg0 = total;
+      total += Math.max(0, e.n - 1);
+    }
+    this.nSeg = total;
+    this.sx0 = new Float64Array(total);
+    this.sz0 = new Float64Array(total);
+    this.sx1 = new Float64Array(total);
+    this.sz1 = new Float64Array(total);
+    this.sh0 = new Float64Array(total);
+    this.sh1 = new Float64Array(total);
+    this.ss0 = new Float64Array(total);
+    this.slen = new Float64Array(total);
+    this.sdx = new Float64Array(total);
+    this.sdz = new Float64Array(total);
+    this.sEdge = new Int32Array(total);
+    for (const e of this.edges) {
+      for (let i = 0; i < e.n - 1; i++) {
+        const k = e.seg0 + i;
+        this.sx0[k] = e.x[i];
+        this.sz0[k] = e.z[i];
+        this.sx1[k] = e.x[i + 1];
+        this.sz1[k] = e.z[i + 1];
+        this.ss0[k] = e.s[i];
+        const L = e.s[i + 1] - e.s[i];
+        this.slen[k] = L;
+        this.sdx[k] = L > 0 ? (e.x[i + 1] - e.x[i]) / L : 1;
+        this.sdz[k] = L > 0 ? (e.z[i + 1] - e.z[i]) / L : 0;
+        this.sEdge[k] = e.id;
+      }
+    }
+    this.syncSegHeights();
+  }
+
+  /** copy edge sample heights into the segment arrays */
+  syncSegHeights(): void {
+    for (const e of this.edges)
+      for (let i = 0; i < e.n - 1; i++) {
+        this.sh0[e.seg0 + i] = e.h[i];
+        this.sh1[e.seg0 + i] = e.h[i + 1];
+      }
+  }
+
+  // ───────────────────────────── heights ─────────────────────────────
+
+  /** Position on an edge at arc length s (clamped). */
+  pointAt(e: Edge, s: number, out: { x: number; z: number; h: number; i: number }): void {
+    if (s <= 0) { out.x = e.x[0]; out.z = e.z[0]; out.h = e.h[0]; out.i = 0; return; }
+    if (s >= e.len) { const k = e.n - 1; out.x = e.x[k]; out.z = e.z[k]; out.h = e.h[k]; out.i = Math.max(0, k - 1); return; }
+    let lo = 0, hi = e.n - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (e.s[mid] <= s) lo = mid; else hi = mid;
+    }
+    const L = e.s[hi] - e.s[lo];
+    const t = L > 0 ? (s - e.s[lo]) / L : 0;
+    out.x = e.x[lo] + (e.x[hi] - e.x[lo]) * t;
+    out.z = e.z[lo] + (e.z[hi] - e.z[lo]) * t;
+    out.h = e.h[lo] + (e.h[hi] - e.h[lo]) * t;
+    out.i = lo;
+  }
+
+  /** Bridges / tunnels / piers: deck heights interpolated between anchors. */
+  private chains(): void {
+    const nodes = this.nodes, edges = this.edges, hf = this.hf;
+    const chainEdges = edges.filter((e) => e.chain);
+    if (!chainEdges.length) return;
+    // graph vertices: network node ids, plus virtual ids for border crossings
+    type Stop = { v: number; s: number };
+    const anchorH = new Map<number, number>();
+    const stopsOf = new Map<number, Stop[]>();
+    let virt = nodes.length;
+    const isAnchorNode = (nid: number, type: ChainType): boolean => {
+      const nd = nodes[nid];
+      if (nd.clip) return false;
+      if (nd.ends.length === 1) return true; // dangling end
+      for (const r of nd.ends) if (edges[r >> 1].chain !== type) return true;
+      return false;
+    };
+    const tmp = { x: 0, z: 0, h: 0, i: 0 };
+    for (const e of chainEdges) {
+      const stops: Stop[] = [{ v: e.n0, s: 0 }];
+      if (isAnchorNode(e.n0, e.chain)) anchorH.set(e.n0, hf.at(nodes[e.n0].x, nodes[e.n0].z));
+      for (let i = 1; i < e.n - 1; i++) {
+        if (!e.border[i]) continue;
+        // border-crossing anchor: max (bridge/pier) or min (tunnel) of the smoothed DEM over ±24 m of this edge
+        const sP = e.s[i];
+        let best = e.chain === 'tunnel' ? Infinity : -Infinity;
+        for (let k = -12; k <= 12; k++) {
+          const s = sP + k * 2;
+          if (s < 0 || s > e.len) continue;
+          this.pointAt(e, s, tmp);
+          const hh = hf.at(tmp.x, tmp.z);
+          best = e.chain === 'tunnel' ? Math.min(best, hh) : Math.max(best, hh);
+        }
+        for (const [nid, s] of [[e.n0, 0], [e.n1, e.len]] as const) {
+          if (Math.abs(s - sP) <= 24 && isAnchorNode(nid, e.chain)) {
+            const hh = hf.at(nodes[nid].x, nodes[nid].z);
+            best = e.chain === 'tunnel' ? Math.min(best, hh) : Math.max(best, hh);
+          }
+        }
+        const v = virt++;
+        anchorH.set(v, best);
+        stops.push({ v, s: sP });
+      }
+      stops.push({ v: e.n1, s: e.len });
+      if (isAnchorNode(e.n1, e.chain)) anchorH.set(e.n1, hf.at(nodes[e.n1].x, nodes[e.n1].z));
+      stopsOf.set(e.id, stops);
+    }
+    // adjacency
+    const adj = new Map<number, { to: number; w: number }[]>();
+    const link = (a: number, b: number, w: number) => {
+      let l = adj.get(a);
+      if (!l) adj.set(a, (l = []));
+      l.push({ to: b, w });
+    };
+    for (const e of chainEdges) {
+      const st = stopsOf.get(e.id)!;
+      for (let k = 0; k + 1 < st.length; k++) {
+        link(st[k].v, st[k + 1].v, st[k + 1].s - st[k].s);
+        link(st[k + 1].v, st[k].v, st[k + 1].s - st[k].s);
+      }
+    }
+    // Dijkstra from every anchor, not expanding through other anchors
+    const dist = new Map<number, Map<number, number>>();
+    for (const a of anchorH.keys()) {
+      const d = new Map<number, number>([[a, 0]]);
+      const open: number[] = [a];
+      while (open.length) {
+        let bi = 0;
+        for (let i = 1; i < open.length; i++) if (d.get(open[i])! < d.get(open[bi])!) bi = i;
+        const u = open[bi];
+        open.splice(bi, 1);
+        if (u !== a && anchorH.has(u)) continue;
+        const du = d.get(u)!;
+        for (const { to, w } of adj.get(u) ?? []) {
+          const nd = du + w;
+          if (nd < (d.get(to) ?? Infinity)) {
+            if (!d.has(to)) open.push(to);
+            d.set(to, nd);
+          }
+        }
+      }
+      dist.set(a, d);
+    }
+    for (const e of chainEdges) {
+      const st = stopsOf.get(e.id)!;
+      let k = 0;
+      let minRaw = Infinity;
+      for (let i = 0; i < e.n; i++) {
+        const s = e.s[i];
+        while (k + 2 < st.length && st[k + 1].s <= s) k++;
+        const u = st[k].v, v = st[k + 1].v;
+        const su = s - st[k].s, sv = st[k + 1].s - s;
+        let num = 0, den = 0, exact = NaN;
+        for (const [a, ha] of anchorH) {
+          const d = dist.get(a)!;
+          let best = Infinity;
+          const du = d.get(u), dv = d.get(v);
+          if (du !== undefined && (u === a || !anchorH.has(u))) best = du + su;
+          if (dv !== undefined && (v === a || !anchorH.has(v))) best = Math.min(best, dv + sv);
+          if (best === Infinity) continue;
+          if (best < 1e-6) { exact = ha; break; }
+          num += ha / best;
+          den += 1 / best;
+        }
+        e.h[i] = exact === exact ? exact : den > 0 ? num / den : hf.at(e.x[i], e.z[i]);
+        if (e.chain === 'pier') {
+          const r = this.es.sampleRaw(e.x[i], e.z[i]);
+          if (r === r && r < minRaw) minRaw = r;
+        }
+      }
+      if (e.chain === 'pier' && minRaw < Infinity)
+        for (let i = 0; i < e.n; i++) e.h[i] = Math.max(e.h[i], minRaw + 0.8);
+    }
+    this.syncSegHeights();
+  }
+
+  /** Branch direction of an edge end, pointing away from the node (over the first ~5 m). */
+  branchDir(endRef: number): Branch {
+    const e = this.edges[endRef >> 1];
+    const atEnd = (endRef & 1) === 1;
+    const tmp = { x: 0, z: 0, h: 0, i: 0 };
+    const d = Math.min(5, e.len);
+    this.pointAt(e, atEnd ? e.len - d : d, tmp);
+    const ox = atEnd ? e.x[e.n - 1] : e.x[0], oz = atEnd ? e.z[e.n - 1] : e.z[0];
+    let dx = tmp.x - ox, dz = tmp.z - oz;
+    const l = Math.hypot(dx, dz) || 1;
+    dx /= l; dz /= l;
+    return { end: endRef, dx, dz, ang: Math.atan2(dz, dx) };
+  }
+
+  private junctions(): void {
+    const nodes = this.nodes, edges = this.edges;
+    const tmp = { x: 0, z: 0, h: 0, i: 0 };
+    for (let nid = 0; nid < nodes.length; nid++) {
+      const nd = nodes[nid];
+      if (nd.clip || nd.ends.length < 2) continue;
+      const br: Branch[] = [];
+      for (const r of nd.ends) {
+        const e = edges[r >> 1];
+        if (e.chain || e.len < 0.5) continue;
+        br.push(this.branchDir(r));
+      }
+      if (br.length < 2) continue;
+      // fillets between consecutive branches (sorted by angle)
+      br.sort((a, b) => a.ang - b.ang);
+      for (let i = 0; i < br.length; i++) {
+        const a = br[i], b = br[(i + 1) % br.length];
+        if (a.end >> 1 === b.end >> 1 && br.length === 2) continue;
+        let gap = b.ang - a.ang;
+        if (gap <= 0) gap += Math.PI * 2;
+        if (br.length === 1) continue;
+        const sa = edges[a.end >> 1].style, sb = edges[b.end >> 1].style;
+        if (gap < 0.25 || gap > 2.97) continue;
+        const roadA = sa.kind === 'road', roadB = sb.kind === 'road';
+        if (roadA !== roadB || sa.kind === 'rail' || sb.kind === 'rail') continue;
+        const r = Math.min(sa.fillet, sb.fillet);
+        if (r <= 0) continue;
+        this.fillets.push({ node: nid, ea: a.end, eb: b.end, r });
+      }
+      if (br.length === 2) {
+        const dot = br[0].dx * br[1].dx + br[0].dz * br[1].dz;
+        if (dot < -0.85) continue; // straight continuation: no blend needed
+      }
+      // master: highest priority, most collinear pair, deterministic tie-breaks
+      let maxP = 0;
+      for (const b of br) maxP = Math.max(maxP, edges[b.end >> 1].style.prio * 100 + edges[b.end >> 1].style.hw);
+      const cand = br.filter((b) => edges[b.end >> 1].style.prio * 100 + edges[b.end >> 1].style.hw >= maxP - 1.01);
+      let pa = -1, pb = -1, bestDot = -0.5;
+      for (let i = 0; i < cand.length; i++)
+        for (let j = i + 1; j < cand.length; j++) {
+          const d = cand[i].dx * cand[j].dx + cand[i].dz * cand[j].dz;
+          if (d < bestDot - 1e-9) { bestDot = d; pa = i; pb = j; }
+        }
+      const master: Branch[] = [];
+      let mdx: number, mdz: number;
+      if (pa >= 0) {
+        master.push(cand[pa], cand[pb]);
+        mdx = cand[pa].dx - cand[pb].dx;
+        mdz = cand[pa].dz - cand[pb].dz;
+        const l = Math.hypot(mdx, mdz) || 1;
+        mdx /= l; mdz /= l;
+      } else {
+        let m = cand[0];
+        for (const c of cand) if (edges[c.end >> 1].style.prio * 100 + edges[c.end >> 1].style.hw > edges[m.end >> 1].style.prio * 100 + edges[m.end >> 1].style.hw + 1e-9) m = c;
+        master.push(m);
+        mdx = m.dx; mdz = m.dz;
+      }
+      let hwM = 0;
+      for (const m of master) hwM = Math.max(hwM, edges[m.end >> 1].style.hw);
+      // master segments near the node
+      const segs: number[] = [];
+      for (const m of master) {
+        const e = edges[m.end >> 1];
+        for (let i = 0; i < e.n - 1; i++) {
+          const k = e.seg0 + i;
+          if (distSeg(nd.x, nd.z, this.sx0[k], this.sz0[k], this.sx1[k], this.sz1[k]) < 32) segs.push(k);
+        }
+      }
+      const mseg = Int32Array.from(segs);
+      for (const b of br) {
+        if (master.includes(b)) continue;
+        const e = edges[b.end >> 1];
+        const atEnd = (b.end & 1) === 1;
+        const sinp = Math.max(0.3, Math.abs(b.dx * mdz - b.dz * mdx));
+        const cosp = Math.abs(b.dx * mdx + b.dz * mdz);
+        let dExit = (hwM + e.style.hw * cosp) / sinp + 0.5;
+        dExit = Math.min(dExit, 12, e.len * 0.8);
+        // height of the master surface where the branch centreline leaves it
+        this.pointAt(e, atEnd ? e.len - dExit : dExit, tmp);
+        const hm = this.masterH(mseg, tmp.x, tmp.z);
+        const delta = hm === hm ? hm - tmp.h : 0;
+        const fade = Math.min(14, Math.max(6, Math.abs(delta) * 30));
+        const bl: Blend = { dExit, delta, fade, reach: dExit + Math.max(fade, 4), master: mseg };
+        if (atEnd) { e.b1 = bl; e.trim1 = Math.max(e.trim1, dExit + 0.3); }
+        else { e.b0 = bl; e.trim0 = Math.max(e.trim0, dExit + 0.3); }
+      }
+      if (master.length === 1) {
+        // single master road ending at a junction (e.g. Y): no special treatment
+      }
+    }
+  }
+
+  /** Height of the master road surface (flat cross-section, no blends) at (x,z). NaN if none. */
+  masterH(mseg: Int32Array, x: number, z: number): number {
+    let best = Infinity, h = NaN;
+    for (let q = 0; q < mseg.length; q++) {
+      const k = mseg[q];
+      const L = this.slen[k];
+      let t = L > 0 ? ((x - this.sx0[k]) * this.sdx[k] + (z - this.sz0[k]) * this.sdz[k]) / L : 0;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const px = this.sx0[k] + (this.sx1[k] - this.sx0[k]) * t, pz = this.sz0[k] + (this.sz1[k] - this.sz0[k]) * t;
+      const d = (x - px) * (x - px) + (z - pz) * (z - pz);
+      if (d < best) {
+        best = d;
+        h = this.sh0[k] + (this.sh1[k] - this.sh0[k]) * t;
+      }
+    }
+    return h;
+  }
+
+  /**
+   * Road surface height of segment `k`'s road at (x,z) — flat cross-section
+   * through the centreline, with junction blends. Valid for points near the segment.
+   */
+  heightOnSeg(k: number, x: number, z: number): number {
+    const L = this.slen[k];
+    let t = L > 0 ? ((x - this.sx0[k]) * this.sdx[k] + (z - this.sz0[k]) * this.sdz[k]) / L : 0;
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    let h = this.sh0[k] + (this.sh1[k] - this.sh0[k]) * t;
+    const e = this.edges[this.sEdge[k]];
+    if (e.b0 === null && e.b1 === null) return h;
+    const s = this.ss0[k] + t * L;
+    const b0 = e.b0, b1 = e.b1;
+    let w0 = 0, w1 = 0;
+    if (b0 !== null && s < b0.reach) {
+      h += b0.delta * fadeW(s, b0.dExit, b0.fade);
+      w0 = fadeW(s, b0.dExit, 4);
+    }
+    if (b1 !== null && e.len - s < b1.reach) {
+      const d = e.len - s;
+      h += b1.delta * fadeW(d, b1.dExit, b1.fade);
+      w1 = fadeW(d, b1.dExit, 4);
+    }
+    if (w0 > 0) {
+      const hm = this.masterH(b0!.master, x, z);
+      if (hm === hm) h += (hm - h) * w0;
+    }
+    if (w1 > 0) {
+      const hm = this.masterH(b1!.master, x, z);
+      if (hm === hm) h += (hm - h) * w1;
+    }
+    return h;
+  }
+
+  /** Nearest segment of edge `e` to (x,z), searching only segments [i0, i1). */
+  nearestSegOfEdge(e: Edge, x: number, z: number, i0 = 0, i1 = e.n - 1): number {
+    let best = Infinity, bk = e.seg0;
+    for (let i = Math.max(0, i0); i < Math.min(e.n - 1, i1); i++) {
+      const k = e.seg0 + i;
+      const d = distSeg(x, z, this.sx0[k], this.sz0[k], this.sx1[k], this.sz1[k]);
+      if (d < best) { best = d; bk = k; }
+    }
+    return bk;
+  }
+}
+
+/** 1 for d ≤ d0, smooth falloff to 0 at d0 + w */
+export function fadeW(d: number, d0: number, w: number): number {
+  if (d <= d0) return 1;
+  if (d >= d0 + w) return 0;
+  const t = 1 - (d - d0) / w;
+  return t * t * (3 - 2 * t);
+}
+
+export function distSeg(x: number, z: number, x0: number, z0: number, x1: number, z1: number): number {
+  const dx = x1 - x0, dz = z1 - z0;
+  const L2 = dx * dx + dz * dz;
+  let t = L2 > 0 ? ((x - x0) * dx + (z - z0) * dz) / L2 : 0;
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  const px = x0 + dx * t - x, pz = z0 + dz * t - z;
+  return Math.sqrt(px * px + pz * pz);
+}
+
+function reversePts(p: number[]): void {
+  const m = p.length / 2;
+  for (let i = 0; i < m >> 1; i++) {
+    const j = m - 1 - i;
+    const ax = p[2 * i], az = p[2 * i + 1];
+    p[2 * i] = p[2 * j];
+    p[2 * i + 1] = p[2 * j + 1];
+    p[2 * j] = ax;
+    p[2 * j + 1] = az;
+  }
+}
+
+const EMPTY = new Float64Array(0);
+const EMPTY8 = new Uint8Array(0);

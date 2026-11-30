@@ -1,0 +1,316 @@
+/**
+ * TERRAIN module: near chunks (exact height field + draped imagery), a
+ * camera-following high-resolution imagery detail patch, and far LOD rings to
+ * the horizon (60–150 km).
+ *
+ * Usage (integrator):
+ *   const terrain = new Terrain({ frame, elevation, renderer, imagery, quality });
+ *   scene.add(terrain.group);
+ *   await terrain.addChunk(tx, ty, deform);     // after DEM tiles of the chunk + 8 neighbours are loaded
+ *   each frame: terrain.update(focusPosition, dt);
+ */
+import * as THREE from 'three';
+import { CHUNK_ZOOM, type Bounds2, type GeoFrame } from '../../core/geo';
+import type { GroundHit, ImageryChoice, Quality } from '../../core/types';
+import type { ElevationSource } from '../../data/elevation';
+import { DetailPatch } from './detail';
+import { FAR_CONFIG, FarTerrain } from './far';
+import { ImageryService, PROVIDERS, TileQueue } from './imagery';
+import { MASK_N, makeFarMaterial, makeNearMaterial, makeTerrainUniforms, type TerrainUniforms } from './material';
+import { NearChunk, type Deform, type ImageryCtx } from './nearChunk';
+import { Uploader } from './texture';
+
+export interface TerrainOptions {
+  frame: GeoFrame;
+  elevation: ElevationSource;
+  renderer: THREE.WebGLRenderer;
+  imagery: ImageryChoice;
+  quality: Quality;
+}
+
+export interface TerrainChunk {
+  readonly tx: number;
+  readonly ty: number;
+  readonly bounds: Bounds2;
+  /** must match the rendered triangles (≤ 1 cm) */
+  heightAt(x: number, z: number): number;
+  /** height + unit normal; surface = Surface.Grass, onRoad = false */
+  sample(x: number, z: number, out: GroundHit): void;
+}
+
+interface QualityCfg {
+  /** grid cells per chunk side */
+  grid: number;
+  /** imagery zoom of the base chunk texture (256·2^(zoom-14) px) */
+  baseZoom: number;
+  /** zoom of upgraded textures near the focus (0 = none) */
+  hiZoom: number;
+  /** max number of upgraded chunks at once */
+  maxHi: number;
+  /** distance (m) from focus to chunk within which chunks are upgraded */
+  hiRadius: number;
+  detail: boolean;
+  /** max texture copies per frame */
+  uploadBudget: number;
+}
+
+const QUALITY: Record<Quality, QualityCfg> = {
+  low: { grid: 128, baseZoom: 15, hiZoom: 16, maxHi: 1, hiRadius: 300, detail: false, uploadBudget: 8 },
+  medium: { grid: 256, baseZoom: 16, hiZoom: 17, maxHi: 2, hiRadius: 600, detail: true, uploadBudget: 12 },
+  high: { grid: 384, baseZoom: 16, hiZoom: 17, maxHi: 4, hiRadius: 900, detail: true, uploadBudget: 16 },
+};
+
+const DETAIL_MAX_ZOOM = 19;
+
+export class Terrain {
+  /** add to the scene once; contains near chunks and far terrain */
+  readonly group = new THREE.Group();
+  private readonly o: TerrainOptions;
+  private readonly q: QualityCfg;
+  private readonly nearGroup = new THREE.Group();
+  private readonly chunks = new Map<string, NearChunk>();
+  private readonly building = new Map<string, Promise<TerrainChunk>>();
+  private readonly imagery: ImageryService;
+  private readonly queue = new TileQueue(8);
+  private readonly uploader: Uploader;
+  private readonly uniforms: TerrainUniforms;
+  private readonly far: FarTerrain;
+  private detail: DetailPatch | null = null;
+  private readonly ctx: ImageryCtx;
+  private readonly anisotropy: number;
+  // near-coverage mask (far terrain sinks below loaded near chunks)
+  private readonly maskData = new Uint8Array(MASK_N * MASK_N);
+  private readonly mask: THREE.DataTexture;
+  private maskOx = Number.NaN;
+  private maskOy = Number.NaN;
+  private maskDirty = false;
+  private lastManage = 0;
+  private focus = new THREE.Vector3();
+  private disposed = false;
+
+  constructor(o: TerrainOptions) {
+    this.o = o;
+    this.q = QUALITY[o.quality] ?? QUALITY.medium;
+    this.group.name = 'terrain';
+    this.nearGroup.name = 'terrain-near';
+    this.group.add(this.nearGroup);
+    this.anisotropy = Math.min(8, o.renderer.capabilities.getMaxAnisotropy());
+    this.imagery = new ImageryService(o.frame, o.imagery);
+    this.uploader = new Uploader(o.renderer);
+    this.uniforms = makeTerrainUniforms();
+    this.mask = new THREE.DataTexture(this.maskData, MASK_N, MASK_N, THREE.RedFormat, THREE.UnsignedByteType);
+    this.mask.unpackAlignment = 1;
+    this.mask.needsUpdate = true;
+    this.uniforms.uMask.value = this.mask;
+    this.uniforms.uChunkSize.value = o.frame.tileSize(CHUNK_ZOOM);
+    this.ctx = { frame: o.frame, imagery: this.imagery, queue: this.queue, uploader: this.uploader, anisotropy: this.anisotropy };
+    this.far = new FarTerrain(
+      o.frame,
+      FAR_CONFIG[o.quality] ?? FAR_CONFIG.medium,
+      this.imagery,
+      this.queue,
+      this.uploader,
+      () => makeFarMaterial(this.uniforms),
+      this.anisotropy,
+    );
+    this.group.add(this.far.group);
+    this.makeDetail();
+  }
+
+  // ───────────────────────── near chunks ─────────────────────────
+
+  addChunk(tx: number, ty: number, deform?: Deform): Promise<TerrainChunk> {
+    const key = `${tx},${ty}`;
+    const have = this.chunks.get(key);
+    if (have && !this.building.has(key)) return Promise.resolve(have);
+    const pending = this.building.get(key);
+    if (pending) return pending;
+    const chunk = new NearChunk(this.o.frame, tx, ty, this.q.grid);
+    this.chunks.set(key, chunk);
+    const p = chunk.build(this.o.elevation, deform, makeNearMaterial(this.uniforms)).then(() => {
+      this.building.delete(key);
+      if (chunk.disposed || this.disposed) throw new Error(`terrain chunk ${key} removed while building`);
+      this.nearGroup.add(chunk.mesh);
+      chunk.onFirstPaint = () => this.setMask(tx, ty, 1);
+      chunk.startImagery(this.ctx, Math.min(this.q.baseZoom, this.imagery.maxZoom()));
+      return chunk as TerrainChunk;
+    });
+    this.building.set(key, p);
+    return p;
+  }
+
+  removeChunk(tx: number, ty: number): void {
+    const key = `${tx},${ty}`;
+    const c = this.chunks.get(key);
+    if (!c) return;
+    this.chunks.delete(key);
+    this.building.delete(key);
+    this.setMask(tx, ty, 0);
+    c.dispose(this.ctx);
+  }
+
+  getChunk(tx: number, ty: number): TerrainChunk | undefined {
+    const key = `${tx},${ty}`;
+    return this.building.has(key) ? undefined : this.chunks.get(key);
+  }
+
+  /** Convenience: the loaded chunk containing world (x,z), if any. */
+  chunkAt(x: number, z: number): TerrainChunk | undefined {
+    const t = this.o.frame.tileAt(x, z, CHUNK_ZOOM);
+    return this.getChunk(t.x, t.y);
+  }
+
+  // ───────────────────────── per frame ─────────────────────────
+
+  update(focus: THREE.Vector3, dt: number): void {
+    if (this.disposed) return;
+    void dt;
+    const now = performance.now();
+    this.focus.copy(focus);
+    this.queue.focusX = focus.x;
+    this.queue.focusZ = focus.z;
+    this.updateMask(focus);
+    this.far.update(focus.x, focus.z, now);
+    this.detail?.update(focus.x, focus.z, now);
+    for (const c of this.chunks.values()) if (c.mesh) c.tick(this.ctx, now);
+    if (now - this.lastManage > 500) {
+      this.lastManage = now;
+      this.manageUpgrades(now);
+    }
+    this.uploader.flush(this.q.uploadBudget);
+    if (this.maskDirty) {
+      this.mask.needsUpdate = true;
+      this.maskDirty = false;
+    }
+  }
+
+  private manageUpgrades(now: number): void {
+    const { hiZoom, maxHi, hiRadius } = this.q;
+    const base = Math.min(this.q.baseZoom, this.imagery.maxZoom());
+    const hz = Math.min(hiZoom, this.imagery.maxZoom());
+    const list: { c: NearChunk; d: number }[] = [];
+    for (const c of this.chunks.values()) {
+      if (!c.mesh || !c.firstPaintDone) continue;
+      const b = c.bounds;
+      const dx = Math.max(b.minX - this.focus.x, 0, this.focus.x - b.maxX);
+      const dz = Math.max(b.minZ - this.focus.z, 0, this.focus.z - b.maxZ);
+      list.push({ c, d: Math.hypot(dx, dz) });
+    }
+    list.sort((a, b) => a.d - b.d);
+    let n = 0;
+    for (const { c, d } of list) {
+      const isHi = c.texZoom >= hz || c.hiTarget === hz;
+      const want = hz > base && n < maxHi && d < (isHi ? hiRadius * 1.5 : hiRadius);
+      if (want) {
+        n++;
+        if (c.texZoom < hz && c.hiTarget !== hz && now - c.hiFailedAt > 15000) c.upgrade(this.ctx, hz);
+      } else if (c.texZoom > base || c.hiTarget) c.downgrade(this.ctx, base);
+    }
+  }
+
+  // ───────────────────────── near mask ─────────────────────────
+
+  private updateMask(focus: THREE.Vector3): void {
+    const t = this.o.frame.tileAt(focus.x, focus.z, CHUNK_ZOOM);
+    const h = MASK_N / 2, m = 8;
+    if (t.x - this.maskOx >= m && t.x - this.maskOx < MASK_N - m && t.y - this.maskOy >= m && t.y - this.maskOy < MASK_N - m) return;
+    this.maskOx = t.x - h;
+    this.maskOy = t.y - h;
+    const b = this.o.frame.tileBounds(CHUNK_ZOOM, this.maskOx, this.maskOy);
+    this.uniforms.uMaskOrigin.value.set(b.minX, b.minZ);
+    this.maskData.fill(0);
+    for (const c of this.chunks.values()) if (c.firstPaintDone) this.writeMask(c.tx, c.ty, 1);
+    this.maskDirty = true;
+  }
+
+  private writeMask(tx: number, ty: number, v: number): void {
+    const i = tx - this.maskOx, j = ty - this.maskOy;
+    if (i >= 0 && j >= 0 && i < MASK_N && j < MASK_N) this.maskData[j * MASK_N + i] = v ? 255 : 0;
+  }
+
+  private setMask(tx: number, ty: number, v: number): void {
+    this.writeMask(tx, ty, v);
+    this.maskDirty = true;
+  }
+
+  // ───────────────────────── imagery ─────────────────────────
+
+  private makeDetail(): void {
+    this.detail?.dispose();
+    this.detail = null;
+    const maxZ = this.imagery.maxZoom();
+    if (!this.q.detail || maxZ < 17) return;
+    this.detail = new DetailPatch(this.o.frame, Math.min(DETAIL_MAX_ZOOM, maxZ), this.imagery, this.queue, this.uploader, this.uniforms, this.anisotropy);
+  }
+
+  setImagery(choice: ImageryChoice): void {
+    const prev = this.imagery.primary;
+    this.imagery.setChoice(choice);
+    if (this.imagery.primary === prev) return;
+    this.makeDetail();
+    this.far.resetImagery();
+    const base = Math.min(this.q.baseZoom, this.imagery.maxZoom());
+    for (const c of this.chunks.values()) if (c.mesh) c.startImagery(this.ctx, base);
+  }
+
+  /** imagery attribution string currently in use */
+  attribution(): string {
+    return this.imagery.attribution();
+  }
+
+  // ───────────────────────── diagnostics ─────────────────────────
+
+  /** Diagnostics (not part of the integration contract). */
+  stats() {
+    let nearBytes = 0, nearTris = 0, nearVisible = 0;
+    for (const c of this.chunks.values()) {
+      nearBytes += c.textureBytes;
+      if (c.mesh) {
+        nearTris += (c.mesh.geometry.index!.count / 3) | 0;
+        if (c.mesh.visible) nearVisible++;
+      }
+    }
+    const far = this.far.stats;
+    const detailBytes = this.detail?.bytes ?? 0;
+    return {
+      nearChunks: this.chunks.size,
+      nearVisible,
+      nearTris,
+      farTiles: far.tiles,
+      farReady: far.ready,
+      farVisible: far.visible,
+      farTris: far.triangles,
+      textureMB: +((nearBytes + far.textureBytes + detailBytes) / 2 ** 20).toFixed(1),
+      nearTextureMB: +(nearBytes / 2 ** 20).toFixed(1),
+      farTextureMB: +(far.textureBytes / 2 ** 20).toFixed(1),
+      detailTextureMB: +(detailBytes / 2 ** 20).toFixed(1),
+      queued: this.queue.size,
+      uploadsPending: this.uploader.pending,
+      provider: this.imagery.primary,
+      imageryStats: { ...this.imagery.stats },
+      detailZoom: this.detail?.zoom ?? 0,
+      chunkZooms: [...this.chunks.values()].map((c) => `${c.tx},${c.ty}:z${c.texZoom}`).join(' '),
+    };
+  }
+
+  /** True while imagery / far tiles are still streaming (for loading screens / tests). */
+  get busy(): boolean {
+    return this.queue.size > 0 || this.uploader.pending > 0 || !this.far.complete;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const c of this.chunks.values()) c.dispose(this.ctx);
+    this.chunks.clear();
+    this.building.clear();
+    this.far.dispose();
+    this.detail?.dispose();
+    this.detail = null;
+    this.uploader.dispose();
+    this.mask.dispose();
+    this.group.removeFromParent();
+  }
+}
+
+export { PROVIDERS };
+export type { Deform };

@@ -156,6 +156,7 @@ function keysOf(b: Binding): HTMLElement {
 export function controlsPanel(extra: { label: string; key: string; group: Binding['group'] }[]): HTMLElement {
   const groups = new Map<string, HTMLElement>();
   const el = h('div', { class: 'wd-controls' });
+  const grid = h('div', { class: 'wd-cgrid' });
   const clutch = BINDINGS.find((b) => b.action === 'clutch');
   const up = BINDINGS.find((b) => b.action === 'shiftUp');
   if (clutch && up) {
@@ -177,12 +178,29 @@ export function controlsPanel(extra: { label: string; key: string; group: Bindin
     if (!g) {
       g = h('div', { class: 'wd-cgroup', role: 'table', 'aria-label': group }, h('h3', { text: group }), h('div', { class: 'wd-crow wd-chead', role: 'row' }, h('span', { role: 'columnheader', text: '' }), h('span', { role: 'columnheader', text: 'Keyboard' }), h('span', { role: 'columnheader', text: 'Gamepad' })));
       groups.set(group, g);
-      el.append(g);
+      grid.append(g);
     }
     g.append(r);
   };
-  for (const b of BINDINGS) add(b.group, row(b.label, keysOf(b), b.gamepad));
+  // direct gear-selection bindings (gear1..gearN) collapse into one row
+  const gearRows = BINDINGS.filter((b) => /^gear\d$/.test(b.action));
+  let gearsDone = false;
+  for (const b of BINDINGS) {
+    if (gearRows.length > 1 && gearRows.includes(b)) {
+      if (gearsDone) continue;
+      gearsDone = true;
+      const keys = h('span', { class: 'wd-keys' });
+      gearRows.forEach((g, i) => {
+        if (i) keys.append(h('span', { class: 'wd-or', text: ' ' }));
+        keys.append(h('kbd', { text: keyLabel(g.keys[0]) }));
+      });
+      add(b.group, row(`Select gear 1–${gearRows.length}`, keys, gearRows.find((g) => g.gamepad)?.gamepad ?? ''));
+      continue;
+    }
+    add(b.group, row(b.label, keysOf(b), b.gamepad));
+  }
   for (const x of extra) add(x.group, row(x.label, h('span', { class: 'wd-keys' }, h('kbd', { text: x.key })), ''));
+  el.append(grid);
   return el;
 }
 

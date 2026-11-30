@@ -1,0 +1,410 @@
+/**
+ * Far terrain: nested LOD rings of XYZ tiles at decreasing zoom around the
+ * focus, out to 50–150 km.
+ *
+ * Level z covers a 6×6 block of zoom-z tiles aligned to even indices, so the
+ * next finer level's block is exactly a 3×3 hole of whole tiles in it. Every
+ * level loads its full block (hole included): a coarse tile inside the hole is
+ * drawn as fallback until all four of its children are ready, so moving never
+ * opens holes. Neighbouring tiles of different levels are joined by skirts.
+ *
+ * Heights come from a DEM two zooms coarser than the tile (128 DEM px per
+ * tile), imagery from the tile's own zoom (+1 for the finest level).
+ */
+import * as THREE from 'three';
+import { SOURCES } from '../../core/config';
+import { tileKey, type Bounds2, type GeoFrame } from '../../core/geo';
+import { fetchDemTile, type DemTile } from '../../data/elevation';
+import { buildGridGeometry, disposeGridGeometry } from './grid';
+import { TIER, TILE_PX, type ImageryService, type QueuedJob, type TileQueue } from './imagery';
+import { StorageTexture, type Uploader } from './texture';
+
+const BLOCK = 6;
+
+// ───────────────────────────── DEM cache (one zoom) ─────────────────────────────
+
+type DemEntry = DemTile | 'sea' | Promise<void> | number; // number = retry-after timestamp
+
+class DemCache {
+  private tiles = new Map<string, DemEntry>();
+  private pxPerMerc: number;
+  private ts = SOURCES.elevation.tileSize;
+  constructor(private frame: GeoFrame, readonly zoom: number) {
+    this.pxPerMerc = 2 ** zoom * this.ts;
+  }
+
+  /** Returns true if every DEM tile intersecting the world rectangle is available (starts loads otherwise). */
+  ensure(minX: number, minZ: number, maxX: number, maxZ: number, now: number): boolean {
+    const a = this.frame.tileAt(minX, minZ, this.zoom);
+    const b = this.frame.tileAt(maxX, maxZ, this.zoom);
+    const n = 2 ** this.zoom;
+    let ok = true;
+    for (let ty = a.y; ty <= b.y; ty++)
+      for (let tx = a.x; tx <= b.x; tx++) {
+        if (ty < 0 || ty >= n) continue;
+        const key = tileKey(this.zoom, tx, ty);
+        const e = this.tiles.get(key);
+        if (e === undefined || (typeof e === 'number' && now >= e)) {
+          ok = false;
+          const p = fetchDemTile(this.zoom, tx, ty)
+            .then((t) => void this.tiles.set(key, t))
+            .catch((err: Error) => {
+              // 404 = no land data (open ocean)
+              if (/HTTP 404/.test(err.message)) this.tiles.set(key, 'sea');
+              else this.tiles.set(key, performance.now() + 8000);
+            });
+          this.tiles.set(key, p);
+        } else if (typeof e === 'number' || e instanceof Promise) ok = false;
+      }
+    return ok;
+  }
+
+  private px(gi: number, gj: number): number {
+    const ts = this.ts;
+    const tx = Math.floor(gi / ts), ty = Math.floor(gj / ts);
+    const e = this.tiles.get(tileKey(this.zoom, tx, ty));
+    if (!e || e === 'sea' || typeof e === 'number' || e instanceof Promise) return 0;
+    return e.data[(gj - ty * ts) * ts + (gi - tx * ts)];
+  }
+
+  sample(x: number, z: number): number {
+    const fx = this.frame.xToMerc(x) * this.pxPerMerc - 0.5;
+    const fz = this.frame.zToMerc(z) * this.pxPerMerc - 0.5;
+    const i = Math.floor(fx), j = Math.floor(fz);
+    const u = fx - i, v = fz - j;
+    const h = (this.px(i, j) * (1 - u) + this.px(i + 1, j) * u) * (1 - v) + (this.px(i, j + 1) * (1 - u) + this.px(i + 1, j + 1) * u) * v;
+    return h === h ? h : 0;
+  }
+
+  prune(keep: (tx: number, ty: number) => boolean): void {
+    for (const [key, e] of this.tiles) {
+      if (e instanceof Promise) continue;
+      const [, xs, ys] = key.split('/');
+      if (!keep(+xs, +ys)) this.tiles.delete(key);
+    }
+  }
+}
+
+// ───────────────────────────── tiles ─────────────────────────────
+
+class FarTile {
+  readonly key: string;
+  readonly bounds: Bounds2;
+  mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial> | null = null;
+  tex: StorageTexture | null = null;
+  /** previous texture kept on screen while `tex` reloads after an imagery change */
+  oldTex: StorageTexture | null = null;
+  imgRemaining = 0;
+  imgStarted = false;
+  imgRetryAt = 0;
+  failed: number[] = [];
+  jobs: QueuedJob[] = [];
+  generation = 0;
+  constructor(readonly level: number, readonly z: number, readonly x: number, readonly y: number, frame: GeoFrame) {
+    this.key = tileKey(z, x, y);
+    this.bounds = frame.tileBounds(z, x, y);
+  }
+  get ready(): boolean {
+    return this.mesh !== null && this.imgStarted && (this.imgRemaining === 0 || this.oldTex !== null);
+  }
+}
+
+export interface FarConfig {
+  /** zooms, finest first */
+  zooms: number[];
+  /** grid cells per tile, per level */
+  cells: number[];
+  /** texture px per tile, per level (256 = one imagery tile at the tile's zoom, 512 = 2×2 at zoom+1) */
+  texPx: number[];
+}
+
+export const FAR_CONFIG: Record<'low' | 'medium' | 'high', FarConfig> = {
+  low: { zooms: [13, 12, 11, 10, 9], cells: [24, 24, 32, 32, 24], texPx: [256, 256, 256, 256, 256] },
+  medium: { zooms: [13, 12, 11, 10, 9], cells: [32, 40, 48, 48, 32], texPx: [512, 256, 256, 256, 256] },
+  high: { zooms: [13, 12, 11, 10, 9], cells: [48, 56, 64, 64, 40], texPx: [512, 512, 256, 256, 256] },
+};
+
+export class FarTerrain {
+  readonly group = new THREE.Group();
+  private tiles = new Map<string, FarTile>();
+  private dems = new Map<number, DemCache>();
+  private blockX: number[] = [];
+  private blockY: number[] = [];
+  private dirty = true;
+  private generation = 0;
+  stats = { tiles: 0, visible: 0, triangles: 0, textureBytes: 0, ready: 0 };
+
+  constructor(
+    private frame: GeoFrame,
+    private cfg: FarConfig,
+    private imagery: ImageryService,
+    private queue: TileQueue,
+    private uploader: Uploader,
+    private makeMaterial: () => THREE.MeshStandardMaterial,
+    private anisotropy: number,
+  ) {
+    this.group.name = 'terrain-far';
+    for (const z of cfg.zooms) this.dems.set(z - 2, new DemCache(frame, z - 2));
+  }
+
+  /** All levels' blocks loaded and displayable. */
+  get complete(): boolean {
+    for (const t of this.tiles.values()) if (!t.ready) return false;
+    return this.tiles.size > 0;
+  }
+
+  private dem(z: number): DemCache {
+    return this.dems.get(z - 2)!;
+  }
+
+  private inBlock(level: number, x: number, y: number): boolean {
+    const bx = this.blockX[level], by = this.blockY[level];
+    return x >= bx && x < bx + BLOCK && y >= by && y < by + BLOCK;
+  }
+
+  update(fx: number, fz: number, now: number): void {
+    const zooms = this.cfg.zooms;
+    // 1) blocks
+    let changed = false;
+    for (let l = 0; l < zooms.length; l++) {
+      const z = zooms[l];
+      // block = zoom-z tiles [2(p-1), 2(p+2)); finest: p = parent of the focus tile,
+      // coarser: p = parent of the finer level's p (finer block start = 2(fp-1) → fp = start/2 + 1)
+      let p: number, q: number;
+      if (l === 0) {
+        const t = this.frame.tileAt(fx, fz, z);
+        p = Math.floor(t.x / 2);
+        q = Math.floor(t.y / 2);
+      } else {
+        p = Math.floor((this.blockX[l - 1] / 2 + 1) / 2);
+        q = Math.floor((this.blockY[l - 1] / 2 + 1) / 2);
+      }
+      const bx = 2 * (p - 1), by = 2 * (q - 1);
+      if (bx !== this.blockX[l] || by !== this.blockY[l]) {
+        this.blockX[l] = bx;
+        this.blockY[l] = by;
+        changed = true;
+      }
+    }
+    if (changed) {
+      const needed = new Set<string>();
+      for (let l = 0; l < zooms.length; l++) {
+        const z = zooms[l], n = 2 ** z;
+        for (let j = 0; j < BLOCK; j++)
+          for (let i = 0; i < BLOCK; i++) {
+            const x = this.blockX[l] + i, y = this.blockY[l] + j;
+            if (y < 0 || y >= n) continue;
+            const key = tileKey(z, x, y);
+            needed.add(key);
+            if (!this.tiles.has(key)) this.tiles.set(key, new FarTile(l, z, x, y, this.frame));
+          }
+      }
+      for (const [key, t] of this.tiles)
+        if (!needed.has(key)) {
+          this.disposeTile(t);
+          this.tiles.delete(key);
+        }
+      for (let l = 0; l < zooms.length; l++) {
+        const z = zooms[l];
+        const d = this.dem(z);
+        const tx0 = this.blockX[l] >> 2, ty0 = this.blockY[l] >> 2;
+        d.prune((tx, ty) => tx >= tx0 - 1 && tx <= tx0 + 3 && ty >= ty0 - 1 && ty <= ty0 + 3);
+      }
+      this.dirty = true;
+    }
+
+    // 2) build geometry / start imagery
+    let builds = 0;
+    for (const t of this.tiles.values()) {
+      if (!t.imgStarted) this.startImagery(t);
+      else if (t.failed.length && now > t.imgRetryAt) this.retryImagery(t);
+      if (t.mesh || builds >= 6) continue;
+      const C = this.cfg.cells[t.level];
+      const cell = (t.bounds.maxX - t.bounds.minX) / C;
+      const b = t.bounds;
+      if (!this.dem(t.z).ensure(b.minX - cell, b.minZ - cell, b.maxX + cell, b.maxZ + cell, now)) continue;
+      this.buildTile(t);
+      builds++;
+      this.dirty = true;
+    }
+
+    // 3) which tiles to draw
+    if (this.dirty) {
+      this.dirty = false;
+      this.resolve();
+    }
+  }
+
+  private buildTile(t: FarTile): void {
+    const C = this.cfg.cells[t.level];
+    const { minX, minZ, maxX, maxZ } = t.bounds;
+    const size = maxX - minX, cell = size / C, B = C + 3;
+    const hb = new Float32Array(B * B);
+    const dem = this.dem(t.z);
+    for (let j = -1; j <= C + 1; j++) {
+      const z = j === 0 ? minZ : j === C ? maxZ : minZ + j * cell;
+      for (let i = -1; i <= C + 1; i++) {
+        const x = i === 0 ? minX : i === C ? maxX : minX + i * cell;
+        hb[(j + 1) * B + i + 1] = dem.sample(x, z);
+      }
+    }
+    const geo = buildGridGeometry(C, size, hb, size * 0.03);
+    const mat = this.makeMaterial();
+    const shown = t.oldTex ?? t.tex;
+    if (shown) mat.map = shown.texture;
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set((minX + maxX) / 2, 0, (minZ + maxZ) / 2);
+    mesh.updateMatrixWorld(true);
+    mesh.matrixAutoUpdate = false;
+    mesh.visible = false;
+    mesh.receiveShadow = false;
+    mesh.castShadow = false;
+    mesh.name = `terrain-far-${t.key}`;
+    t.mesh = mesh;
+    this.group.add(mesh);
+  }
+
+  private startImagery(t: FarTile): void {
+    const px = this.cfg.texPx[t.level];
+    const k = px / TILE_PX; // 1 or 2
+    t.tex = new StorageTexture(px, this.anisotropy);
+    if (t.mesh) t.mesh.material.map = t.tex.texture;
+    t.imgStarted = true;
+    t.imgRemaining = k * k;
+    t.failed.length = 0;
+    t.generation = this.generation;
+    this.queueImagery(t, Array.from({ length: k * k }, (_, i) => i));
+  }
+
+  private retryImagery(t: FarTile): void {
+    const list = t.failed.splice(0);
+    this.queueImagery(t, list);
+  }
+
+  private queueImagery(t: FarTile, list: number[]): void {
+    const px = this.cfg.texPx[t.level];
+    const k = px / TILE_PX;
+    const zi = t.z + Math.log2(k);
+    const tex = t.tex!;
+    const gen = t.generation;
+    for (const idx of list) {
+      const i = idx % k, j = Math.floor(idx / k);
+      const x = t.x * k + i, y = t.y * k + j;
+      const job: QueuedJob = {
+        cx: (t.bounds.minX + t.bounds.maxX) / 2,
+        cz: (t.bounds.minZ + t.bounds.maxZ) / 2,
+        tier: t.level <= 1 ? TIER.farFine : TIER.farCoarse,
+        run: async (signal) => {
+          const done = () => {
+            if (t.tex !== tex || t.generation !== gen) return;
+            if (t.imgRemaining > 0 && --t.imgRemaining === 0) {
+              this.dirty = true;
+              if (t.oldTex) {
+                t.oldTex.dispose();
+                t.oldTex = null;
+              }
+              if (t.mesh) t.mesh.material.map = tex.texture;
+            }
+          };
+          try {
+            const bmp = await this.imagery.loadTile(zi, x, y, signal);
+            if (t.tex !== tex || t.generation !== gen) return bmp.close();
+            this.uploader.push(tex, bmp, i * TILE_PX, j * TILE_PX, done);
+          } catch {
+            if (signal.aborted || t.tex !== tex) return;
+            // neutral for now (so the tile can be shown), retry later
+            if (!t.failed.includes(idx)) {
+              this.uploader.fillNeutral(tex, i * TILE_PX, j * TILE_PX, TILE_PX, TILE_PX, done);
+              t.failed.push(idx);
+            }
+            t.imgRetryAt = performance.now() + 20000;
+          }
+        },
+      };
+      t.jobs.push(this.queue.add(job));
+    }
+  }
+
+  /** Decide which tiles are drawn: a coarse tile in a finer level's hole is drawn until all 4 children are ready. */
+  private resolve(): void {
+    for (const t of this.tiles.values()) if (t.mesh) t.mesh.visible = false;
+    const L = this.cfg.zooms.length;
+    const coarse = L - 1;
+    let vis = 0, tris = 0;
+    const show = (t: FarTile) => {
+      if (!t.mesh || !t.ready) return;
+      t.mesh.visible = true;
+      vis++;
+      tris += (t.mesh.geometry.index!.count / 3) | 0;
+    };
+    const visit = (t: FarTile) => {
+      const l = t.level;
+      if (l > 0 && this.inBlock(l - 1, 2 * t.x, 2 * t.y)) {
+        const fz = this.cfg.zooms[l - 1];
+        const kids: FarTile[] = [];
+        for (let j = 0; j < 2; j++)
+          for (let i = 0; i < 2; i++) {
+            const c = this.tiles.get(tileKey(fz, 2 * t.x + i, 2 * t.y + j));
+            if (c) kids.push(c);
+          }
+        if (kids.length === 4 && kids.every((c) => c.ready)) {
+          for (const c of kids) visit(c);
+          return;
+        }
+      }
+      show(t);
+    };
+    for (const t of this.tiles.values()) if (t.level === coarse) visit(t);
+    let ready = 0, bytes = 0;
+    for (const t of this.tiles.values()) {
+      if (t.ready) ready++;
+      bytes += t.tex?.bytes ?? 0;
+    }
+    this.stats = { tiles: this.tiles.size, visible: vis, triangles: tris, textureBytes: bytes, ready };
+  }
+
+  /** Imagery source changed: reload all textures (old ones stay on screen until replaced). */
+  resetImagery(): void {
+    this.generation++;
+    for (const t of this.tiles.values()) {
+      for (const j of t.jobs) this.queue.cancel(j);
+      t.jobs.length = 0;
+      if (!t.tex) {
+        t.imgStarted = false;
+        continue;
+      }
+      this.uploader.drop(t.tex);
+      if (t.oldTex) t.tex.dispose();
+      else t.oldTex = t.tex;
+      const px = this.cfg.texPx[t.level];
+      t.tex = new StorageTexture(px, this.anisotropy);
+      t.imgRemaining = (px / TILE_PX) ** 2;
+      t.failed.length = 0;
+      t.generation = this.generation;
+      this.queueImagery(t, Array.from({ length: t.imgRemaining }, (_, i) => i));
+    }
+  }
+
+  private disposeTile(t: FarTile): void {
+    for (const j of t.jobs) this.queue.cancel(j);
+    t.jobs.length = 0;
+    if (t.tex) {
+      this.uploader.drop(t.tex);
+      t.tex.dispose();
+      t.tex = null;
+    }
+    t.oldTex?.dispose();
+    t.oldTex = null;
+    if (t.mesh) {
+      t.mesh.removeFromParent();
+      disposeGridGeometry(t.mesh.geometry);
+      t.mesh.material.dispose();
+      t.mesh = null;
+    }
+  }
+
+  dispose(): void {
+    for (const t of this.tiles.values()) this.disposeTile(t);
+    this.tiles.clear();
+  }
+}
