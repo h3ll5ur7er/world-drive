@@ -24,6 +24,7 @@ import {
 } from '../core/types';
 import { ElevationSource } from '../data/elevation';
 import { VectorTileSource } from '../data/vectorTiles';
+import { WorldGraph } from './graph';
 import { buildRoadChunk, type RoadChunk, type RoadSpawn } from './roads';
 import { buildScenery, buildWater, type SceneryChunk, type WaterChunk } from './scenery';
 import { Terrain, type TerrainChunk } from './terrain';
@@ -65,6 +66,8 @@ export class World implements GroundSampler {
   readonly vector: VectorTileSource;
   readonly terrain: Terrain;
   readonly group = new THREE.Group();
+  /** routable road graph of the loaded chunks (traffic, pedestrians) */
+  readonly graph = new WorldGraph();
   /** traffic drives on the left around the frame origin */
   readonly leftHandTraffic: boolean;
 
@@ -365,6 +368,7 @@ export class World implements GroundSampler {
       // Roads + terrain are enough to drive on: publish the chunk now, decorate it afterwards.
       this.chunks.set(key, chunk);
       this.lastChunk = null;
+      this.graph.addChunk(tx, ty, roads);
       await nextFrame();
 
       const hit = makeGroundHit();
@@ -474,6 +478,7 @@ export class World implements GroundSampler {
   private disposeChunk(c: Chunk): void {
     this.chunks.delete(c.key);
     if (this.lastChunk === c) this.lastChunk = null;
+    this.graph.removeChunk(c.tx, c.ty);
     this.group.remove(c.group);
     c.roads.dispose();
     c.water.dispose();

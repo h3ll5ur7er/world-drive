@@ -10,9 +10,13 @@ import { CameraRig } from './camera';
 import { CarVisual } from './car';
 import { DEFAULT_CAR, DEFAULT_START } from './core/config';
 import { GeoFrame, headingDeg } from './core/geo';
-import { ParkingPractice } from './game/parking';
+import { ParkingPractice, type ParkingKind } from './game/parking';
 import type { Settings, TransmissionMode } from './core/types';
 import { InputManager } from './input';
+import { Navigator, type NavUi } from './nav';
+import { Pedestrians } from './pedestrians';
+import { ActorRegistry, makeActor, type Actor } from './sim/actors';
+import { Traffic } from './traffic';
 import { UI, loadSettings, saveSettings, type HudFrame, type Place } from './ui';
 import { Vehicle } from './vehicle';
 import { Environment } from './world/environment';
@@ -36,6 +40,11 @@ interface Session {
   car: CarVisual;
   rig: CameraRig;
   parking: ParkingPractice;
+  actors: ActorRegistry;
+  player: Actor;
+  traffic: Traffic;
+  pedestrians: Pedestrians;
+  nav: Navigator;
   ready: boolean;
 }
 
@@ -93,14 +102,18 @@ class Game {
         this.audio.setPaused(paused);
       },
       onResetCar: () => this.resetCar(),
+      onNavigate: (place) => {
+        const s = this.session;
+        if (s && s.ready) void s.nav.setDestination(place, s.vehicle.telemetry);
+      },
     });
 
     window.addEventListener('resize', () => this.resize());
     window.addEventListener('keydown', (e) => {
-      if (e.code !== 'KeyK' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      if ((e.code !== 'KeyK' && e.code !== 'KeyJ') || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
-      this.toggleParking();
+      this.toggleParking(e.code === 'KeyJ' ? 'bay' : 'parallel');
     });
     window.addEventListener('keydown', () => void this.audio.unlock(), { once: true });
     window.addEventListener('pointerdown', () => void this.audio.unlock(), { once: true });
@@ -129,6 +142,9 @@ class Game {
     const s = this.session;
     if (!s) return;
     this.session = null;
+    s.nav.dispose();
+    s.traffic.dispose();
+    s.pedestrians.dispose();
     s.parking.dispose();
     s.vehicle.dispose();
     s.car.dispose();
@@ -173,7 +189,64 @@ class Game {
         leftHandTraffic: world.leftHandTraffic,
         toast: (text, ms, kind) => this.ui.toast(text, ms, kind),
       });
-      const session: Session = { frame, scene, physics, world, env, vehicle, car, rig, parking, ready: false };
+      const toast = (text: string, ms?: number, kind?: 'info' | 'warn') => this.ui.toast(text, ms, kind);
+      const actors = new ActorRegistry();
+      const player = actors.add(makeActor('player', DEFAULT_CAR.length / 2, DEFAULT_CAR.width / 2));
+      const traffic = new Traffic({
+        scene,
+        rapier: RAPIER,
+        physics,
+        graph: world.graph,
+        ground: world,
+        actors,
+        quality: settings.quality,
+        density: settings.traffic,
+        leftHandTraffic: world.leftHandTraffic,
+        toast,
+      });
+      const pedestrians = new Pedestrians({
+        scene,
+        rapier: RAPIER,
+        physics,
+        graph: world.graph,
+        ground: world,
+        actors,
+        quality: settings.quality,
+        density: settings.pedestrians,
+        leftHandTraffic: world.leftHandTraffic,
+        toast,
+      });
+      traffic.setNight(env.isNight);
+      pedestrians.setNight(env.isNight);
+      const navUi = this.ui as unknown as Partial<NavUi>;
+      const nav = new Navigator({
+        frame,
+        ui: {
+          setRoute: (route, destination) => navUi.setRoute?.(route, destination),
+          setGuidance: (g) => navUi.setGuidance?.(g),
+        },
+        scene,
+        ground: world,
+        settings: () => this.settings,
+        toast,
+      });
+      const session: Session = {
+        frame,
+        scene,
+        physics,
+        world,
+        env,
+        vehicle,
+        car,
+        rig,
+        parking,
+        actors,
+        player,
+        traffic,
+        pedestrians,
+        nav,
+        ready: false,
+      };
       this.session = session;
 
       await world.loadInitial(0, 0, (f, label) => this.ui.showLoading(f, label));
@@ -236,6 +309,8 @@ class Game {
     s.vehicle.updateTelemetry(0);
     s.car.update(s.vehicle.telemetry, 0);
     if (snapCamera) s.rig.reset(s.vehicle.telemetry);
+    s.traffic?.clear();
+    s.pedestrians?.clear();
     this.waterTime = 0;
     this.notLoadedTime = 0;
   }
@@ -285,10 +360,18 @@ class Game {
         if (s) {
           s.env.setTimeOfDay(next.timeOfDay);
           s.car.setNight(s.env.isNight);
+          s.traffic.setNight(s.env.isNight);
+          s.pedestrians.setNight(s.env.isNight);
         }
         break;
       case 'mirrors':
         s?.car.setMirrorsEnabled(next.mirrors);
+        break;
+      case 'traffic':
+        s?.traffic.setDensity(next.traffic);
+        break;
+      case 'pedestrians':
+        s?.pedestrians.setDensity(next.pedestrians);
         break;
       case 'imagery':
         if (s) {
@@ -311,17 +394,23 @@ class Game {
     }
   }
 
-  private toggleParking(): void {
+  private toggleParking(kind: ParkingKind): void {
     const s = this.session;
     if (!s || !s.ready || this.ui.paused) return;
     const tel = s.vehicle.telemetry;
     if (s.parking.active && !s.parking.isFinished) {
       s.parking.stop();
       this.ui.toast('Parking practice ended', 2000);
-    } else if (!s.parking.start(tel)) {
+    } else if (!s.parking.start(tel, kind)) {
       // after a scored attempt K moves on to the next exercise; if there is no room for one, just end it
       if (s.parking.active) s.parking.stop();
-      this.ui.toast('No suitable street for parking practice here — drive onto a straight street and press K', 4500, 'warn');
+      this.ui.toast(
+        kind === 'bay'
+          ? 'No room for bay parking here — try a wider street or a car park and press J'
+          : 'No suitable street for parking practice here — drive onto a straight street and press K',
+        4500,
+        'warn',
+      );
     }
   }
 
@@ -370,6 +459,18 @@ class Game {
       s.vehicle.updateTelemetry(this.acc / PHYSICS_DT);
       this.watchdogs(s, dt);
       s.parking.update(tel, dt);
+      // publish the player to the other road users, then let them move
+      const pl = s.player;
+      pl.x = tel.position.x;
+      pl.y = tel.position.y;
+      pl.z = tel.position.z;
+      pl.vx = tel.velocity.x;
+      pl.vz = tel.velocity.z;
+      FWD.set(0, 0, -1).applyQuaternion(tel.quaternion);
+      pl.heading = Math.atan2(FWD.x, -FWD.z);
+      s.traffic.update(tel, dt, this.camera);
+      s.pedestrians.update(tel, dt, this.camera);
+      s.nav.update(tel, dt);
     }
 
     s.car.update(tel, paused ? 0 : dt);

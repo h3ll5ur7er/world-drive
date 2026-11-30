@@ -107,6 +107,9 @@ interface Parked {
   corners: Float64Array;
 }
 
+/** 'parallel' = kerb-side parallel parking, 'bay' = reversing into a perpendicular bay */
+export type ParkingKind = 'parallel' | 'bay';
+
 export class ParkingPractice {
   private readonly ctx: ParkingContext;
   private readonly hit: GroundHit = makeGroundHit();
@@ -205,7 +208,7 @@ export class ParkingPractice {
   }
 
   /** Set up a new exercise near the car (or the next variant if one is active). Returns false if no suitable spot was found. */
-  start(tel: VehicleTelemetry): boolean {
+  start(tel: VehicleTelemetry, _kind: ParkingKind = 'parallel'): boolean {
     if (this.active) this.stop();
     const ctx = this.ctx;
     const spec = ctx.spec;

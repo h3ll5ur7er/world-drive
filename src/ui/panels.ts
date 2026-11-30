@@ -1,5 +1,5 @@
 /** Settings panel, controls help (generated from BINDINGS) and shared option texts. */
-import type { ImageryChoice, Quality, Settings, TransmissionMode } from '../core/types';
+import type { Density, ImageryChoice, Quality, Settings, TransmissionMode } from '../core/types';
 import { BINDINGS, keyLabel, type Action, type Binding } from '../input/bindings';
 import { h } from './dom';
 
@@ -22,11 +22,26 @@ const QUALITY: { value: Quality; title: string; note: string }[] = [
   { value: 'high', title: 'High', note: 'Far view distance and full detail — needs a decent GPU.' },
 ];
 
-const TOGGLES: { key: 'showMinimap' | 'showInputs' | 'steeringAssist' | 'mirrors'; title: string; note: string }[] = [
+const TRAFFIC: { value: Density; title: string; note: string }[] = [
+  { value: 'off', title: 'Off', note: 'Empty roads — good for practising manoeuvres in peace.' },
+  { value: 'light', title: 'Light', note: 'A car now and then.' },
+  { value: 'normal', title: 'Normal', note: 'Everyday traffic.' },
+  { value: 'busy', title: 'Busy', note: 'Rush hour (costs some performance).' },
+];
+
+const PEDESTRIANS: { value: Density; title: string; note: string }[] = [
+  { value: 'off', title: 'Off', note: 'Nobody about.' },
+  { value: 'light', title: 'Few', note: 'A few people on the pavements.' },
+  { value: 'normal', title: 'Normal', note: 'People walking and crossing — watch out near junctions.' },
+  { value: 'busy', title: 'Busy', note: 'Crowded pavements (costs some performance).' },
+];
+
+const TOGGLES: { key: 'showMinimap' | 'showInputs' | 'steeringAssist' | 'mirrors' | 'voiceGuidance'; title: string; note: string }[] = [
   { key: 'showMinimap', title: 'Minimap', note: 'Rotating street map in the corner (M opens the big map).' },
   { key: 'showInputs', title: 'Pedal & steering bars', note: 'Shows throttle, brake, clutch and steering — handy while learning the clutch.' },
   { key: 'steeringAssist', title: 'Steering assist', note: 'Keyboard steering gets gentler at speed.' },
   { key: 'mirrors', title: 'Mirrors', note: 'Rear-view and side mirrors (costs some performance).' },
+  { key: 'voiceGuidance', title: 'Voice guidance', note: 'Spoken turn-by-turn directions while navigating.' },
 ];
 
 type Change = <K extends keyof Settings>(key: K, value: Settings[K]) => void;
@@ -86,7 +101,10 @@ export class SettingsPanel {
     ], (v) => change('units', v));
     const img = radioGroup('im', 'Aerial imagery', IMAGERY, (v) => change('imagery', v));
     const q = radioGroup('q', 'Graphics quality', QUALITY, (v) => change('quality', v));
+    const traffic = radioGroup('tf', 'Traffic', TRAFFIC, (v) => change('traffic', v));
+    const peds = radioGroup('pd', 'Pedestrians', PEDESTRIANS, (v) => change('pedestrians', v));
     this.setters.push((s) => tr.set(s.transmission), (s) => units.set(s.units), (s) => img.set(s.imagery), (s) => q.set(s.quality));
+    this.setters.push((s) => traffic.set(s.traffic), (s) => peds.set(s.pedestrians));
 
     // sliders
     const slider = (label: string, min: number, max: number, step: number, fmt: (v: number) => string, note: (v: number) => string, on: (v: number) => void, get: (s: Settings) => number) => {
@@ -129,7 +147,7 @@ export class SettingsPanel {
       'div',
       { class: 'wd-settings' },
       h('section', { class: 'wd-sgroup' }, h('h3', { text: 'Driving' }), tr.el, units.el),
-      h('section', { class: 'wd-sgroup' }, h('h3', { text: 'World' }), img.el, tod),
+      h('section', { class: 'wd-sgroup' }, h('h3', { text: 'World' }), traffic.el, peds.el, img.el, tod),
       h('section', { class: 'wd-sgroup' }, h('h3', { text: 'Display & sound' }), q.el, vol),
       h('section', { class: 'wd-sgroup' }, h('h3', { text: 'Assists & HUD' }), toggles),
     );

@@ -31,6 +31,7 @@ export type Action =
   | 'reset'
   | 'cycleTransmission'
   | 'parking'
+  | 'parkingBay'
   | 'pause';
 
 export interface Binding {
@@ -70,7 +71,8 @@ export const BINDINGS: Binding[] = [
   { action: 'cycleCamera', label: 'Change camera', keys: ['KeyC'], gamepad: 'Y', group: 'View & game' },
   { action: 'lookBack', label: 'Look back (hold)', keys: ['KeyB'], gamepad: 'R3', group: 'View & game' },
   { action: 'reset', label: 'Reset car onto the road', keys: ['Backspace'], gamepad: 'Back', group: 'View & game' },
-  { action: 'parking', label: 'Parking practice (start / stop)', keys: ['KeyK'], gamepad: '', group: 'View & game' },
+  { action: 'parking', label: 'Parallel parking practice (start / stop)', keys: ['KeyK'], gamepad: '', group: 'View & game' },
+  { action: 'parkingBay', label: 'Reverse bay parking practice (start / stop)', keys: ['KeyJ'], gamepad: '', group: 'View & game' },
   { action: 'pause', label: 'Pause / menu', keys: ['Escape', 'KeyP'], gamepad: '', group: 'View & game' },
 ];
 

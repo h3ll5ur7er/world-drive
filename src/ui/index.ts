@@ -27,6 +27,8 @@ export interface UICallbacks {
   onSettingsChange(s: Settings, key: keyof Settings): void;
   onPauseChange(paused: boolean): void;
   onResetCar(): void;
+  /** "Navigate here" from the map / location picker; null = cancel navigation */
+  onNavigate?(place: Place | null): void;
 }
 
 export interface HudFrame {

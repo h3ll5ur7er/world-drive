@@ -297,7 +297,7 @@ export interface DriveInput {
   steer: number;
   /** true if `steer` comes from an analogue device (no keyboard smoothing needed) */
   steerAnalog: boolean;
-  /** edge-triggered actions, true only on the frame they were pressed */
+  /** edge-triggered actions, true only on the frame they were pressed (horn and lookBack are held levels) */
   shiftUp: boolean;
   shiftDown: boolean;
   /** direct gear selection (H-shifter / number keys): -1, 0, 1..n, or null for none */
@@ -322,6 +322,8 @@ export interface DriveInput {
 
 export type ImageryChoice = 'auto' | 'swissimage' | 'esri' | 's2cloudless';
 export type Quality = 'low' | 'medium' | 'high';
+/** How many AI road users are around. */
+export type Density = 'off' | 'light' | 'normal' | 'busy';
 
 /** User settings, persisted in localStorage by the UI module. */
 export interface Settings {
@@ -340,6 +342,12 @@ export interface Settings {
   steeringAssist: boolean;
   /** render the rear-view / side mirrors (costs extra render passes) */
   mirrors: boolean;
+  /** AI cars on the roads */
+  traffic: Density;
+  /** people on pavements, footpaths and crossings */
+  pedestrians: Density;
+  /** spoken turn-by-turn instructions while navigating */
+  voiceGuidance: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -353,4 +361,7 @@ export const DEFAULT_SETTINGS: Settings = {
   showInputs: true,
   steeringAssist: true,
   mirrors: true,
+  traffic: 'normal',
+  pedestrians: 'normal',
+  voiceGuidance: true,
 };

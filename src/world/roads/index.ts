@@ -40,6 +40,8 @@ export interface RoadChunk {
   /** Nearest point on a car-drivable road within maxDist, in the correct (right-hand) lane, heading along the direction of travel. */
   /** `streetsOnly` skips driveways, parking aisles and tracks (used to pick a sensible spawn point). */
   nearestRoad(x: number, z: number, maxDist: number, streetsOnly?: boolean): RoadSpawn | null;
+  /** Centrelines of this chunk for the routable world graph (see world/graph.ts). Optional until implemented. */
+  graphEdges?(): import('../graph').EdgeInput[];
   dispose(): void;
 }
 

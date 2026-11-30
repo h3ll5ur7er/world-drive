@@ -7,6 +7,8 @@ const ENUMS: { [K in keyof Settings]?: readonly string[] } = {
   units: ['kmh', 'mph'],
   imagery: ['auto', 'swissimage', 'esri', 's2cloudless'],
   quality: ['low', 'medium', 'high'],
+  traffic: ['off', 'light', 'normal', 'busy'],
+  pedestrians: ['off', 'light', 'normal', 'busy'],
 };
 
 /** Merge an untrusted object over DEFAULT_SETTINGS, dropping invalid fields. */
