@@ -49,6 +49,8 @@ interface Upload {
   x: number;
   y: number;
   done?: () => void;
+  /** regenerate mipmaps after this copy (if it is the last one into dst in its batch) */
+  mips: boolean;
 }
 
 export class Uploader {
@@ -77,14 +79,14 @@ export class Uploader {
   }
 
   /** Queue a copy of `src` (any size) to (x,y) of dst; the bitmap is closed after the copy. */
-  push(dst: StorageTexture, src: ImageBitmap, x: number, y: number, done?: () => void): void {
-    this.q.push({ dst, src, x, y, done });
+  push(dst: StorageTexture, src: ImageBitmap, x: number, y: number, done?: () => void, mips = true): void {
+    this.q.push({ dst, src, x, y, done, mips });
   }
 
   /** Queue a neutral fill of the rectangle (multiples of TILE_PX). */
   fillNeutral(dst: StorageTexture, x: number, y: number, w: number, h: number, done?: () => void): void {
     for (let j = 0; j < h; j += TILE_PX)
-      for (let i = 0; i < w; i += TILE_PX) this.q.push({ dst, src: null, x: x + i, y: y + j, done: i + TILE_PX >= w && j + TILE_PX >= h ? done : undefined });
+      for (let i = 0; i < w; i += TILE_PX) this.q.push({ dst, src: null, x: x + i, y: y + j, done: i + TILE_PX >= w && j + TILE_PX >= h ? done : undefined, mips: true });
   }
 
   /** Drop queued uploads into a texture that is about to be disposed. */
@@ -136,7 +138,7 @@ export class Uploader {
       let last = true;
       for (let k = i + 1; k < batch.length; k++) if (batch[k].dst === u.dst) { last = false; break; }
       const tex = u.dst.texture;
-      tex.mipmapsAutoUpdate = last;
+      tex.mipmapsAutoUpdate = last && u.mips;
       this.pos.set(u.x, u.y);
       if (u.src) {
         this.holder.image = u.src;

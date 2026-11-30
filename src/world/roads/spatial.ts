@@ -35,6 +35,8 @@ export class RoadQueries {
   private readonly mFill: number;
   /** per-edge: deform influence beyond the ribbon edge */
   private readonly eInf: Float64Array;
+  /** per-edge: hw + influence (max centreline distance with any effect) */
+  private readonly eLim: Float64Array;
   // deform scratch (no per-call allocation)
   private readonly dEdge = new Int32Array(48);
   private readonly dDist = new Float64Array(48);
@@ -73,7 +75,9 @@ export class RoadQueries {
       const blend = e.chain === 'tunnel' ? 25 : e.chain ? 3 : 10;
       this.eInf[e.id] = Math.max(this.mCut, this.mFill) + blend;
     }
-    this.dg = new Grid(b.minX - M, b.minZ - M, b.maxX + M, b.maxZ + M, 16);
+    this.eLim = new Float64Array(net.edges.length);
+    for (const e of net.edges) this.eLim[e.id] = e.style.hw + this.eInf[e.id];
+    this.dg = new Grid(b.minX - M, b.minZ - M, b.maxX + M, b.maxZ + M, 12);
     const db = new Float64Array(nS * 4);
     for (let k = 0; k < nS; k++) {
       const e = net.edges[net.sEdge[k]];
@@ -162,6 +166,42 @@ export class RoadQueries {
     return true;
   }
 
+  /**
+   * Height of the highest-priority at-grade ribbon with priority > `prio` covering (x,z)
+   * whose height is within 0.8 m of `href`; NaN if none.
+   */
+  dominantHeight(x: number, z: number, prio: number, href: number): number {
+    const g = this.sg;
+    const c = g.cellOf(x, z);
+    if (c < 0) return NaN;
+    const edges = this.net.edges;
+    let bestP = prio, bestH = NaN;
+    for (let q = g.start[c], q1 = g.start[c + 1]; q < q1; q++) {
+      const it = g.items[q];
+      const e = edges[this.itemEdge(it)];
+      if (e.style.prio <= bestP || e.chain === 'bridge' || e.chain === 'pier') continue;
+      const h = this.itemHeight(it, x, z);
+      if (h !== h || Math.abs(h - href) > 0.8) continue;
+      bestP = e.style.prio;
+      bestH = h;
+    }
+    return bestH;
+  }
+
+  /** Diagnostics: every item covering (x,z) as [styleKey, edgeId, height]. */
+  debugAt(x: number, z: number): [string, number, number][] {
+    const g = this.sg;
+    const c = g.cellOf(x, z);
+    const out: [string, number, number][] = [];
+    if (c < 0) return out;
+    for (let q = g.start[c]; q < g.start[c + 1]; q++) {
+      const it = g.items[q];
+      const h = this.itemHeight(it, x, z);
+      if (h === h) out.push([this.net.edges[this.itemEdge(it)].style.key + (it >= this.nSeg ? ':fill' : ''), this.itemEdge(it), h]);
+    }
+    return out;
+  }
+
   deform(x: number, z: number, raw: number): number {
     const g = this.dg;
     const c = g.cellOf(x, z);
@@ -170,12 +210,19 @@ export class RoadQueries {
     const edges = net.edges;
     const dE = this.dEdge, dD = this.dDist, dS = this.dSeg;
     let m = 0;
+    const sx0 = net.sx0, sz0 = net.sz0, sdx = net.sdx, sdz = net.sdz, slen = net.slen, sEdge = net.sEdge, eLim = this.eLim;
     for (let q = g.start[c], q1 = g.start[c + 1]; q < q1; q++) {
       const k = g.items[q];
-      const ei = net.sEdge[k];
-      const e = edges[ei];
-      const d = distSeg(x, z, net.sx0[k], net.sz0[k], net.sx1[k], net.sz1[k]) - e.style.hw;
-      if (d > this.eInf[ei]) continue;
+      const ei = sEdge[k];
+      const rx = x - sx0[k], rz = z - sz0[k];
+      let t = rx * sdx[k] + rz * sdz[k];
+      const L = slen[k];
+      t = t < 0 ? 0 : t > L ? L : t;
+      const px = rx - sdx[k] * t, pz = rz - sdz[k] * t;
+      const d2 = px * px + pz * pz;
+      const lim = eLim[ei];
+      if (d2 > lim * lim) continue;
+      const d = Math.sqrt(d2) - edges[ei].style.hw;
       let j = 0;
       while (j < m && dE[j] !== ei) j++;
       if (j < m) {

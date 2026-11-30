@@ -32,6 +32,45 @@ export interface TerrainUniforms {
   uMaskOrigin: THREE.IUniform<THREE.Vector2>;
   uChunkSize: THREE.IUniform<number>;
   uCurv: THREE.IUniform<number>;
+  uNoise: THREE.IUniform<THREE.Texture | null>;
+  uGrain: THREE.IUniform<number>;
+}
+
+/** Tileable fractal value noise (R8, 256²) used as close-range ground grain. */
+export function makeGrainTexture(anisotropy: number): THREE.DataTexture {
+  const S = 256;
+  const out = new Float32Array(S * S);
+  let seed = 1234567;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  for (let o = 0, amp = 1, cells = 8; o < 5; o++, amp *= 0.55, cells *= 2) {
+    const g = new Float32Array(cells * cells);
+    for (let i = 0; i < g.length; i++) g[i] = rnd();
+    const k = S / cells;
+    for (let y = 0; y < S; y++)
+      for (let x = 0; x < S; x++) {
+        const gx = x / k, gy = y / k;
+        const x0 = Math.floor(gx), y0 = Math.floor(gy);
+        let fx = gx - x0, fy = gy - y0;
+        fx = fx * fx * (3 - 2 * fx);
+        fy = fy * fy * (3 - 2 * fy);
+        const x1 = (x0 + 1) % cells, y1 = (y0 + 1) % cells;
+        const a = g[y0 * cells + x0], b = g[y0 * cells + x1], c = g[y1 * cells + x0], d = g[y1 * cells + x1];
+        out[y * S + x] += amp * ((a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy);
+      }
+  }
+  let mn = Infinity, mx = -Infinity;
+  for (const v of out) (mn = Math.min(mn, v)), (mx = Math.max(mx, v));
+  const data = new Uint8Array(S * S);
+  for (let i = 0; i < data.length; i++) data[i] = Math.round(((out[i] - mn) / (mx - mn)) * 255);
+  const t = new THREE.DataTexture(data, S, S, THREE.RedFormat, THREE.UnsignedByteType);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.generateMipmaps = true;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  t.anisotropy = anisotropy;
+  t.unpackAlignment = 1;
+  t.needsUpdate = true;
+  return t;
 }
 
 /** Effective earth radius incl. standard atmospheric refraction (k = 0.13). */
@@ -52,6 +91,8 @@ export function makeTerrainUniforms(): TerrainUniforms {
     uMaskOrigin: { value: new THREE.Vector2() },
     uChunkSize: { value: 1 },
     uCurv: { value: 1 / (2 * R_EFF) },
+    uNoise: { value: null },
+    uGrain: { value: 0.4 },
   };
 }
 
@@ -89,6 +130,8 @@ export function makeNearMaterial(u: TerrainUniforms): THREE.MeshStandardMaterial
     shader.uniforms.uDetailOrigin = u.uDetailOrigin;
     shader.uniforms.uDetailMod = u.uDetailMod;
     shader.uniforms.uDetailTile = u.uDetailTile;
+    shader.uniforms.uNoise = u.uNoise;
+    shader.uniforms.uGrain = u.uGrain;
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec2 vTerrXZ;')
       .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\nvTerrXZ = (modelMatrix * vec4(transformed, 1.0)).xz;');
@@ -103,6 +146,8 @@ uniform sampler2D uDetailValid;
 uniform vec2 uDetailOrigin;
 uniform vec2 uDetailMod;
 uniform float uDetailTile;
+uniform sampler2D uNoise;
+uniform float uGrain;
 `,
       )
       .replace(
@@ -121,13 +166,19 @@ uniform float uDetailTile;
       w *= smoothstep(0.0, 1.0, min(e.x, e.y));
     }
     terrCol = mix(terrCol, dcol, w);
+    // close-range grain so magnified imagery next to the car does not look like a smear
+    float gfade = 1.0 - smoothstep(20.0, 80.0, length(vViewPosition));
+    if (gfade > 0.0) {
+      float g = texture2D(uNoise, vTerrXZ * 0.31).r * 0.55 + texture2D(uNoise, vTerrXZ * 1.37).r * 0.45 - 0.5;
+      terrCol.rgb *= 1.0 + g * uGrain * gfade;
+    }
   }
   terrCol.rgb = terrainGrade(terrCol.rgb);
   diffuseColor *= terrCol;
 #endif`,
       );
   };
-  m.customProgramCacheKey = () => 'wd-terrain-near-v1';
+  m.customProgramCacheKey = () => 'wd-terrain-near-v2';
   return m;
 }
 

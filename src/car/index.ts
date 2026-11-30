@@ -10,7 +10,7 @@ import { Wheels } from './wheels';
 import { Interior } from './interior';
 import { Mirrors } from './mirrors';
 import { SkidMarks } from './skids';
-import { grilleTexture, headlightTextures, honeycombTexture, plateTexture, tailTexture } from './textures';
+import { grilleTexture, headlightTextures, honeycombTexture, lowBeamCookie, plateTexture, tailTexture } from './textures';
 
 export interface CarVisualOptions {
   color?: THREE.ColorRepresentation;
@@ -59,7 +59,7 @@ export class CarVisual {
     const lampP = { polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2 };
     this.mats.set(
       'paint',
-      new THREE.MeshPhysicalMaterial({ color: opts.color ?? 0xb0151d, metalness: 0.3, roughness: 0.4, clearcoat: 0.7, clearcoatRoughness: 0.08 }),
+      new THREE.MeshPhysicalMaterial({ color: opts.color ?? 0xb0151d, metalness: 0.3, roughness: 0.42, clearcoat: 0.55, clearcoatRoughness: 0.1 }),
     );
     this.mats.set(
       'glass',
@@ -105,10 +105,13 @@ export class CarVisual {
     this.group.add(this.wheels.spin, this.wheels.hub);
 
     // ── headlight sources (only visible at night) ──
+    const cookie = lowBeamCookie();
+    this.textures.push(cookie);
     for (const p of built.headlightPos) {
-      const s = new THREE.SpotLight(0xfff4e0, 0, 90, 0.5, 0.55, 1.4);
+      const s = new THREE.SpotLight(0xfff2dc, 0, 150, 0.6, 0.35, 1.3);
+      s.map = cookie;
       s.position.copy(p);
-      s.target.position.set(p.x * 1.6, p.y - 1.4, p.z - 30);
+      s.target.position.set(p.x * 1.3, p.y - 0.55, p.z - 30);
       s.visible = false;
       s.castShadow = false;
       this.group.add(s, s.target);
@@ -130,7 +133,7 @@ export class CarVisual {
     // lamps
     const L = this.lamp;
     const lights = tel.headlights;
-    L.head.emissiveIntensity = lights ? 2.6 : tel.engineRunning ? 0.9 : 0.05;
+    L.head.emissiveIntensity = lights ? 2.6 : tel.engineRunning ? 0.35 : 0.02;
     L.tail.emissiveIntensity = lights ? 0.9 : 0.0;
     L.brake.emissiveIntensity = tel.brakeLights ? 4 : lights ? 0.5 : 0;
     L.reverse.emissiveIntensity = tel.reverseLights ? 3 : 0;
@@ -139,7 +142,7 @@ export class CarVisual {
     L.indL.emissiveIntensity = lit && (ind === 'left' || ind === 'hazard') ? 4 : 0;
     L.indR.emissiveIntensity = lit && (ind === 'right' || ind === 'hazard') ? 4 : 0;
     const spotOn = this.night && lights;
-    for (const s of this.spots) s.intensity = spotOn ? 160 : 0;
+    for (const s of this.spots) s.intensity = spotOn ? this.headlightIntensity : 0;
 
     // world-space effects
     const parent = this.group.parent;
@@ -150,6 +153,8 @@ export class CarVisual {
     this.skids.update(tel, dt);
   }
   private lastPos = new THREE.Vector3(1e9, 0, 0);
+  /** candela-ish intensity of each headlight SpotLight at night (tune to the scene exposure) */
+  headlightIntensity = 500;
 
   setInteriorView(on: boolean): void {
     this.interiorView = on;

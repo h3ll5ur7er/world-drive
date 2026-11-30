@@ -92,7 +92,7 @@ export function styleFor(f: RoadFeature): RoadStyle | null {
       if (cls === 'motorway') mark = MARK_EDGES | MARK_LANES * 3;
       else if (ow) mark = cls === 'trunk' ? MARK_EDGES | MARK_LANES * 2 : cls === 'tertiary' ? 0 : MARK_EDGES;
       else mark = MARK_CENTRE_DASH | (cls === 'tertiary' ? 0 : MARK_EDGES);
-      return mk(`${cls}:${ow}`, {
+      return mk(`${cls}:${ow}:${unpaved}`, {
         kind: 'road', hw: w / 2, prio: cls === 'tertiary' || cls === 'secondary' ? 4 : 5, drivable: true,
         surface: unpaved ? Surface.Gravel : Surface.Asphalt, color: unpaved ? GRAVEL : ASPHALT, mark: unpaved ? 0 : mark,
         fillet: cls === 'motorway' || cls === 'trunk' ? 8 : 6, cornerR: cls === 'motorway' ? 60 : cls === 'tertiary' ? 14 : 20,
@@ -112,7 +112,7 @@ export function styleFor(f: RoadFeature): RoadStyle | null {
     }
     case 'service': {
       const w = sub === 'parking_aisle' ? 5 : sub === 'driveway' ? 3 : ow ? 3.4 : 3.6;
-      return mk(`service:${sub}:${unpaved}`, {
+      return mk(`service:${sub}:${unpaved}:${ow}`, {
         kind: 'road', hw: w / 2, prio: 2, drivable: true, surface: unpaved ? Surface.Gravel : Surface.Asphalt,
         color: unpaved ? GRAVEL : ASPHALT_MINOR, mark: 0, fillet: 3, cornerR: 6, spacing: 4,
       });

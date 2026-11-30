@@ -247,7 +247,27 @@ function frame() {
   sun.target.position.copy(tel.position);
   car.renderMirrors(renderer, scene);
   renderer.render(scene, camera);
+  if (P.get('mdbg') === '1') {
+    // show the raw mirror render targets (unflipped camera images) along the bottom
+    const list = (car as unknown as { mirrors: { list: { rt: THREE.WebGLRenderTarget }[] } }).mirrors.list;
+    renderer.autoClear = false;
+    let x = 0;
+    for (const m of list) {
+      const w = m.rt.width * 1.5;
+      const h = m.rt.height * 1.5;
+      dbgMat.map = m.rt.texture;
+      renderer.setViewport(x, 0, w, h);
+      renderer.render(dbgScene, dbgCam);
+      x += w + 6;
+    }
+    renderer.setViewport(0, 0, innerWidth, innerHeight);
+    renderer.autoClear = true;
+  }
 }
+const dbgMat = new THREE.MeshBasicMaterial();
+const dbgScene = new THREE.Scene();
+dbgScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), dbgMat));
+const dbgCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
 // statistics for the report
 function stats() {

@@ -1,40 +1,70 @@
 /**
  * Geometry generation: road ribbons per render layer (+ skirts), junction
  * fills (round caps + kerb-return fillets), bridge decks / parapets /
- * pillars, piers, rails. Everything is merged into one mesh per layer plus
- * one structure mesh per chunk. Only geometry inside the chunk core is
- * emitted (ribbons are cut at the exact core-border crossing samples).
+ * pillars, piers, rails. Everything is merged into one mesh per non-empty
+ * layer plus one structure mesh per chunk. Only geometry inside the chunk
+ * core is emitted (ribbons are cut at the exact core-border crossings).
+ *
+ * Layers (see material.ts): 0 = junction fills + skirts (no polygon
+ * offset), 1 = paths / tracks / rail beds / piers, then for priorities 2..5
+ * a pair [junction pieces of non-master branches, normal ribbons], each
+ * pulled further towards the camera with polygonOffset. So at overlaps the
+ * more important road always wins, and minor-road markings never show on
+ * top of a major road.
  */
 import * as THREE from 'three';
 import type { Quality } from '../../core/types';
-import { CONCRETE_COLOR, RAIL_COLOR, RAILING_COLOR, SKIRT_COLOR, type RoadStyle } from './classes';
+import { Surface } from '../../core/types';
+import { CONCRETE_COLOR, RAIL_COLOR, RAILING_COLOR, SKIRT_COLOR } from './classes';
 import { N_LAYERS, roadLayerMaterials, structureMaterial } from './material';
 import type { Edge, RoadNet } from './network';
 import type { FillTris, RoadQueries } from './spatial';
-import { Surface } from '../../core/types';
 
 const MARK_ROAD = 64;
 
+/** Growable typed-array mesh builder. */
 class MB {
-  p: number[] = [];
-  n: number[] = [];
-  c: number[] = [];
-  m: number[] = [];
-  t: number[] = [];
-  i: number[] = [];
-  constructor(readonly ox: number, readonly oz: number, readonly marks: boolean) {}
-  get count(): number {
-    return this.p.length / 3;
+  p: Float32Array;
+  n: Float32Array;
+  c: Float32Array;
+  m: Float32Array;
+  t: Float32Array;
+  i: Uint32Array;
+  nv = 0;
+  ni = 0;
+  constructor(readonly ox: number, readonly oz: number, readonly marks: boolean, cap = 1024) {
+    this.p = new Float32Array(3 * cap);
+    this.n = new Float32Array(3 * cap);
+    this.c = new Float32Array(3 * cap);
+    this.i = new Uint32Array(3 * cap);
+    this.m = new Float32Array(marks ? 4 * cap : 0);
+    this.t = new Float32Array(marks ? 2 * cap : 0);
+  }
+  private growV(): void {
+    const cap = (this.p.length / 3) * 2;
+    const g = (a: Float32Array, k: number) => { const b = new Float32Array(cap * k); b.set(a); return b; };
+    this.p = g(this.p, 3);
+    this.n = g(this.n, 3);
+    this.c = g(this.c, 3);
+    if (this.marks) { this.m = g(this.m, 4); this.t = g(this.t, 2); }
   }
   v(x: number, y: number, z: number, nx: number, ny: number, nz: number, col: THREE.Color, lat = 0, along = 0, hw = 0, code = 0, t0 = 0, t1 = 0): number {
-    this.p.push(x - this.ox, y, z - this.oz);
-    this.n.push(nx, ny, nz);
-    this.c.push(col.r, col.g, col.b);
+    if (this.nv * 3 >= this.p.length) this.growV();
+    const k = this.nv;
+    let o = k * 3;
+    this.p[o] = x - this.ox; this.p[o + 1] = y; this.p[o + 2] = z - this.oz;
+    this.n[o] = nx; this.n[o + 1] = ny; this.n[o + 2] = nz;
+    this.c[o] = col.r; this.c[o + 1] = col.g; this.c[o + 2] = col.b;
     if (this.marks) {
-      this.m.push(lat, along, hw, code);
-      this.t.push(t0, t1);
+      o = k * 4;
+      this.m[o] = lat; this.m[o + 1] = along; this.m[o + 2] = hw; this.m[o + 3] = code;
+      this.t[k * 2] = t0; this.t[k * 2 + 1] = t1;
     }
-    return this.p.length / 3 - 1;
+    return this.nv++;
+  }
+  private push3(a: number, b: number, c: number): void {
+    if (this.ni + 3 > this.i.length) { const b2 = new Uint32Array(this.i.length * 2); b2.set(this.i); this.i = b2; }
+    this.i[this.ni++] = a; this.i[this.ni++] = b; this.i[this.ni++] = c;
   }
   /** triangle oriented so its normal faces (fx,fy,fz) */
   tri(a: number, b: number, c: number, fx: number, fy: number, fz: number): void {
@@ -43,26 +73,27 @@ class MB {
     const ux = p[b * 3] - ax, uy = p[b * 3 + 1] - ay, uz = p[b * 3 + 2] - az;
     const vx = p[c * 3] - ax, vy = p[c * 3 + 1] - ay, vz = p[c * 3 + 2] - az;
     const cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
-    if (cx * fx + cy * fy + cz * fz >= 0) this.i.push(a, b, c);
-    else this.i.push(a, c, b);
+    if (cx * fx + cy * fy + cz * fz >= 0) this.push3(a, b, c);
+    else this.push3(a, c, b);
   }
+  /** a-b on the first row, c-d on the next row (a↔c, b↔d) */
   quad(a: number, b: number, c: number, d: number, fx: number, fy: number, fz: number): void {
-    // a-b along first row, c-d along second row (a↔c, b↔d)
     this.tri(a, b, d, fx, fy, fz);
     this.tri(a, d, c, fx, fy, fz);
   }
   geometry(): THREE.BufferGeometry | null {
-    if (!this.i.length) return null;
+    if (!this.ni) return null;
     const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.Float32BufferAttribute(this.p, 3));
-    g.setAttribute('normal', new THREE.Float32BufferAttribute(this.n, 3));
-    g.setAttribute('color', new THREE.Float32BufferAttribute(this.c, 3));
+    const nv = this.nv;
+    g.setAttribute('position', new THREE.BufferAttribute(this.p.slice(0, nv * 3), 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(this.n.slice(0, nv * 3), 3));
+    g.setAttribute('color', new THREE.BufferAttribute(this.c.slice(0, nv * 3), 3));
     if (this.marks) {
-      g.setAttribute('aMark', new THREE.Float32BufferAttribute(this.m, 4));
-      g.setAttribute('aTrim', new THREE.Float32BufferAttribute(this.t, 2));
+      g.setAttribute('aMark', new THREE.BufferAttribute(this.m.slice(0, nv * 4), 4));
+      g.setAttribute('aTrim', new THREE.BufferAttribute(this.t.slice(0, nv * 2), 2));
     }
-    const nv = this.count;
-    g.setIndex(nv > 65535 ? new THREE.Uint32BufferAttribute(this.i, 1) : new THREE.Uint16BufferAttribute(this.i, 1));
+    const idx = this.i.slice(0, this.ni);
+    g.setIndex(nv > 65535 ? new THREE.BufferAttribute(idx, 1) : new THREE.BufferAttribute(Uint16Array.from(idx), 1));
     g.computeBoundingSphere();
     g.computeBoundingBox();
     return g;
@@ -81,7 +112,7 @@ function srgb(hex: number, mul = 1): THREE.Color {
 }
 
 export interface FilletPoly {
-  /** x,z,h triples: [N, Ea, Ta, arc..., Tb, Eb] fan around index 0 */
+  /** x,z,h,nx,ny,nz per vertex: [N, Ea, Ta, arc..., Tb, Eb] fan around index 0 */
   pts: number[];
   /** index range of the outer arc (Ta..Tb) for the skirt */
   arc0: number;
@@ -95,7 +126,7 @@ export function buildFillets(net: RoadNet): { polys: FilletPoly[]; tris: FillTri
   const polys: FilletPoly[] = [];
   const edges = net.edges;
   const b = net.bounds;
-  const hNear = (endRef: number, x: number, z: number): [number, number] => {
+  const hNear = (endRef: number, x: number, z: number, out: number[]) => {
     const e = edges[endRef >> 1];
     const atEnd = (endRef & 1) === 1;
     const k = atEnd ? net.nearestSegOfEdge(e, x, z, e.n - 14, e.n - 1) : net.nearestSegOfEdge(e, x, z, 0, 13);
@@ -103,28 +134,29 @@ export function buildFillets(net: RoadNet): { polys: FilletPoly[]; tris: FillTri
     let t = L > 0 ? ((x - net.sx0[k]) * net.sdx[k] + (z - net.sz0[k]) * net.sdz[k]) / L : 0;
     t = Math.max(0, Math.min(1, t));
     const px = net.sx0[k] + (net.sx1[k] - net.sx0[k]) * t, pz = net.sz0[k] + (net.sz1[k] - net.sz0[k]) * t;
-    return [net.heightOnSeg(k, x, z), Math.hypot(x - px, z - pz)];
+    out[0] = net.heightOnSeg(k, x, z);
+    out[1] = Math.hypot(x - px, z - pz);
+    out[2] = k;
   };
+  const A1 = [0, 0, 0], A2 = [0, 0, 0];
   for (const f of net.fillets) {
     const nd = net.nodes[f.node];
     const A = net.branchDir(f.ea), B = net.branchDir(f.eb);
     const ea = edges[f.ea >> 1], eb = edges[f.eb >> 1];
     const ha = ea.style.hw, hb = eb.style.hw;
-    // normals facing the other branch
-    const nax = -A.dz, naz = A.dx; // rotate +90° (towards increasing angle)
-    const nbx = B.dz, nbz = -B.dx; // rotate -90°
+    const nax = -A.dz, naz = A.dx; // rotate +90° (towards B)
+    const nbx = B.dz, nbz = -B.dx; // rotate -90° (towards A)
     const det = nax * nbz - naz * nbx;
     if (Math.abs(det) < 0.05) continue;
     let r = f.r;
     let ok = false;
-    let cx = 0, cz = 0, ta = 0, tb = 0;
+    let cx = 0, cz = 0;
     const limA = Math.min(ea.len * 0.9, 30), limB = Math.min(eb.len * 0.9, 30);
     for (let it = 0; it < 4; it++) {
       const ra = ha + r, rb = hb + r;
       cx = (ra * nbz - rb * naz) / det;
       cz = (nax * rb - nbx * ra) / det;
-      ta = cx * A.dx + cz * A.dz;
-      tb = cx * B.dx + cz * B.dz;
+      const ta = cx * A.dx + cz * A.dz, tb = cx * B.dx + cz * B.dz;
       if (ta >= 0 && tb >= 0 && ta <= limA && tb <= limB) { ok = true; break; }
       r *= 0.55;
     }
@@ -134,47 +166,52 @@ export function buildFillets(net: RoadNet): { polys: FilletPoly[]; tris: FillTri
     const Tax = Cx - nax * r, Taz = Cz - naz * r;
     const Tbx = Cx - nbx * r, Tbz = Cz - nbz * r;
     const pts: number[] = [];
+    const hAt = (x: number, z: number) => {
+      hNear(f.ea, x, z, A1);
+      hNear(f.eb, x, z, A2);
+      const d1 = A1[1], d2 = A2[1];
+      return d1 + d2 > 1e-6 ? (A1[0] * d2 + A2[0] * d1) / (d1 + d2) : A1[0];
+    };
     const add = (x: number, z: number) => {
-      const [h1, d1] = hNear(f.ea, x, z);
-      const [h2, d2] = hNear(f.eb, x, z);
-      const h = d1 + d2 > 1e-6 ? (h1 * d2 + h2 * d1) / (d1 + d2) : h1;
-      pts.push(x, z, h);
+      const h = hAt(x, z);
+      const e = 0.3;
+      let nx = -(hAt(x + e, z) - h) / e, nz = -(hAt(x, z + e) - h) / e;
+      const inv = 1 / Math.sqrt(nx * nx + 1 + nz * nz);
+      pts.push(x, z, h, nx * inv, inv, nz * inv);
     };
     add(X, Z);
     add(X + nax * ha, Z + naz * ha);
-    const arc0 = pts.length / 3;
-    // arc from Ta to Tb around C, the short way
+    const arc0 = pts.length / 6;
     const a0 = Math.atan2(Taz - Cz, Tax - Cx);
-    let a1 = Math.atan2(Tbz - Cz, Tbx - Cx);
+    const a1 = Math.atan2(Tbz - Cz, Tbx - Cx);
     let da = a1 - a0;
     while (da > Math.PI) da -= Math.PI * 2;
     while (da < -Math.PI) da += Math.PI * 2;
-    a1 = a0 + da;
     const steps = Math.max(2, Math.ceil(Math.abs(da) / 0.2));
     for (let k = 0; k <= steps; k++) {
       const a = a0 + (da * k) / steps;
       add(Cx + Math.cos(a) * r, Cz + Math.sin(a) * r);
     }
-    const arc1 = pts.length / 3 - 1;
+    const arc1 = pts.length / 6 - 1;
     add(X + nbx * hb, Z + nbz * hb);
-    const lower = ea.style.prio <= eb.style.prio ? ea : eb;
+    const rk = (e: typeof ea) => e.style.prio * 10 - e.style.surface;
+    const lower = rk(ea) >= rk(eb) ? ea : eb;
     const inside = X >= b.minX && X <= b.maxX && Z >= b.minZ && Z <= b.maxZ;
     polys.push({ pts, arc0, arc1, edge: lower.id, inside });
   }
-  // sample triangles (fan)
   let nt = 0;
-  for (const p of polys) nt += p.pts.length / 3 - 2;
+  for (const p of polys) nt += p.pts.length / 6 - 2;
   const v = new Float64Array(nt * 9);
   const edge = new Int32Array(nt);
   let t = 0;
   for (const p of polys) {
-    const m = p.pts.length / 3;
+    const m = p.pts.length / 6;
     for (let k = 1; k < m - 1; k++, t++) {
       for (let j = 0; j < 3; j++) {
         const s = j === 0 ? 0 : j === 1 ? k : k + 1;
-        v[t * 9 + j * 3] = p.pts[s * 3];
-        v[t * 9 + j * 3 + 1] = p.pts[s * 3 + 1];
-        v[t * 9 + j * 3 + 2] = p.pts[s * 3 + 2];
+        v[t * 9 + j * 3] = p.pts[s * 6];
+        v[t * 9 + j * 3 + 1] = p.pts[s * 6 + 1];
+        v[t * 9 + j * 3 + 2] = p.pts[s * 6 + 2];
       }
       edge[t] = p.edge;
     }
@@ -185,16 +222,21 @@ export function buildFillets(net: RoadNet): { polys: FilletPoly[]; tris: FillTri
 interface Row {
   x: number;
   z: number;
-  /** lateral unit vector (miter-scaled) */
+  /** lateral vector (miter-scaled unit normal) */
   lx: number;
   lz: number;
   h: number;
   s: number;
   seg: number;
+  sink: boolean;
 }
 
 export interface MeshOpts {
   quality: Quality;
+}
+
+function layerOf(prio: number, junction: boolean): number {
+  return prio <= 1 ? 1 : prio * 2 - (junction ? 2 : 1);
 }
 
 export function buildMeshes(
@@ -206,8 +248,16 @@ export function buildMeshes(
   const b = net.bounds;
   const ox = (b.minX + b.maxX) / 2, oz = (b.minZ + b.maxZ) / 2;
   const layers: MB[] = [];
-  for (let l = 0; l < N_LAYERS; l++) layers.push(new MB(ox, oz, true));
-  const st = new MB(ox, oz, false);
+  // capacity estimate from the per-layer sample counts (avoids regrowth)
+  const est = new Array(N_LAYERS).fill(256);
+  for (const e of net.edges) {
+    est[layerOf(e.style.prio, false)] += e.n * 3 + 12;
+    if (e.style.prio > 1) est[layerOf(e.style.prio, true)] += 40;
+  }
+  for (const e of net.edges) est[0] += e.n * 4 + 40;
+  for (let l = 0; l < N_LAYERS; l++) layers.push(new MB(ox, oz, true, est[l]));
+  const L0 = layers[0];
+  const st = new MB(ox, oz, false, 4096);
   const skirtCol = srgb(SKIRT_COLOR);
   const concrete = srgb(CONCRETE_COLOR);
   const railCol = srgb(RAIL_COLOR);
@@ -217,29 +267,42 @@ export function buildMeshes(
 
   // tunnel segments (for decks of roads crossing over trenches)
   const tunnelSegs: number[] = [];
-  for (const e of edges) if (e.chain === 'tunnel') for (let i = 0; i < e.n - 1; i++) tunnelSegs.push(e.seg0 + i);
+  const tunnelBox: number[] = []; // x0,z0,x1,z1 per tunnel edge (expanded)
+  for (const e of edges) {
+    if (e.chain !== 'tunnel') continue;
+    let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+    for (let i = 0; i < e.n; i++) {
+      x0 = Math.min(x0, e.x[i]); x1 = Math.max(x1, e.x[i]); z0 = Math.min(z0, e.z[i]); z1 = Math.max(z1, e.z[i]);
+      if (i < e.n - 1) tunnelSegs.push(e.seg0 + i);
+    }
+    tunnelBox.push(x0 - 15, z0 - 15, x1 + 15, z1 + 15);
+  }
+  const nearTunnel = (x: number, z: number) => {
+    for (let k = 0; k < tunnelBox.length; k += 4)
+      if (x >= tunnelBox[k] && x <= tunnelBox[k + 2] && z >= tunnelBox[k + 1] && z <= tunnelBox[k + 3]) return true;
+    return false;
+  };
 
   const H = (seg: number, x: number, z: number) => net.heightOnSeg(seg, x, z);
-  const normalAt = (seg: number, x: number, z: number, h: number, out: number[]) => {
-    const e = 0.3;
-    const hx = H(seg, x + e, z) - h, hz = H(seg, x, z + e) - h;
-    let nx = -hx / e, nz = -hz / e;
-    const inv = 1 / Math.sqrt(nx * nx + 1 + nz * nz);
-    out[0] = nx * inv; out[1] = inv; out[2] = nz * inv;
-  };
   const nrm = [0, 1, 0];
+  const normalAt = (seg: number, x: number, z: number, h: number, exact: boolean) => {
+    if (!exact) {
+      const sl = (net.sh1[seg] - net.sh0[seg]) / (net.slen[seg] || 1);
+      const nx = -sl * net.sdx[seg], nz = -sl * net.sdz[seg];
+      const inv = 1 / Math.sqrt(nx * nx + 1 + nz * nz);
+      nrm[0] = nx * inv; nrm[1] = inv; nrm[2] = nz * inv;
+      return;
+    }
+    const e = 0.3;
+    const nx = -(H(seg, x + e, z) - h) / e, nz = -(H(seg, x, z + e) - h) / e;
+    const inv = 1 / Math.sqrt(nx * nx + 1 + nz * nz);
+    nrm[0] = nx * inv; nrm[1] = inv; nrm[2] = nz * inv;
+  };
   const hit = { height: 0, nx: 0, ny: 1, nz: 0, surface: Surface.Asphalt, onRoad: false };
 
+  // ───────────── ribbons ─────────────
   for (const e of edges) {
-    const s = e.style;
     if (e.n < 2) continue;
-    const isRoad = s.kind === 'road';
-    const col = srgb(s.color, e.tint);
-    const code = s.mark | (isRoad && s.surface === Surface.Asphalt ? MARK_ROAD : 0);
-    const lats = isRoad && s.hw > 2 ? [-s.hw, 0, s.hw] : [-s.hw, s.hw];
-    const L = layers[s.prio];
-    const trimA = e.trim0, trimB = e.len - e.trim1;
-    // runs of inside samples
     let i = 0;
     while (i < e.n) {
       if (!e.inside[i]) { i++; continue; }
@@ -248,66 +311,107 @@ export function buildMeshes(
       if (j > i) emitRun(e, i, j);
       i = j + 1;
     }
+  }
 
-    function emitRun(e: Edge, i0: number, i1: number) {
-      const rows: Row[] = [];
-      for (let i = i0; i <= i1; i++) {
-        let tx = 0, tz = 0;
-        const usePrev = i > 0 && !(i === i0 && e.border[i]);
-        const useNext = i < e.n - 1 && !(i === i1 && e.border[i]);
-        let px = 0, pz = 0, qx = 0, qz = 0;
-        if (usePrev) {
-          px = e.x[i] - e.x[i - 1]; pz = e.z[i] - e.z[i - 1];
-          const l = Math.hypot(px, pz) || 1; px /= l; pz /= l;
-          tx += px; tz += pz;
-        }
-        if (useNext) {
-          qx = e.x[i + 1] - e.x[i]; qz = e.z[i + 1] - e.z[i];
-          const l = Math.hypot(qx, qz) || 1; qx /= l; qz /= l;
-          tx += qx; tz += qz;
-        }
-        const tl = Math.hypot(tx, tz) || 1;
-        tx /= tl; tz /= tl;
-        let miter = 1;
-        if (usePrev && useNext) miter = 1 / Math.max(0.65, tx * qx + tz * qz);
-        rows.push({ x: e.x[i], z: e.z[i], lx: -tz * miter, lz: tx * miter, h: e.h[i], s: e.s[i], seg: e.seg0 + Math.min(i, e.n - 2) });
+  function makeRows(e: Edge, i0: number, i1: number): Row[] {
+    const rows: Row[] = [];
+    for (let i = i0; i <= i1; i++) {
+      let tx = 0, tz = 0;
+      const usePrev = i > 0 && !(i === i0 && e.border[i]);
+      const useNext = i < e.n - 1 && !(i === i1 && e.border[i]);
+      let qx = 0, qz = 0;
+      if (usePrev) {
+        let px = e.x[i] - e.x[i - 1], pz = e.z[i] - e.z[i - 1];
+        const l = Math.hypot(px, pz) || 1; px /= l; pz /= l;
+        tx += px; tz += pz;
       }
-      // ── surface
+      if (useNext) {
+        qx = e.x[i + 1] - e.x[i]; qz = e.z[i + 1] - e.z[i];
+        const l = Math.hypot(qx, qz) || 1; qx /= l; qz /= l;
+        tx += qx; tz += qz;
+      }
+      const tl = Math.hypot(tx, tz) || 1;
+      tx /= tl; tz /= tl;
+      let miter = 1;
+      if (usePrev && useNext) miter = 1 / Math.max(0.65, tx * qx + tz * qz);
+      rows.push({
+        x: e.x[i], z: e.z[i], lx: -tz * miter, lz: tx * miter, h: e.h[i], s: e.s[i],
+        seg: e.seg0 + Math.min(i, e.n - 2), sink: !!e.sink && e.sink[i] === 1,
+      });
+    }
+    // split rows at the junction-piece boundaries
+    const cuts = [e.trim0, e.len - e.trim1];
+    for (const cs of cuts) {
+      if (cs <= rows[0].s + 0.05 || cs >= rows[rows.length - 1].s - 0.05) continue;
+      let k = 0;
+      while (k + 1 < rows.length && rows[k + 1].s < cs) k++;
+      const a = rows[k], c = rows[k + 1];
+      if (Math.abs(a.s - cs) < 0.05 || Math.abs(c.s - cs) < 0.05) continue;
+      const t = (cs - a.s) / (c.s - a.s);
+      rows.splice(k + 1, 0, {
+        x: a.x + (c.x - a.x) * t, z: a.z + (c.z - a.z) * t, lx: c.lx, lz: c.lz, h: a.h + (c.h - a.h) * t, s: cs,
+        seg: a.seg, sink: a.sink || c.sink,
+      });
+    }
+    return rows;
+  }
+
+  function emitRun(e: Edge, i0: number, i1: number) {
+    const s = e.style;
+    const isRoad = s.kind === 'road';
+    const col = srgb(s.color, e.tint);
+    const code = s.mark | (isRoad && s.surface === Surface.Asphalt ? MARK_ROAD : 0);
+    const lats = isRoad && s.hw > 2 ? [-s.hw, 0, s.hw] : [-s.hw, s.hw];
+    const trimA = e.trim0, trimB = e.len - e.trim1;
+    const r0 = e.b0 ? e.b0.reach + 1 : -1, r1 = e.b1 ? e.len - e.b1.reach - 1 : Infinity;
+    const rows = makeRows(e, i0, i1);
+    const isJ = (sm: number) => sm < trimA || sm > trimB;
+    // ── surface, in pieces of constant layer
+    let k = 0;
+    while (k + 1 < rows.length) {
+      const j0 = isJ((rows[k].s + rows[k + 1].s) / 2);
+      let k2 = k + 1;
+      while (k2 + 1 < rows.length && isJ((rows[k2].s + rows[k2 + 1].s) / 2) === j0) k2++;
+      const L = layers[layerOf(s.prio, j0)];
       let prev: number[] | null = null;
-      for (const r of rows) {
+      for (let r = k; r <= k2; r++) {
+        const row = rows[r];
         const ids: number[] = [];
         for (const lat of lats) {
-          const vx = r.x + r.lx * lat, vz = r.z + r.lz * lat;
-          const h = H(r.seg, vx, vz);
-          normalAt(r.seg, vx, vz, h, nrm);
-          ids.push(L.v(vx, h, vz, nrm[0], nrm[1], nrm[2], col, lat, r.s, s.hw, code, trimA, trimB));
+          const vx = row.x + row.lx * lat, vz = row.z + row.lz * lat;
+          let h = H(row.seg, vx, vz);
+          if (row.sink) {
+            const hd = q.dominantHeight(vx, vz, s.prio, h);
+            if (hd === hd && hd - 0.04 < h) h = hd - 0.04;
+          }
+          normalAt(row.seg, vx, vz, h, row.sink || row.s < r0 || row.s > r1);
+          ids.push(L.v(vx, h, vz, nrm[0], nrm[1], nrm[2], col, lat, row.s, s.hw, code, trimA, trimB));
         }
-        if (prev) for (let k = 0; k + 1 < ids.length; k++) L.quad(prev[k], prev[k + 1], ids[k], ids[k + 1], 0, 1, 0);
+        if (prev) for (let m = 0; m + 1 < ids.length; m++) L.quad(prev[m], prev[m + 1], ids[m], ids[m + 1], 0, 1, 0);
         prev = ids;
       }
-      // ── sides
-      if (e.chain === 'bridge' || e.chain === 'pier') {
-        bridgeStructure(e, rows);
-        return;
-      }
-      // skirts (and deck fascia where the road crosses a tunnel trench)
-      for (const side of [-1, 1]) {
-        let pt = -1, pb = -1;
-        for (let k = 0; k < rows.length; k++) {
-          const r = rows[k];
-          const ex = r.x + r.lx * s.hw * side, ez = r.z + r.lz * s.hw * side;
-          const h = H(r.seg, ex, ez);
-          const ll = Math.hypot(r.lx, r.lz) || 1;
-          const ux = (r.lx / ll) * side, uz = (r.lz / ll) * side;
-          const t = L.v(ex, h, ez, ux * 0.8, 0.6, uz * 0.8, skirtCol);
-          const bt = L.v(ex + ux * 0.6, h - 1.3, ez + uz * 0.6, ux * 0.8, 0.6, uz * 0.8, skirtCol);
-          if (pt >= 0) L.quad(pt, t, pb, bt, ux, 0, uz);
-          pt = t; pb = bt;
-        }
-      }
-      if (tunnelSegs.length) overTrench(e, rows);
-      if (s.kind === 'rail') rails(e, rows);
+      k = k2;
     }
+    // ── sides
+    if (e.chain === 'bridge' || e.chain === 'pier') {
+      bridgeStructure(e, rows);
+      return;
+    }
+    for (const side of [-1, 1]) {
+      let pt = -1, pb = -1;
+      for (const r of rows) {
+        const ex = r.x + r.lx * s.hw * side, ez = r.z + r.lz * s.hw * side;
+        const h = H(r.seg, ex, ez) - (r.sink ? 0.04 : 0);
+        const ll = Math.hypot(r.lx, r.lz) || 1;
+        const ux = (r.lx / ll) * side, uz = (r.lz / ll) * side;
+        const t = L0.v(ex, h, ez, ux * 0.8, 0.6, uz * 0.8, skirtCol);
+        const bt = L0.v(ex + ux * 0.6, h - 1.3, ez + uz * 0.6, ux * 0.8, 0.6, uz * 0.8, skirtCol);
+        if (pt >= 0) L0.quad(pt, t, pb, bt, ux, 0, uz);
+        pt = t; pb = bt;
+      }
+    }
+    if (tunnelSegs.length) overTrench(e, rows);
+    if (s.kind === 'rail') rails(rows);
   }
 
   function overTrench(e: Edge, rows: Row[]) {
@@ -315,6 +419,7 @@ export function buildMeshes(
     for (let k = 0; k + 1 < rows.length; k++) {
       const a = rows[k], c = rows[k + 1];
       const mx = (a.x + c.x) / 2, mz = (a.z + c.z) / 2, mh = (a.h + c.h) / 2;
+      if (!nearTunnel(mx, mz)) continue;
       let over = false;
       for (const ts of tunnelSegs) {
         const te = edges[net.sEdge[ts]];
@@ -329,35 +434,31 @@ export function buildMeshes(
     }
   }
 
-  /** profile segments [lat0, dy0, lat1, dy1, faceLat, faceY] lofted along rows */
+  /** profile segments [lat0, dy0, lat1, dy1, faceLat, faceY] lofted along rows (flat cross-section at row.h) */
   function loft(mb: MB, rows: Row[], prof: number[][], col: THREE.Color) {
     for (const [l0, y0, l1, y1, fl, fy] of prof) {
       let pa = -1, pb = -1;
       for (const r of rows) {
         const ll = Math.hypot(r.lx, r.lz) || 1;
-        const ux = r.lx / ll, uz = r.lz / ll;
-        const fx = ux * fl, fz = uz * fl;
+        const fx = (r.lx / ll) * fl, fz = (r.lz / ll) * fl;
         const a = mb.v(r.x + r.lx * l0, r.h + y0, r.z + r.lz * l0, fx, fy, fz, col);
         const c = mb.v(r.x + r.lx * l1, r.h + y1, r.z + r.lz * l1, fx, fy, fz, col);
-        if (pa >= 0) mb.quad(pa, a, pc(pb), c, fx, fy, fz);
+        if (pa >= 0) mb.quad(pa, a, pb, c, fx, fy, fz);
         pa = a; pb = c;
       }
     }
-    function pc(x: number) { return x; }
   }
 
   function bridgeStructure(e: Edge, rows: Row[]) {
-    const s = e.style;
-    const hw = s.hw;
-    // deck heights along rows use the centreline height (flat cross-section on bridges)
+    const hw = e.style.hw;
     if (e.chain === 'pier') {
       const th = 0.35;
       loft(st, rows, [[-hw, 0, -hw, -th, -1, 0], [-hw, -th, hw, -th, 0, -1], [hw, -th, hw, 0, 1, 0]], srgb(0x6a5038));
-      posts(e, rows, 3, 0.18, srgb(0x5a4430), true);
+      posts(e, rows, 3, 0.2, srgb(0x5a4430), true);
       return;
     }
     const th = Math.min(1.4, Math.max(0.7, 0.55 + hw * 0.12));
-    if (s.kind === 'road') {
+    if (e.style.kind === 'road') {
       const pw = 0.3, ph = 0.95;
       loft(st, rows, [
         [-hw, 0, -hw, ph, 1, 0],
@@ -369,16 +470,18 @@ export function buildMeshes(
         [hw, ph, hw, 0, -1, 0],
       ], concrete);
     } else {
+      const t2 = th * 0.6;
       loft(st, rows, [
-        [-hw, 0, -hw, -th * 0.6, -1, 0],
-        [-hw, -th * 0.6, hw, -th * 0.6, 0, -1],
-        [hw, -th * 0.6, hw, 0, 1, 0],
-        // railing top bars
+        [-hw, 0, -hw, -t2, -1, 0],
+        [-hw, -t2, hw, -t2, 0, -1],
+        [hw, -t2, hw, 0, 1, 0],
         [-hw + 0.03, 1.05, -hw - 0.03, 1.05, 0, 1],
         [-hw - 0.03, 1.05, -hw - 0.03, 0.97, -1, 0],
+        [-hw + 0.03, 0.97, -hw + 0.03, 1.05, 1, 0],
         [hw - 0.03, 1.05, hw + 0.03, 1.05, 0, 1],
         [hw + 0.03, 1.05, hw + 0.03, 0.97, 1, 0],
-      ], concrete);
+        [hw - 0.03, 0.97, hw - 0.03, 1.05, -1, 0],
+      ], railingCol);
       posts(e, rows, 2, 0.05, railingCol, false);
     }
     pillars(e, rows, th);
@@ -396,7 +499,7 @@ export function buildMeshes(
         const ll = Math.hypot(a.lx, a.lz) || 1;
         const ux = a.lx / ll, uz = a.lz / ll;
         for (const side of [-1, 1]) {
-          const px = x + ux * hw * side, pz = z + uz * hw * side;
+          const px = x + ux * (hw - w / 2) * side, pz = z + uz * (hw - w / 2) * side;
           let y0 = h, y1 = h + 1.0;
           if (down) {
             const g = net.es.sampleRaw(px, pz);
@@ -432,9 +535,9 @@ export function buildMeshes(
     }
   }
 
-  /** vertical box centred at (x,z): `wl` along lateral (ux,uz), `wa` along the road; sides only (+top) */
+  /** vertical box centred at (x,z): `wl` along lateral (ux,uz), `wa` along the road; 4 sides + top */
   function box(mb: MB, x: number, z: number, ux: number, uz: number, wl: number, wa: number, y0: number, y1: number, col: THREE.Color) {
-    const ax = -uz, az = ux; // along
+    const ax = -uz, az = ux;
     const hl = wl / 2, ha = wa / 2;
     const cx = [x - ux * hl - ax * ha, x + ux * hl - ax * ha, x + ux * hl + ax * ha, x - ux * hl + ax * ha];
     const cz = [z - uz * hl - az * ha, z + uz * hl - az * ha, z + uz * hl + az * ha, z - uz * hl + az * ha];
@@ -444,26 +547,24 @@ export function buildMeshes(
       const l = Math.hypot(mx, mz) || 1;
       const fx = mx / l, fz = mz / l;
       const a = mb.v(cx[k], y0, cz[k], fx, 0, fz, col);
-      const b = mb.v(cx[k2], y0, cz[k2], fx, 0, fz, col);
+      const b2 = mb.v(cx[k2], y0, cz[k2], fx, 0, fz, col);
       const c = mb.v(cx[k], y1, cz[k], fx, 0, fz, col);
       const d = mb.v(cx[k2], y1, cz[k2], fx, 0, fz, col);
-      mb.quad(a, b, c, d, fx, 0, fz);
+      mb.quad(a, b2, c, d, fx, 0, fz);
     }
-    const t = [0, 1, 2, 3].map((k) => mb.v(cx[k], y1, cz[k], 0, 1, 0, col));
-    mb.quad(t[0], t[1], t[3], t[2], 0, 1, 0);
+    const t0 = mb.v(cx[0], y1, cz[0], 0, 1, 0, col), t1 = mb.v(cx[1], y1, cz[1], 0, 1, 0, col);
+    const t2 = mb.v(cx[2], y1, cz[2], 0, 1, 0, col), t3 = mb.v(cx[3], y1, cz[3], 0, 1, 0, col);
+    mb.quad(t0, t1, t3, t2, 0, 1, 0);
   }
 
-  function rails(e: Edge, rows: Row[]) {
+  function rails(rows: Row[]) {
     // break rails at level crossings (rows lying on a road surface)
     let run: Row[] = [];
+    const prof: number[][] = [];
+    for (const g of [-0.7175, 0.7175])
+      prof.push([g - 0.036, 0.02, g - 0.036, 0.17, -1, 0], [g - 0.036, 0.17, g + 0.036, 0.17, 0, 1], [g + 0.036, 0.17, g + 0.036, 0.02, 1, 0]);
     const flush = () => {
-      if (run.length >= 2) {
-        const prof: number[][] = [];
-        for (const g of [-0.7175, 0.7175]) {
-          prof.push([g - 0.036, 0.02, g - 0.036, 0.17, -1, 0], [g - 0.036, 0.17, g + 0.036, 0.17, 0, 1], [g + 0.036, 0.17, g + 0.036, 0.02, 1, 0]);
-        }
-        loft(st, run, prof, railCol);
-      }
+      if (run.length >= 2) loft(st, run, prof, railCol);
       run = [];
     };
     for (const r of rows) {
@@ -474,7 +575,7 @@ export function buildMeshes(
     flush();
   }
 
-  // ── round caps at every non-clip edge end inside the core
+  // ───────────── round caps at non-clip edge ends inside the core ─────────────
   for (const e of edges) {
     if (e.n < 2 || e.style.kind === 'rail') continue;
     for (const end of [0, 1]) {
@@ -485,49 +586,55 @@ export function buildMeshes(
       const seg = end ? e.seg0 + e.n - 2 : e.seg0;
       const col = srgb(e.style.color, e.tint);
       const hw = e.style.hw;
-      const L0 = layers[0];
-      const hc = H(seg, nd.x, nd.z);
-      normalAt(seg, nd.x, nd.z, hc, nrm);
+      const sink = !!e.sink && e.sink[end ? e.n - 1 : 0] === 1;
+      const hAt = (x: number, z: number) => {
+        const h = H(seg, x, z);
+        if (!sink) return h;
+        const hd = q.dominantHeight(x, z, e.style.prio, h);
+        return hd === hd && hd - 0.04 < h ? hd - 0.04 : h;
+      };
+      const hc = hAt(nd.x, nd.z);
+      normalAt(seg, nd.x, nd.z, hc, true);
       const c0 = L0.v(nd.x, hc, nd.z, nrm[0], nrm[1], nrm[2], col);
+      const deadEnd = nd.ends.length === 1 && !e.chain;
       const ring: number[] = [];
-      const skirtT: number[] = [], skirtB: number[] = [];
+      const skT: number[] = [], skB: number[] = [];
       for (let k = 0; k <= discSteps; k++) {
         const a = (k / discSteps) * Math.PI * 2;
         const ca = Math.cos(a), sa = Math.sin(a);
         const x = nd.x + ca * hw, z = nd.z + sa * hw;
-        const h = H(seg, x, z);
-        normalAt(seg, x, z, h, nrm);
+        const h = hAt(x, z);
+        normalAt(seg, x, z, h, true);
         ring.push(L0.v(x, h, z, nrm[0], nrm[1], nrm[2], col));
-        if (!e.chain || e.chain === 'tunnel') {
-          skirtT.push(L0.v(x, h, z, ca * 0.8, 0.6, sa * 0.8, skirtCol));
-          skirtB.push(L0.v(x + ca * 0.6, h - 1.3, z + sa * 0.6, ca * 0.8, 0.6, sa * 0.8, skirtCol));
+        if (deadEnd) {
+          skT.push(L0.v(x, h, z, ca * 0.8, 0.6, sa * 0.8, skirtCol));
+          skB.push(L0.v(x + ca * 0.6, h - 1.3, z + sa * 0.6, ca * 0.8, 0.6, sa * 0.8, skirtCol));
         }
       }
       for (let k = 0; k < discSteps; k++) {
         L0.tri(c0, ring[k], ring[k + 1], 0, 1, 0);
-        if (skirtT.length) {
+        if (deadEnd) {
           const a = ((k + 0.5) / discSteps) * Math.PI * 2;
-          L0.quad(skirtT[k], skirtT[k + 1], skirtB[k], skirtB[k + 1], Math.cos(a), 0, Math.sin(a));
+          L0.quad(skT[k], skT[k + 1], skB[k], skB[k + 1], Math.cos(a), 0, Math.sin(a));
         }
       }
     }
   }
 
-  // ── kerb-return fillets
+  // ───────────── kerb-return fillets ─────────────
   for (const p of fil.polys) {
     if (!p.inside) continue;
     const e = edges[p.edge];
     const col = srgb(e.style.color, e.tint);
-    const L0 = layers[0];
-    const m = p.pts.length / 3;
+    const m = p.pts.length / 6;
+    const P = p.pts;
     const ids: number[] = [];
-    for (let k = 0; k < m; k++) ids.push(L0.v(p.pts[k * 3], p.pts[k * 3 + 2], p.pts[k * 3 + 1], 0, 1, 0, col));
+    for (let k = 0; k < m; k++) ids.push(L0.v(P[k * 6], P[k * 6 + 2], P[k * 6 + 1], P[k * 6 + 3], P[k * 6 + 4], P[k * 6 + 5], col));
     for (let k = 1; k < m - 1; k++) L0.tri(ids[0], ids[k], ids[k + 1], 0, 1, 0);
-    // skirt along the arc
-    const cx = p.pts[0], cz = p.pts[1];
+    const cx = P[0], cz = P[1];
     let pt = -1, pb = -1;
     for (let k = p.arc0; k <= p.arc1; k++) {
-      const x = p.pts[k * 3], z = p.pts[k * 3 + 1], h = p.pts[k * 3 + 2];
+      const x = P[k * 6], z = P[k * 6 + 1], h = P[k * 6 + 2];
       let ux = x - cx, uz = z - cz;
       const l = Math.hypot(ux, uz) || 1;
       ux /= l; uz /= l;
@@ -537,8 +644,8 @@ export function buildMeshes(
       pt = t; pb = bt;
     }
   }
-  // fillet normals: flat-ish; recompute from triangles would merge; keep up.
 
+  // ───────────── assemble ─────────────
   const group = new THREE.Group();
   group.name = 'roads';
   const mats = roadLayerMaterials();
@@ -546,8 +653,8 @@ export function buildMeshes(
   for (let l = 0; l < N_LAYERS; l++) {
     const g = layers[l].geometry();
     if (!g) continue;
-    vertices += layers[l].count;
-    triangles += layers[l].i.length / 3;
+    vertices += layers[l].nv;
+    triangles += layers[l].ni / 3;
     const mesh = new THREE.Mesh(g, mats[l]);
     mesh.position.set(ox, 0, oz);
     mesh.receiveShadow = true;
@@ -557,8 +664,8 @@ export function buildMeshes(
   }
   const sg = st.geometry();
   if (sg) {
-    vertices += st.count;
-    triangles += st.i.length / 3;
+    vertices += st.nv;
+    triangles += st.ni / 3;
     const mesh = new THREE.Mesh(sg, structureMaterial());
     mesh.position.set(ox, 0, oz);
     mesh.castShadow = true;
@@ -569,5 +676,3 @@ export function buildMeshes(
   group.updateMatrixWorld(true);
   return { group, stats: { vertices, triangles } };
 }
-
-export type { RoadStyle };

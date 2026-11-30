@@ -137,7 +137,7 @@ export class Interior {
     for (const hx of [-0.42, 0, 0.42]) add('fabric', rbox(0.24, 0.14, 0.08, 0.035), P(hx, 1.13, 3.64), 0.25);
     add('trim', rbox(1.34, 0.018, 0.42, 0.006), P(0, 0.99, 3.88));
     // interior mirror stem + housing (the glass is in mirrors.ts)
-    add('trim', new THREE.CylinderGeometry(0.008, 0.008, 0.07, 6), P(0, 1.3, 1.95), 0.4);
+    add('trim', new THREE.CylinderGeometry(0.009, 0.012, 0.09, 6), P(0, 1.325, 1.93), -0.35);
 
     for (const key of b.keys()) {
       const g = b.build(key)!;

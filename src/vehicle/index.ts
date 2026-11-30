@@ -443,6 +443,8 @@ export class Vehicle {
       if (ny < 0.5) { nx = 0; ny = 1; nz = 0; }
     }
     const gy = okAll || y !== undefined ? sumY / 4 : (y ?? this.ground.heightAt(x, z));
+    // no ground data yet: hold here and seat the car properly once data arrives
+    this.placePending = !okAll && y === undefined;
     // basis: up = n, right = normalize(forward × n), back = right × up
     // right = forward (fx,0,fz) × n
     let Rx = -fz * ny, Ry = fz * nx - fx * nz, Rz = fx * ny;
@@ -604,7 +606,8 @@ export class Vehicle {
     T.horn = this.inp.horn;
     for (let i = 0; i < 4; i++) {
       const wt = T.wheels[i];
-      wt.steer = this.wSteer[i];
+      // rotation about local +Y (right-hand rule): a right turn is negative
+      wt.steer = -this.wSteer[i];
       wt.compression = clamp(1 - this.susS[i] / this.travel, 0, 1);
       wt.onGround = this.contact[i];
       wt.surface = this.surf[i] as Surface;
@@ -744,16 +747,15 @@ export class Vehicle {
         else this.refuse('speed');
       }
     } else {
-      const base = () => (this.shiftT >= 0 && this.mode !== 'manual' ? this.shiftTarget : this.gear);
       while (ups-- > 0) {
-        const g = base();
+        const g = this.baseGear();
         if (g < nG) this.requestGear(g === -1 ? 0 : g + 1);
       }
       while (downs-- > 0) {
-        const g = base();
+        const g = this.baseGear();
         if (g > -1) this.requestGear(g === 0 ? -1 : g - 1);
       }
-      if (sel !== null && sel >= -1 && sel <= nG && sel !== base()) this.requestGear(sel);
+      if (sel !== null && sel >= -1 && sel <= nG && sel !== this.baseGear()) this.requestGear(sel);
     }
 
     if (this.eEngine) {
@@ -797,12 +799,25 @@ export class Vehicle {
     void h;
   }
 
+  /** gear that sequential shifts count from (the pending target during an automated shift) */
+  private baseGear(): number {
+    return this.shiftT >= 0 && this.mode !== 'manual' ? this.shiftTarget : this.gear;
+  }
+
+  private rpmIn(g: number, wm: number): number {
+    return Math.abs(this.ratio(g) * wm) * RAD_TO_RPM;
+  }
+
   private select(s: 'D' | 'N' | 'R'): void {
     if (this.selector === s) return;
     this.selector = s;
-    const g = s === 'D' ? 1 : s === 'R' ? -1 : 0;
+    let g = s === 'D' ? 1 : s === 'R' ? -1 : 0;
+    if (s === 'D') {
+      // rolling: engage the gear that suits the road speed
+      const wm = this.drivenOmegaMean();
+      while (g < this.spec.gearRatios.length && this.rpmIn(g, wm) > 2600) g++;
+    }
     this.startAutoShift(g);
-    this.autoHold = this.autoHold && s !== 'N' ? this.autoHold : this.autoHold;
   }
 
   private requestGear(g: number): void {
@@ -892,7 +907,10 @@ export class Vehicle {
       const health = clamp((rpm - 620) / (this.spec.idleRpm * 0.96 - 620), 0, 1);
       if (inBite && this.running && this.gear !== 0 && (Math.abs(this.extra.clutchSlipRpm) > 120 || health < 0.9)) {
         if (health < 0.35) this.biteHoldT += h;
-        rate = this.biteHoldT > 1.6 ? t.clutchReleaseBite : t.clutchReleaseBite * (0.45 + 1.2 * thr) * health;
+        // already rolling (gear change, not a launch): the foot comes up much quicker
+        const gin = Math.abs(this.ratio(this.gear) * this.drivenOmegaMean());
+        const rolling = gin > this.spec.idleRpm * RPM_TO_RAD * 1.3 ? 3.5 : 1;
+        rate = this.biteHoldT > 1.6 ? t.clutchReleaseBite : t.clutchReleaseBite * (0.45 + 1.2 * thr) * health * rolling;
       }
       if (inp.clutch > 0.5) this.biteHoldT = 0;
       this.clutchPedal = approach(p, inp.clutch, rate * h);
@@ -949,10 +967,13 @@ export class Vehicle {
       if (this.gear === 0) target = 0;
       else if (!this.running) target = this.crankT > 0 ? 0 : 1; // parked in gear holds the car
       else {
-        const rT = thr < 0.02 ? idle * 0.97 : idle + (150 + 2500 * Math.pow(thr, 0.9)) * RPM_TO_RAD;
-        const tn = Math.max(this.engineT, 3);
-        let e = (tn * clamp(1 + (wE - rT) / (350 * RPM_TO_RAD), 0, 4)) / t.clutchMaxTorque;
         const gin = Math.abs(this.ratio(this.gear) * this.drivenOmegaMean());
+        let rT = thr < 0.02 ? idle * 0.97 : idle + (150 + 2500 * Math.pow(thr, 0.9)) * RPM_TO_RAD;
+        // once the car is fast enough for this gear, aim at the gearbox speed → the clutch closes
+        const blend = smoothstep(wLow * 1.1, wLow * 1.6, gin);
+        rT += (Math.max(gin, idle * 0.97) - rT) * blend;
+        const tn = Math.max(this.engineT, 3);
+        let e = (tn * clamp(1 + (wE - rT) / (350 * RPM_TO_RAD), 0, 1.6)) / t.clutchMaxTorque;
         if (gin > wLow * 1.1 && Math.abs(wE - gin) < 40 * RPM_TO_RAD) e = 1;
         if (wE < wLow) e = 0;
         const v = Math.abs(this.forwardSpeed());
@@ -973,7 +994,6 @@ export class Vehicle {
     const v = this.forwardSpeed();
     if (this.gear < 1) return;
     if (this.time - this.lastAutoShift < 0.9) return;
-    const rpmIn = (g: number) => Math.abs(this.ratio(g) * wm) * RAD_TO_RPM;
     const red = this.spec.redlineRpm;
     const up = 1750 + (red - 350 - 1750) * Math.pow(clamp(thr * 1.1, 0, 1), 1.3);
     const down = 1100 + 1500 * clamp(thr, 0, 1);
@@ -981,20 +1001,20 @@ export class Vehicle {
       this.startAutoShift(1);
       return;
     }
-    if (this.gear < nG && rpmIn(this.gear) > up && v > 2) {
+    if (this.gear < nG && this.rpmIn(this.gear, wm) > up && v > 2) {
       this.startAutoShift(this.gear + 1);
       return;
     }
     // kick-down: lowest gear that stays under ~redline-700
     if (thr > 0.92) {
       let g = this.gear;
-      while (g > 1 && rpmIn(g - 1) < red - 700) g--;
+      while (g > 1 && this.rpmIn(g - 1, wm) < red - 700) g--;
       if (g < this.gear) {
         this.startAutoShift(g);
         return;
       }
     }
-    if (this.gear > 1 && rpmIn(this.gear) < down && rpmIn(this.gear - 1) < up - 700) this.startAutoShift(this.gear - 1);
+    if (this.gear > 1 && this.rpmIn(this.gear, wm) < down && this.rpmIn(this.gear - 1, wm) < up - 700) this.startAutoShift(this.gear - 1);
   }
 
   // ── steering ──
@@ -1049,12 +1069,15 @@ export class Vehicle {
     const T = this.travel;
     const kt = t.tyreStiffness;
     const xPrev = this.xPrevTmp;
-    for (let i = 0; i < 4; i++) xPrev[i] = this.comp[i];
+    // pass 1: ground geometry under each wheel
+    let minExcess = 1e9;
     for (let i = 0; i < 4; i++) {
+      xPrev[i] = this.comp[i];
       const lx = this.mountX[i], lz = this.mountZ[i], ly = this.yTop;
       const mx = this.px + this.rx * lx + this.ux * ly + this.bx * lz;
       const my = this.py + this.ry * lx + this.uy * ly + this.by * lz;
       const mz = this.pz + this.rz * lx + this.uz * ly + this.bz * lz;
+      this.mX[i] = mx; this.mY[i] = my; this.mZ[i] = mz;
       const s0 = this.susS[i];
       const qx = mx + dX * s0, qz = mz + dZ * s0;
       if (!this.ground.sample(qx, qz, hit, this.wheelYHint[i])) return false;
@@ -1062,10 +1085,39 @@ export class Vehicle {
       this.nX[i] = nx; this.nY[i] = ny; this.nZ[i] = nz;
       const dn = dX * nx + dY * ny + dZ * nz;
       const dist = (mx - qx) * nx + (my - hit.height) * ny + (mz - qz) * nz;
-      const front = i < 2;
       // effective radius includes the static tyre deflection so the spec ride height holds
       const rr = r + this.tyreStatic[i];
       const sGeom = dn < -0.25 ? (dist - rr) / -dn : 1e9;
+      this.sGeo[i] = sGeom;
+      this.surf[i] = hit.surface;
+      const excess = -sGeom; // how far the rigid wheel would be pushed beyond the bump stop
+      if (excess < minExcess) minExcess = excess;
+    }
+    // Pending placement (teleported before ground data existed) or the ground
+    // moved up under the car (terrain refinement): re-seat instead of exploding.
+    if (this.placePending) {
+      this.placePending = false;
+      const hd = Math.atan2(-this.bx, this.bz);
+      this.teleport(this.px, this.pz, hd);
+      this.readBody();
+      return this.suspension(h);
+    }
+    if (minExcess > 0.3 && this.uy > 0.5) {
+      const R = this.rT;
+      R.x = this.px; R.y = this.py + minExcess + 0.01; R.z = this.pz;
+      this.body.setTranslation(R, true);
+      const v = this.body.linvel(this.rv as RAPIER.Vector);
+      if (v.y < 0) {
+        R.x = v.x; R.y = 0; R.z = v.z;
+        this.body.setLinvel(R, true);
+      }
+      this.readBody();
+      return this.suspension(h);
+    }
+    // pass 2: implicit suspension node + tyre spring, forces on the chassis
+    for (let i = 0; i < 4; i++) {
+      const front = i < 2;
+      const sGeom = this.sGeo[i];
       const xGeom = T - sGeom; // suspension compression if the tyre were rigid
       const ks = front ? t.springFront : t.springRear;
       const ka = front ? t.arbFront : t.arbRear;
@@ -1104,16 +1156,17 @@ export class Vehicle {
       if (N > 80000) N = 80000;
       this.load[i] = N;
       this.contact[i] = N > 0;
+      const mx = this.mX[i], my = this.mY[i], mz = this.mZ[i];
       if (this.contact[i]) {
-        this.surf[i] = hit.surface;
-        const sprops = surfaceProps(hit.surface);
+        const sprops = surfaceProps(this.surf[i] as Surface);
         this.mu[i] = sprops.mu;
         this.rollC[i] = sprops.rolling;
         this.surfDrag[i] = sprops.drag;
         // contact point on the ground plane under the (rigid-tyre) wheel centre
-        this.cpx[i] = mx + dX * sGeom - nx * rr;
-        this.cpy[i] = my + dY * sGeom - ny * rr;
-        this.cpz[i] = mz + dZ * sGeom - nz * rr;
+        const rr = r + this.tyreStatic[i];
+        this.cpx[i] = mx + dX * sGeom - this.nX[i] * rr;
+        this.cpy[i] = my + dY * sGeom - this.nY[i] * rr;
+        this.cpz[i] = mz + dZ * sGeom - this.nZ[i] * rr;
         const j = N * h;
         this.impulse(this.ux * j, this.uy * j, this.uz * j, this.cpx[i], this.cpy[i], this.cpz[i]);
       }
@@ -1122,6 +1175,11 @@ export class Vehicle {
     }
     return true;
   }
+  private readonly mX = new Float64Array(4);
+  private readonly mY = new Float64Array(4);
+  private readonly mZ = new Float64Array(4);
+  private readonly sGeo = new Float64Array(4);
+  private placePending = false;
   private readonly xPrevTmp = new Float64Array(4);
   private readonly tyreStatic = new Float64Array(4);
 

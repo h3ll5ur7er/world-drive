@@ -522,29 +522,101 @@ describe('handling', () => {
   });
 });
 
+describe('lights & modes', () => {
+  test('indicators blink at ~1.5 Hz and self-cancel after a turn; brake / reverse lights', () => {
+    const s = new Sim(R, flat(), { mode: 'automatic' });
+    s.input.indicatorLeft = true;
+    let toggles = 0, prev = false;
+    s.run(2, (ss) => {
+      ss.car.updateTelemetry(0);
+      if (ss.tel.indicatorLit !== prev) toggles++;
+      prev = ss.tel.indicatorLit;
+    });
+    expect(s.tel.indicators).toBe('left');
+    log('indicator: lit-state changes in 2 s', toggles);
+    expect(toggles).toBeGreaterThanOrEqual(5);
+    expect(toggles).toBeLessThanOrEqual(7);
+    s.input.throttle = 0.2;
+    s.input.steer = -1;
+    s.run(2);
+    expect(s.tel.indicators).toBe('left');
+    s.input.steer = 0;
+    s.run(1.5);
+    expect(s.tel.indicators).toBe('off');
+    s.input.throttle = 0;
+    s.input.brake = 1;
+    s.run(0.5);
+    expect(s.tel.brakeLights).toBe(true);
+    s.input.hazard = true;
+    s.run(0.1);
+    expect(s.tel.indicators).toBe('hazard');
+    s.input.gearSelect = -1;
+    s.run(0.5);
+    expect(s.tel.reverseLights).toBe(true);
+    s.input.toggleLights = true;
+    s.run(0.1);
+    expect(s.tel.headlights).toBe(true);
+  });
+
+  test('switching transmission mode while driving keeps the car driving', () => {
+    const s = new Sim(R, flat());
+    s.input.throttle = 0.6;
+    runChecked(s, 3);
+    s.car.setTransmission('manual');
+    runChecked(s, 2);
+    expect(s.tel.engineRunning).toBe(true);
+    expect(s.tel.gear).toBe(1);
+    s.car.setTransmission('automatic');
+    runChecked(s, 4);
+    expect(s.car.extra.selector).toBe('D');
+    expect(s.tel.gear).toBeGreaterThan(1);
+    s.car.setTransmission('manual-autoclutch');
+    s.input.throttle = 0;
+    s.input.brake = 1;
+    runChecked(s, 5);
+    expect(s.tel.engineRunning).toBe(true);
+    expect(Math.abs(s.speed())).toBeLessThan(0.05);
+  });
+});
+
 describe('robustness', () => {
-  test('50 km/h straight over a bumpy road stays stable', () => {
-    const bumps = (x: number, z: number) => 0.04 * Math.sin(z * 1.7) + 0.03 * Math.sin(z * 0.43 + x * 0.9) + 0.02 * Math.sin(z * 3.1 + 1);
+  function bumpyRun(bumps: (x: number, z: number) => number, holdHeading: boolean) {
     const s = new Sim(R, new FnGround(bumps), { mode: 'automatic' });
     s.input.throttle = 1;
+    s.input.steerAnalog = true;
     s.run(6, (ss) => ss.tel.speed > 50 / 3.6);
-    let maxRoll = 0, maxW = 0, minLoad = 1e9;
+    let maxRoll = 0, maxW = 0, minLoad = 1e9, maxLat = 0;
     const x0 = s.pos().x;
     runChecked(s, 20, (ss) => {
       const v = ss.tel.speed * 3.6;
       ss.input.throttle = Math.max(0, Math.min(1, (50 - v) * 0.2 + 0.25));
       const r = ss.car.body.rotation();
+      if (holdHeading) {
+        // simple driver: keep heading north and stay on the line x = x0
+        const fwdX = -2 * (r.x * r.z + r.y * r.w);
+        ss.input.steer = Math.max(-0.3, Math.min(0.3, -4 * fwdX - 0.08 * (ss.pos().x - x0)));
+      }
       const upY = 1 - 2 * (r.x * r.x + r.z * r.z);
       maxRoll = Math.max(maxRoll, Math.acos(Math.min(1, upY)));
       const w = ss.car.body.angvel();
       maxW = Math.max(maxW, Math.hypot(w.x, w.y, w.z));
       for (const l of ss.car.extra.wheelLoad) minLoad = Math.min(minLoad, l);
+      maxLat = Math.max(maxLat, Math.abs(ss.pos().x - x0));
     });
-    const lat = Math.abs(s.pos().x - x0);
-    log('bumpy 50 km/h: max tilt (deg)', ((maxRoll * 180) / Math.PI).toFixed(2), 'max |w|', maxW.toFixed(2), 'lateral drift over ~280 m (m)', lat.toFixed(2), 'min wheel load (N)', minLoad.toFixed(0));
-    expect(maxRoll).toBeLessThan((6 * Math.PI) / 180);
-    expect(maxW).toBeLessThan(1);
-    expect(lat).toBeLessThan(1.5);
+    return { maxRoll, maxW, minLoad, maxLat };
+  }
+
+  test('50 km/h straight over a bumpy road stays stable', () => {
+    // symmetric washboard (same under both wheels): must track dead straight hands-off
+    const sym = bumpyRun((_x, z) => 0.04 * Math.sin(z * 1.7) + 0.02 * Math.sin(z * 3.1 + 1), false);
+    // rough road with cross-slope variation: a simple heading-hold driver keeps it in lane
+    const rough = bumpyRun((x, z) => 0.04 * Math.sin(z * 1.7) + 0.03 * Math.sin(z * 0.43 + x * 0.9) + 0.02 * Math.sin(z * 3.1 + 1), true);
+    log('bumpy 50 km/h symmetric, hands-off: lateral drift over ~280 m (m)', sym.maxLat.toFixed(3), 'max |w|', sym.maxW.toFixed(2));
+    log('bumpy 50 km/h rough + heading hold: max tilt (deg)', ((rough.maxRoll * 180) / Math.PI).toFixed(2), 'max |w|', rough.maxW.toFixed(2), 'max lateral deviation (m)', rough.maxLat.toFixed(2), 'min wheel load (N)', rough.minLoad.toFixed(0));
+    expect(sym.maxLat).toBeLessThan(0.1);
+    expect(rough.maxRoll).toBeLessThan((6 * Math.PI) / 180);
+    expect(rough.maxW).toBeLessThan(1);
+    expect(rough.maxLat).toBeLessThan(1);
   });
 
   test('1 m drop and a steep ramp do not explode', () => {
@@ -610,6 +682,34 @@ describe('robustness', () => {
     expect(s.car.extra.frozen).toBe(true);
     expect(finiteState(s.car)).toBe(true);
     log('freeze: held at z', s.pos().z.toFixed(1));
+  });
+
+  test('teleported before ground data exists → seated on the terrain (at 560 m) once it loads; ground jumping up 1 m under the car is handled', () => {
+    let loaded = false, offset = 560;
+    const ground = new FnGround((x, z) => offset + 0.02 * x + 0.01 * z);
+    ground.available = () => loaded;
+    const s = new Sim(R, ground, { mode: 'manual' });
+    runChecked(s, 1);
+    expect(s.car.extra.frozen).toBe(true);
+    loaded = true;
+    let maxV = 0;
+    runChecked(s, 3, (ss) => {
+      const v = ss.car.body.linvel();
+      maxV = Math.max(maxV, Math.hypot(v.x, v.y, v.z));
+    });
+    const y1 = s.pos().y;
+    log('late ground: seated at y', y1.toFixed(2), 'max |v| while settling', maxV.toFixed(3));
+    expect(Math.abs(y1 - (offset + 0.726))).toBeLessThan(0.05);
+    expect(maxV).toBeLessThan(0.5);
+    offset += 1; // terrain refinement moves the ground up by 1 m
+    maxV = 0;
+    runChecked(s, 3, (ss) => {
+      const v = ss.car.body.linvel();
+      maxV = Math.max(maxV, Math.hypot(v.x, v.y, v.z));
+    });
+    log('ground +1 m: y', s.pos().y.toFixed(2), 'max |v|', maxV.toFixed(2));
+    expect(Math.abs(s.pos().y - (offset + 0.726))).toBeLessThan(0.05);
+    expect(maxV).toBeLessThan(3);
   });
 
   test('rollover is recoverable with teleport', () => {

@@ -75,7 +75,7 @@ export class Mirrors {
     // ── interior mirror ──
     {
       const c = P(0, 1.255, 1.96);
-      const target = P(0, 1.02, 4.4);
+      const target = P(0, 1.13, 4.6);
       // orient the housing so its normal bisects eye and target directions
       const toEye = eye.clone().sub(c).normalize();
       const toT = target.clone().sub(c).normalize();

@@ -19,33 +19,33 @@ export class Grid {
   /** CSR build from per-item boxes [x0,z0,x1,z1] (flat). Items with NaN boxes are skipped. */
   build(boxes: Float64Array, n: number): void {
     const { nx, nz, cell, minX, minZ } = this;
+    const inv = 1 / cell;
     const counts = new Int32Array(nx * nz + 1);
-    const range = (i: number, out: Int32Array) => {
-      out[0] = Math.max(0, Math.floor((boxes[i * 4] - minX) / cell));
-      out[1] = Math.max(0, Math.floor((boxes[i * 4 + 1] - minZ) / cell));
-      out[2] = Math.min(nx - 1, Math.floor((boxes[i * 4 + 2] - minX) / cell));
-      out[3] = Math.min(nz - 1, Math.floor((boxes[i * 4 + 3] - minZ) / cell));
-    };
-    const r = new Int32Array(4);
+    const rr = new Int32Array(n * 4);
     let total = 0;
     for (let i = 0; i < n; i++) {
-      if (boxes[i * 4] !== boxes[i * 4]) continue;
-      range(i, r);
-      for (let cz = r[1]; cz <= r[3]; cz++)
-        for (let cx = r[0]; cx <= r[2]; cx++) {
+      const o = i * 4;
+      const bx0 = boxes[o];
+      if (bx0 !== bx0) { rr[o] = 1; rr[o + 2] = 0; continue; }
+      const cx0 = Math.max(0, Math.floor((bx0 - minX) * inv));
+      const cz0 = Math.max(0, Math.floor((boxes[o + 1] - minZ) * inv));
+      const cx1 = Math.min(nx - 1, Math.floor((boxes[o + 2] - minX) * inv));
+      const cz1 = Math.min(nz - 1, Math.floor((boxes[o + 3] - minZ) * inv));
+      rr[o] = cx0; rr[o + 1] = cz0; rr[o + 2] = cx1; rr[o + 3] = cz1;
+      for (let cz = cz0; cz <= cz1; cz++)
+        for (let cx = cx0; cx <= cx1; cx++) {
           counts[cz * nx + cx + 1]++;
           total++;
         }
     }
     for (let c = 1; c <= nx * nz; c++) counts[c] += counts[c - 1];
-    const start = (this.start = counts);
-    const fill = start.slice(0, nx * nz);
+    this.start = counts;
+    const fill = counts.slice(0, nx * nz);
     const items = (this.items = new Int32Array(total));
     for (let i = 0; i < n; i++) {
-      if (boxes[i * 4] !== boxes[i * 4]) continue;
-      range(i, r);
-      for (let cz = r[1]; cz <= r[3]; cz++)
-        for (let cx = r[0]; cx <= r[2]; cx++) items[fill[cz * nx + cx]++] = i;
+      const o = i * 4;
+      for (let cz = rr[o + 1]; cz <= rr[o + 3]; cz++)
+        for (let cx = rr[o]; cx <= rr[o + 2]; cx++) items[fill[cz * nx + cx]++] = i;
     }
   }
 

@@ -183,7 +183,7 @@ export class BodyShape {
       [0, 0.27], [0.15, 0.235], [0.5, 0.215], [1.2, 0.205], [3.0, 0.205], [3.7, 0.225], [4.05, 0.26], [4.25, 0.29],
     ]);
     this.cornerRK = pchip([
-      [0, 0.03], [1.0, 0.03], [1.25, 0.05], [2.05, 0.075], [3.7, 0.075], [3.95, 0.05], [4.25, 0.035],
+      [0, 0.03], [1.0, 0.03], [1.25, 0.035], [1.85, 0.045], [2.1, 0.07], [3.7, 0.075], [3.95, 0.05], [4.25, 0.035],
     ]);
   }
 
@@ -300,8 +300,9 @@ export class BodyShape {
       k++;
     };
     // roof (top centre → T1)
+    const frit = Math.min(0.035, T1x * 0.2);
     for (let i = 0; i < RING.roof; i++) {
-      const x = (T1x * i) / (RING.roof - 1);
+      const x = i === RING.roof - 1 ? T1x : ((T1x - frit) * i) / (RING.roof - 2);
       put(x, crownY(x));
     }
     // corner arc (after T1 → T2)
@@ -314,8 +315,10 @@ export class BodyShape {
       put(Cx + Math.cos(a) * rc, Cy + Math.sin(a) * rc);
     }
     // side (after T2 → B)
+    const sideLen = Math.hypot(hwB - T2x, yBelt - T2y);
+    const edge = Math.min(0.028 / Math.max(sideLen, 1e-6), 0.2);
     for (let i = 1; i <= RING.side; i++) {
-      const f = i / RING.side;
+      const f = i === 1 ? edge : i === RING.side ? 1 : edge + ((1 - 2 * edge) * (i - 1)) / (RING.side - 2);
       put(T2x + (hwB - T2x) * f, T2y + (yBelt - T2y) * f);
     }
     // shoulder ledge (B → S)
@@ -374,6 +377,7 @@ export class BodyShape {
 
   /** point-in-closed-half-section test (x ≥ 0) */
   inside(d: number, x: number, Y: number): boolean {
+    x = Math.max(Math.abs(x), 1e-4);
     const { pts, n } = this.closed(d);
     let c = false;
     for (let i = 0, j = n - 1; i < n; j = i++) {
@@ -386,24 +390,28 @@ export class BodyShape {
 
   /** d of the front surface at (x, Y) (front projection). */
   frontD(x: number, Y: number): number {
-    x = Math.abs(x);
-    let lo = 0;
-    let hi = 1.3 * this.sL;
-    if (!this.inside(hi, x, Y)) return hi;
-    for (let i = 0; i < 26; i++) {
-      const m = (lo + hi) / 2;
-      if (this.inside(m, x, Y)) hi = m;
-      else lo = m;
-    }
-    return (lo + hi) / 2;
+    return this.endD(x, Y, 0, 1);
   }
   /** d of the rear surface at (x, Y) (rear projection). */
   rearD(x: number, Y: number): number {
-    x = Math.abs(x);
-    let lo = this.L;
-    let hi = this.L - 1.3 * this.sL;
-    if (!this.inside(hi, x, Y)) return hi;
-    for (let i = 0; i < 26; i++) {
+    return this.endD(x, Y, this.L, -1);
+  }
+  /** march inwards from an end until the point is inside the section, then bisect */
+  private endD(x: number, Y: number, d0: number, dir: number): number {
+    x = Math.max(Math.abs(x), 1e-4);
+    const step = 0.03;
+    let lo = d0;
+    let hi = NaN;
+    for (let k = 1; k * step < 1.3 * this.sL; k++) {
+      const d = d0 + dir * k * step;
+      if (this.inside(d, x, Y)) {
+        hi = d;
+        break;
+      }
+      lo = d;
+    }
+    if (!isFinite(hi)) return lo;
+    for (let i = 0; i < 14; i++) {
       const m = (lo + hi) / 2;
       if (this.inside(m, x, Y)) hi = m;
       else lo = m;

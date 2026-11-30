@@ -418,3 +418,34 @@ export class TellTales {
     this.texture.needsUpdate = true;
   }
 }
+
+/** Low-beam light cookie for the headlight SpotLights (canvas top = up). Sharp cut-off with the right-hand-traffic kink. */
+export function lowBeamCookie(): THREE.CanvasTexture {
+  const S = 256;
+  const [c, ctx] = canvas(S, S);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, S, S);
+  const rg = ctx.createRadialGradient(S * 0.52, S * 0.53, 2, S * 0.5, S * 0.56, S * 0.52);
+  rg.addColorStop(0, '#ffffff');
+  rg.addColorStop(0.25, '#d8d8d8');
+  rg.addColorStop(0.6, '#5a5a5a');
+  rg.addColorStop(1, '#000000');
+  ctx.save();
+  ctx.beginPath();
+  // cut-off: flat on the left, rising 15° to the right of centre
+  ctx.moveTo(0, S * 0.5);
+  ctx.lineTo(S * 0.52, S * 0.5);
+  ctx.lineTo(S * 0.7, S * 0.45);
+  ctx.lineTo(S, S * 0.45);
+  ctx.lineTo(S, S);
+  ctx.lineTo(0, S);
+  ctx.closePath();
+  ctx.clip();
+  ctx.fillStyle = rg;
+  ctx.fillRect(0, 0, S, S);
+  ctx.restore();
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.flipY = false;
+  return t;
+}

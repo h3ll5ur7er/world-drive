@@ -8,7 +8,8 @@
  */
 import * as THREE from 'three';
 
-export const N_LAYERS = 6;
+/** 0: junction fills + skirts (no offset), 1: paths/tracks/rail, then per priority 2..5: [junction pieces, ribbons] */
+export const N_LAYERS = 10;
 
 let grainTex: THREE.Texture | null = null;
 let layerMats: THREE.MeshStandardMaterial[] | null = null;
@@ -149,8 +150,8 @@ function makeLayerMat(layer: number): THREE.MeshStandardMaterial {
     roughness: 0.93,
     metalness: 0,
     polygonOffset: layer > 0,
-    polygonOffsetFactor: -0.6 * layer,
-    polygonOffsetUnits: -2 * layer,
+    polygonOffsetFactor: -0.4 * layer,
+    polygonOffsetUnits: -1.5 * layer,
   });
   m.name = `road-layer-${layer}`;
   const grain = grainTex!;

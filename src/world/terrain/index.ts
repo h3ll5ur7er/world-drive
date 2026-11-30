@@ -16,7 +16,7 @@ import type { ElevationSource } from '../../data/elevation';
 import { DetailPatch } from './detail';
 import { FAR_CONFIG, FarTerrain } from './far';
 import { ImageryService, PROVIDERS, TileQueue } from './imagery';
-import { MASK_N, makeFarMaterial, makeNearMaterial, makeTerrainUniforms, type TerrainUniforms } from './material';
+import { MASK_N, makeGrainTexture, makeFarMaterial, makeNearMaterial, makeTerrainUniforms, type TerrainUniforms } from './material';
 import { NearChunk, type Deform, type ImageryCtx } from './nearChunk';
 import { Uploader } from './texture';
 
@@ -98,6 +98,7 @@ export class Terrain {
     this.imagery = new ImageryService(o.frame, o.imagery);
     this.uploader = new Uploader(o.renderer);
     this.uniforms = makeTerrainUniforms();
+    this.uniforms.uNoise.value = makeGrainTexture(this.anisotropy);
     this.mask = new THREE.DataTexture(this.maskData, MASK_N, MASK_N, THREE.RedFormat, THREE.UnsignedByteType);
     this.mask.unpackAlignment = 1;
     this.mask.needsUpdate = true;
@@ -323,6 +324,7 @@ export class Terrain {
     this.detail = null;
     this.uploader.dispose();
     this.mask.dispose();
+    this.uniforms.uNoise.value?.dispose();
     this.group.removeFromParent();
   }
 }

@@ -121,7 +121,6 @@ export class RoadNet {
     this.es = es;
     this.buildGraph(vc.roads, opts);
     for (const e of this.edges) this.processGeometry(e, opts);
-    for (const e of this.edges) for (let i = 0; i < e.n; i++) e.h[i] = hf.at(e.x[i], e.z[i]);
     this.buildSegments();
     this.chains();
     this.junctions();
@@ -376,16 +375,29 @@ export class RoadNet {
     // 2) resample: border crossings + max spacing
     const b = this.bounds;
     const sp = e.style.spacing * (opts.quality === 'low' ? 1.5 : 1);
-    const X: number[] = [], Z: number[] = [], B: number[] = [];
-    const push = (x: number, z: number, br: number) => {
+    const spMax = sp * 2.5, spMin = sp * 0.5;
+    const hf = this.hf;
+    const X: number[] = [], Z: number[] = [], B: number[] = [], Hs: number[] = [];
+    const push = (x: number, z: number, br: number, h: number) => {
       const k = X.length;
       if (k && Math.abs(X[k - 1] - x) < 1e-3 && Math.abs(Z[k - 1] - z) < 1e-3) {
         if (br) B[k - 1] = 1;
         return;
       }
-      X.push(x); Z.push(z); B.push(br);
+      X.push(x); Z.push(z); B.push(br); Hs.push(h);
     };
-    push(rp[0], rp[1], 0);
+    // adaptive subdivision: split while too long, or while the smoothed profile deviates from linear
+    const subdiv = (ax: number, az: number, ah: number, bx: number, bz: number, bh: number, depth: number) => {
+      const L = Math.hypot(bx - ax, bz - az);
+      if (L <= spMin || depth > 8) return;
+      const mx = (ax + bx) / 2, mz = (az + bz) / 2;
+      const mh = hf.at(mx, mz);
+      if (L <= spMax && Math.abs(mh - (ah + bh) / 2) < 0.012) return;
+      subdiv(ax, az, ah, mx, mz, mh, depth + 1);
+      push(mx, mz, 0, mh);
+      subdiv(mx, mz, mh, bx, bz, bh, depth + 1);
+    };
+    push(rp[0], rp[1], 0, hf.at(rp[0], rp[1]));
     const cuts: number[] = [];
     for (let i = 2; i < rp.length; i += 2) {
       const x0 = rp[i - 2], z0 = rp[i - 1], x1 = rp[i], z1 = rp[i + 1];
@@ -401,13 +413,12 @@ export class RoadNet {
       const order: number[] = [];
       for (let c = 0; c < cuts.length; c += 3) order.push(c);
       order.sort((p, q) => cuts[p] - cuts[q]);
-      let pt = 0, ppx = x0, ppz = z0;
+      let pt = 0, ppx = x0, ppz = z0, pph = hf.at(x0, z0);
       const emit = (tx: number, tz: number, br: number) => {
-        const L = Math.hypot(tx - ppx, tz - ppz);
-        const k = Math.ceil(L / sp - 1e-6);
-        for (let j = 1; j < k; j++) push(ppx + ((tx - ppx) * j) / k, ppz + ((tz - ppz) * j) / k, 0);
-        push(tx, tz, br);
-        ppx = tx; ppz = tz;
+        const th = hf.at(tx, tz);
+        subdiv(ppx, ppz, pph, tx, tz, th, 0);
+        push(tx, tz, br, th);
+        ppx = tx; ppz = tz; pph = th;
       };
       for (const c of order) {
         const t = cuts[c];
@@ -426,7 +437,7 @@ export class RoadNet {
     e.z = Float64Array.from(Z);
     e.border = Uint8Array.from(B);
     e.s = new Float64Array(n);
-    e.h = new Float64Array(n);
+    e.h = Float64Array.from(Hs);
     e.inside = new Uint8Array(n);
     for (let i = 1; i < n; i++) e.s[i] = e.s[i - 1] + Math.hypot(X[i] - X[i - 1], Z[i] - Z[i - 1]);
     e.len = e.s[n - 1];
@@ -677,7 +688,7 @@ export class RoadNet {
   private junctions(): void {
     const nodes = this.nodes, edges = this.edges;
     const grid = this.segGrid();
-    const rank = (e: Edge) => e.style.prio * 100 + e.style.hw;
+    const rank = (e: Edge) => e.style.prio * 100 + e.style.hw - e.style.surface * 0.5;
     for (let nid = 0; nid < nodes.length; nid++) {
       const nd = nodes[nid];
       if (nd.clip || nd.ends.length < 1) continue;
@@ -704,7 +715,7 @@ export class RoadNet {
         if (best < 0) continue;
         const f = edges[this.sEdge[best]];
         const segs: number[] = [];
-        this.segsNear(f, nd.x, nd.z, 32, segs);
+        this.segsNear(f, nd.x, nd.z, 22, segs);
         this.addBlend(b, Int32Array.from(segs), this.sdx[best], this.sdz[best], f.style.hw);
         continue;
       }
@@ -732,11 +743,15 @@ export class RoadNet {
       let maxP = 0;
       for (const b of br) maxP = Math.max(maxP, rank(edges[b.end >> 1]));
       const cand = br.filter((b) => rank(edges[b.end >> 1]) >= maxP - 1.01);
-      let pa = -1, pb = -1, bestDot = -0.5;
+      // pair score: collinearity, plus continuity of style / name (the road that carries on wins)
+      let pa = -1, pb = -1, bestS = -Infinity;
       for (let i = 0; i < cand.length; i++)
         for (let j = i + 1; j < cand.length; j++) {
           const d = cand[i].dx * cand[j].dx + cand[i].dz * cand[j].dz;
-          if (d < bestDot - 1e-9) { bestDot = d; pa = i; pb = j; }
+          if (d > -0.5) continue;
+          const ei = edges[cand[i].end >> 1], ej = edges[cand[j].end >> 1];
+          const sc = -d + (ei.style === ej.style ? 0.6 : 0) + (ei.name && ei.name === ej.name ? 0.4 : 0) - (ei.style.surface + ej.style.surface) * 0.3;
+          if (sc > bestS + 1e-9) { bestS = sc; pa = i; pb = j; }
         }
       const master: Branch[] = [];
       let mdx: number, mdz: number;
@@ -757,7 +772,7 @@ export class RoadNet {
       for (const m of master) {
         const e = edges[m.end >> 1];
         hwM = Math.max(hwM, e.style.hw);
-        this.segsNear(e, nd.x, nd.z, 32, segs);
+        this.segsNear(e, nd.x, nd.z, 22, segs);
       }
       const mseg = Int32Array.from(segs);
       for (const b of br) if (!master.includes(b)) this.addBlend(b, mseg, mdx, mdz, hwM);

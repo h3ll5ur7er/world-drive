@@ -110,20 +110,67 @@ async function main() {
   placeCamera(camera, view, centre.heightAt(focus.x, focus.z));
 
   // wait for streaming to settle
-  const tw = performance.now();
-  while (terrain.busy && performance.now() - tw < maxWait) {
-    await new Promise((r) => setTimeout(r, 500));
-    if (((performance.now() - tw) | 0) % 10000 < 500) log(`  streaming… ${JSON.stringify(terrain.stats())}`);
+  const settle = async (what: string) => {
+    const tw = performance.now();
+    while (terrain.busy && performance.now() - tw < maxWait) {
+      await new Promise((r) => setTimeout(r, 500));
+      if (((performance.now() - tw) | 0) % 10000 < 500) log(`  streaming… ${JSON.stringify(terrain.stats())}`);
+    }
+    log(`${what}: streaming settled after ${((performance.now() - tw) / 1000).toFixed(1)} s (busy=${terrain.busy})`);
+  };
+  await settle('initial');
+
+  // optional: switch imagery at runtime
+  if (P.get('switch')) {
+    terrain.setImagery(P.get('switch') as ImageryChoice);
+    await settle(`switched to ${P.get('switch')}`);
   }
-  log(`streaming settled after ${((performance.now() - tw) / 1000).toFixed(1)} s (busy=${terrain.busy})`);
+
+  // optional: drive the focus somewhere else, streaming chunks like the integrator would (3×3 around focus)
+  if (P.get('move')) {
+    const [mx, mz] = P.get('move')!.split(',').map(Number);
+    const steps = num('steps', 40);
+    const start = focus.clone();
+    let removed = 0, added = 0;
+    for (let k = 1; k <= steps; k++) {
+      focus.set(start.x + (mx * k) / steps, focus.y, start.z + (mz * k) / steps);
+      const fc = frame.tileAt(focus.x, focus.z, CHUNK_ZOOM);
+      const want = new Set<string>();
+      for (let j = -R; j <= R; j++) for (let i = -R; i <= R; i++) want.add(`${fc.x + i},${fc.y + j}`);
+      for (const ch of [...chunks]) if (!want.has(`${ch.tx},${ch.ty}`)) {
+        terrain.removeChunk(ch.tx, ch.ty);
+        chunks.splice(chunks.indexOf(ch), 1);
+        removed++;
+      }
+      for (const key of want) {
+        const [tx, ty] = key.split(',').map(Number);
+        if (terrain.getChunk(tx, ty)) continue;
+        const dems: Promise<unknown>[] = [];
+        for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) dems.push(elevation.ensureTile(tx + i, ty + j));
+        await Promise.all(dems);
+        chunks.push(await terrain.addChunk(tx, ty, (x, z, h) => h));
+        added++;
+      }
+      const ch = terrain.chunkAt(focus.x, focus.z);
+      if (ch) focus.y = ch.heightAt(focus.x, focus.z);
+      await new Promise((r) => setTimeout(r, num('stepMs', 150)));
+    }
+    log(`moved focus by ${mx},${mz} m: chunks added ${added}, removed ${removed}`);
+    placeCamera(camera, view, focus.y, focus.x, focus.z);
+    await settle('after move');
+  }
   renderMs = 0;
   await new Promise((r) => setTimeout(r, 800));
 
   // ── numeric checks ──
+  const fcc = frame.tileAt(focus.x, focus.z, CHUNK_ZOOM);
+  c.x = fcc.x;
+  c.y = fcc.y;
+  const centre2 = terrain.getChunk(c.x, c.y)!;
   const ray = new THREE.Raycaster();
   const down = new THREE.Vector3(0, -1, 0);
   const mesh = terrain.group.getObjectByName(`terrain-chunk-${c.x}-${c.y}`) as THREE.Mesh;
-  const b = centre.bounds;
+  const b = centre2.bounds;
   let maxErr = 0, misses = 0, maxNormErr = 0;
   const hit = makeGroundHit();
   let seed = 12345;
@@ -138,8 +185,8 @@ async function main() {
       continue;
     }
     const hy = hits[0].point.y;
-    maxErr = Math.max(maxErr, Math.abs(hy - centre.heightAt(x, z)));
-    centre.sample(x, z, hit);
+    maxErr = Math.max(maxErr, Math.abs(hy - centre2.heightAt(x, z)));
+    centre2.sample(x, z, hit);
     const fn = hits[0].face!.normal.clone().transformDirection(mesh.matrixWorld);
     maxNormErr = Math.max(maxNormErr, Math.abs(fn.x - hit.nx) + Math.abs(fn.y - hit.ny) + Math.abs(fn.z - hit.nz));
   }
@@ -149,15 +196,15 @@ async function main() {
   const east = terrain.getChunk(c.x + 1, c.y), south = terrain.getChunk(c.x, c.y + 1);
   for (let k = 0; k <= 200; k++) {
     const z = b.minZ + ((b.maxZ - b.minZ) * k) / 200;
-    if (east) seam = Math.max(seam, Math.abs(centre.heightAt(b.maxX, z) - east.heightAt(b.maxX, z)));
+    if (east) seam = Math.max(seam, Math.abs(centre2.heightAt(b.maxX, z) - east.heightAt(b.maxX, z)));
     const x = b.minX + ((b.maxX - b.minX) * k) / 200;
-    if (south) seam = Math.max(seam, Math.abs(centre.heightAt(x, b.maxZ) - south.heightAt(x, b.maxZ)));
+    if (south) seam = Math.max(seam, Math.abs(centre2.heightAt(x, b.maxZ) - south.heightAt(x, b.maxZ)));
   }
   log(`seam check: max height mismatch on shared edges ${(seam * 1000).toFixed(3)} mm`);
   // heightAt cost
   const tq = performance.now();
   let acc = 0;
-  for (let k = 0; k < 200000; k++) acc += centre.heightAt(b.minX + rnd() * 1600, b.minZ + rnd() * 1600);
+  for (let k = 0; k < 200000; k++) acc += centre2.heightAt(b.minX + rnd() * 1600, b.minZ + rnd() * 1600);
   log(`heightAt: ${(((performance.now() - tq) / 200000) * 1e6).toFixed(0)} ns/call (${acc > 0 ? 'ok' : ''})`);
 
   const st = terrain.stats();
@@ -173,7 +220,7 @@ async function main() {
   if (P.get('stop') === '1') running = false;
 }
 
-function placeCamera(camera: THREE.PerspectiveCamera, v: string, h: number) {
+function placeCamera(camera: THREE.PerspectiveCamera, v: string, h: number, ox = 0, oz = 0) {
   const heading = (num('heading', v === 'ground' ? 140 : 150) * Math.PI) / 180;
   const pitch = (num('pitch', v === 'ground' ? -1 : v === 'city' ? -25 : -22) * Math.PI) / 180;
   const fwd = new THREE.Vector3(Math.sin(heading) * Math.cos(pitch), Math.sin(pitch), -Math.cos(heading) * Math.cos(pitch));
@@ -189,6 +236,8 @@ function placeCamera(camera: THREE.PerspectiveCamera, v: string, h: number) {
     const alt = num('alt', 5000);
     pos = new THREE.Vector3(0, h + alt, 0).addScaledVector(new THREE.Vector3(fwd.x, 0, fwd.z).normalize(), -alt / Math.tan(-pitch) * 0.4);
   }
+  pos.x += ox;
+  pos.z += oz;
   camera.position.copy(pos);
   camera.lookAt(pos.clone().add(fwd));
 }

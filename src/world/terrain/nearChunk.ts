@@ -290,6 +290,7 @@ export class NearChunk {
     this.hiZoom = zoom;
     const k = 1 << (zoom - CHUNK_ZOOM);
     this.hiRemaining = k * k;
+    let pushed = 0;
     const gen = this.generation;
     for (let j = 0; j < k; j++)
       for (let i = 0; i < k; i++) {
@@ -301,10 +302,15 @@ export class NearChunk {
             try {
               const bmp = await ctx.imagery.loadTile(zoom, x, y, signal);
               if (this.hi !== hi || gen !== this.generation) return bmp.close();
-              ctx.uploader.push(hi, bmp, i * TILE_PX, j * TILE_PX, () => {
-                if (this.hi !== hi) return;
-                if (--this.hiRemaining === 0) this.swapInHi(ctx);
-              });
+              // not shown until complete: only the last copy regenerates the mip chain
+              ctx.uploader.push(
+                hi, bmp, i * TILE_PX, j * TILE_PX,
+                () => {
+                  if (this.hi !== hi) return;
+                  if (--this.hiRemaining === 0) this.swapInHi(ctx);
+                },
+                ++pushed === k * k,
+              );
             } catch {
               // give up this upgrade; it is retried later by the terrain manager
               if (!signal.aborted && this.hi === hi) {

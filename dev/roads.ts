@@ -68,14 +68,18 @@ async function main() {
     // warm-up build (JIT), then measured builds
     let rc = buildRoadChunk(vc, elev, { terrainCellSize: cell, quality });
     const times: number[] = [];
-    for (let i = 0; i < 3; i++) {
+    const nb = Number(P.get('builds') ?? 6);
+    let best: any = null;
+    for (let i = 0; i < nb; i++) {
       rc.dispose();
       rc = buildRoadChunk(vc, elev, { terrainCellSize: cell, quality });
-      times.push((rc as any).stats.ms);
+      const s = (rc as any).stats;
+      times.push(s.ms);
+      if (!best || s.ms < best.ms) best = { ...s };
     }
-    const st = (rc as any).stats;
+    const st = best;
     times.sort((a, b) => a - b);
-    log(`chunk ${vc.tx}/${vc.ty}: ${st.features} features → ${st.edges} edges, ${st.segments} segs, ${st.vertices} verts, ${st.triangles} tris; build median ${times[1].toFixed(1)} ms (hf ${st.msHeightField.toFixed(1)}, net ${st.msNetwork.toFixed(1)}, index ${st.msIndex.toFixed(1)}, mesh ${st.msMesh.toFixed(1)})`);
+    log(`chunk ${vc.tx}/${vc.ty}: ${st.features} features → ${st.edges} edges, ${st.segments} segs, ${st.vertices} verts, ${st.triangles} tris; build min ${times[0].toFixed(1)} / median ${times[times.length >> 1].toFixed(1)} ms (best run: hf ${st.msHeightField.toFixed(1)}, net ${st.msNetwork.toFixed(1)}, index ${st.msIndex.toFixed(1)}, mesh ${st.msMesh.toFixed(1)})`);
     scene.add(rc.group);
     const td0 = performance.now();
     const terr = buildTerrain(vc, rc, elev, cell);
@@ -91,6 +95,19 @@ async function main() {
   placeCamera(view, nth, built, camera, elev);
   renderer.render(scene, camera);
 
+  if (P.get('probe')) {
+    for (const pr of P.get('probe')!.split(';')) {
+      const [x, z] = pr.split(',').map(Number);
+      for (const bt of built) {
+        const q = (bt.rc as any).queries;
+        const items = q.debugAt(x, z).map((d: any) => `${d[0]}#${d[1]}=${d[2].toFixed(3)}`).join(' ');
+        const e = bt.net.edges;
+        log(`probe ${x},${z}: ${items} terrain ${terrainAt(bt, x, z).toFixed(3)}`);
+        const ids = new Set<number>(q.debugAt(x, z).map((d: any) => d[1]));
+        for (const id of ids) { const ed = e[id]; log(`  edge ${id} ${ed.style.key} n0=${ed.n0} n1=${ed.n1} len=${ed.len.toFixed(1)} b0=${ed.b0 ? ed.b0.dExit.toFixed(1) + '/' + ed.b0.delta.toFixed(2) : '-'} b1=${ed.b1 ? ed.b1.dExit.toFixed(1) + '/' + ed.b1.delta.toFixed(2) : '-'} ends0=${bt.net.nodes[ed.n0].ends.length} ends1=${bt.net.nodes[ed.n1].ends.length} sink=${ed.sink ? ed.sink.reduce((a, b) => a + b, 0) : 0}`); }
+      }
+    }
+  }
   if (P.get('checks')) runChecks(built, elev);
   renderer.render(scene, camera);
   (window as any).__ready = true;
@@ -122,12 +139,15 @@ function buildTerrain(vc: VectorChunk, rc: RoadChunk, elev: ElevationSource, cel
   const hb = new Float32Array(V * V);
   const raw = new Float32Array(V * V);
   for (let j = 0; j <= N; j++)
-    for (let i = 0; i <= N; i++) {
-      const x = b.minX + i * cell, z = b.minZ + j * cell;
-      const r = elev.sampleRaw(x, z);
-      raw[j * V + i] = r;
-      hb[j * V + i] = rc.deform(x, z, r);
-    }
+    for (let i = 0; i <= N; i++) raw[j * V + i] = elev.sampleRaw(b.minX + i * cell, b.minZ + j * cell);
+  let tmin = Infinity;
+  for (let rep = 0; rep < 4; rep++) {
+    const td = performance.now();
+    for (let j = 0; j <= N; j++)
+      for (let i = 0; i <= N; i++) hb[j * V + i] = rc.deform(b.minX + i * cell, b.minZ + j * cell, raw[j * V + i]);
+    tmin = Math.min(tmin, performance.now() - td);
+  }
+  log(`  deform(): ${V * V} vertices in ${tmin.toFixed(1)} ms (min of 4)`);
   const pos = new Float32Array(V * V * 3);
   const col = new Float32Array(V * V * 3);
   const ox = (b.minX + b.maxX) / 2, oz = (b.minZ + b.maxZ) / 2;

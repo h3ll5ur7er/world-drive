@@ -129,8 +129,7 @@ function loft(shape: BodyShape, bucket: Bucket): { inner: THREE.BufferGeometry }
     ipos[v * 3 + 2] = pos[v * 3 + 2] - nrm[v * 3 + 2] * off;
     const j = v % N;
     const hk = j < HALF - 1 ? HALF - 1 - j : j - (HALF - 1);
-    const light = hk <= SEG.side1 + 1;
-    const c = light ? 0.42 : 0.07;
+    const c = hk <= SEG.corner1 ? 0.45 : hk <= SEG.side1 + 1 ? 0.16 : 0.06;
     icol[v * 3] = c;
     icol[v * 3 + 1] = c;
     icol[v * 3 + 2] = c * 1.04;
@@ -196,12 +195,17 @@ function underbody(shape: BodyShape, bucket: Bucket) {
     }
   }
   const idx: number[] = [];
-  for (let s = 0; s < S - 1; s++)
+  const isPaint: boolean[] = [];
+  for (let s = 0; s < S - 1; s++) {
+    const dm = (ds[s] + ds[s + 1]) / 2;
+    const end = shape.ehF(dm) < 0.999;
     for (let j = 0; j < N - 1; j++) {
       const a = s * N + j;
       const b = (s + 1) * N + j;
       idx.push(a, b, a + 1, a + 1, b, b + 1);
+      isPaint.push(end);
     }
+  }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   g.setIndex(idx);
@@ -211,7 +215,14 @@ function underbody(shape: BodyShape, bucket: Bucket) {
     flipWinding(g);
     g.computeVertexNormals();
   }
-  bucket.add('under', g);
+  const ii = g.index!.array;
+  const nrm = g.getAttribute('normal').array as Float32Array;
+  const uv = new Float32Array((pos.length / 3) * 2);
+  const lp: number[] = [];
+  const lu: number[] = [];
+  for (let q = 0; q < isPaint.length; q++) for (let k = 0; k < 6; k++) (isPaint[q] ? lp : lu).push(ii[q * 6 + k]);
+  bucket.add('under', extract(pos, nrm, uv, lu));
+  bucket.add('paint', extract(pos, nrm, uv, lp));
 }
 
 // ───────────────────────────── patches ─────────────────────────────
@@ -367,7 +378,7 @@ function patches(shape: BodyShape, b: Bucket): THREE.Vector3[] {
   pair(['indR', 'indL'], front, indF, { expect: FWD, nu: 8, nv: 2, offset: 0.0055, flipU: true });
   const grille = S([[-0.352, 0.665], [0.352, 0.665], [0.352, 0.755], [-0.352, 0.755]], sW, sH);
   b.add('grille', patch(front, grille, { expect: FWD, nu: 16, nv: 3, offset: 0.004, flipU: true }));
-  const intake = S([[-0.5, 0.3], [0.5, 0.3], [0.43, 0.44], [-0.43, 0.44]], sW, sH);
+  const intake = S([[-0.52, 0.29], [0.52, 0.29], [0.5, 0.4], [0.4, 0.465], [-0.4, 0.465], [-0.5, 0.4]], sW, sH);
   b.add('intake', patch(front, intake, { expect: FWD, nu: 16, nv: 4, offset: 0.004 }));
   // front bumper lower lip (black) and corner intakes
   const lip = S([[-0.7, 0.262], [0.7, 0.262], [0.62, 0.285], [-0.62, 0.285]], sW, sH);
@@ -380,13 +391,13 @@ function patches(shape: BodyShape, b: Bucket): THREE.Vector3[] {
   b.add('black', patch(front, fplBack, { expect: FWD, nu: 8, nv: 2, offset: 0.008 }));
 
   // ── rear ──
-  const tail = S([[0.38, 0.84], [0.62, 0.83], [0.835, 0.835], [0.855, 0.895], [0.8, 0.94], [0.55, 0.948], [0.38, 0.945]], sW, sH);
+  const tail = S([[0.38, 0.815], [0.62, 0.805], [0.84, 0.81], [0.862, 0.875], [0.82, 0.94], [0.55, 0.948], [0.38, 0.945]], sW, sH);
   pair('tail', rear, tail, { expect: BACK, nu: 16, nv: 5, offset: 0.004 });
-  const brake = S([[0.44, 0.88], [0.7, 0.875], [0.7, 0.91], [0.44, 0.915]], sW, sH);
+  const brake = S([[0.42, 0.875], [0.71, 0.87], [0.71, 0.91], [0.42, 0.915]], sW, sH);
   pair('brake', rear, brake, { expect: BACK, nu: 8, nv: 2, offset: 0.0055 });
   const indR = S([[0.73, 0.885], [0.83, 0.88], [0.83, 0.905], [0.73, 0.91]], sW, sH);
   pair(['indR', 'indL'], rear, indR, { expect: BACK, nu: 6, nv: 2, offset: 0.0055 });
-  const rev = S([[0.73, 0.845], [0.82, 0.843], [0.82, 0.868], [0.73, 0.87]], sW, sH);
+  const rev = S([[0.62, 0.825], [0.8, 0.822], [0.8, 0.848], [0.62, 0.852]], sW, sH);
   pair('reverse', rear, rev, { expect: BACK, nu: 6, nv: 2, offset: 0.0055 });
   const rpl = S(roundedRect(0.52, 0.11, 0.01).map(([u, v]) => [u, v + 0.635]), sW, sH);
   b.add('plate', patch(rear, rpl, { expect: BACK, nu: 10, nv: 2, offset: 0.006, uv: PLATE_UV.rear }));
@@ -471,8 +482,8 @@ function patches(shape: BodyShape, b: Bucket): THREE.Vector3[] {
   for (const sg of [1, -1]) b.add('seam', strip(top, hood.map(([x, d]) => [sg * x, d]), 0.004, UP, 0.0015));
   const hoodF: [number, number][] = [];
   for (let i = 0; i <= 12; i++) {
-    const x = (-0.78 + (1.56 * i) / 12) * sW;
-    hoodF.push([x, L(0.12) + 0.06 * Math.pow(Math.abs(x) / (0.8 * sW), 4)]);
+    const x = (-0.7 + (1.4 * i) / 12) * sW;
+    hoodF.push([x, L(0.12) + 0.07 * Math.pow(Math.abs(x) / (0.7 * sW), 4)]);
   }
   b.add('seam', strip(top, hoodF, 0.004, UP, 0.0015));
   // rear wiper

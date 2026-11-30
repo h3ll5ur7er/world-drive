@@ -237,7 +237,7 @@ async function main() {
       const w = T.wheels[i];
       wheels[i].g.position.copy(w.position);
       wheels[i].g.quaternion.copy(T.quaternion);
-      wheels[i].g.rotateY(-w.steer);
+      wheels[i].g.rotateY(w.steer);
       wheels[i].spin.rotation.x = -w.spin;
     }
     // chase camera
