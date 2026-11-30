@@ -103,9 +103,39 @@ async function main() {
         const items = q.debugAt(x, z).map((d: any) => `${d[0]}#${d[1]}=${d[2].toFixed(3)}`).join(' ');
         const e = bt.net.edges;
         log(`probe ${x},${z}: ${items} terrain ${terrainAt(bt, x, z).toFixed(3)}`);
+        const b = bt.vc.bounds, cell = bt.size / bt.N;
+        const i0 = Math.floor((x - b.minX) / cell), j0 = Math.floor((z - b.minZ) / cell);
+        if (i0 >= 0 && j0 >= 0 && i0 < bt.N && j0 < bt.N) {
+          const parts: string[] = [];
+          for (const [di, dj] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+            const vx = b.minX + (i0 + di) * cell, vz = b.minZ + (j0 + dj) * cell;
+            const r = elev.sampleRaw(vx, vz);
+            parts.push(`(${vx.toFixed(1)},${vz.toFixed(1)}) raw ${r.toFixed(2)} → ${bt.rc.deform(vx, vz, r).toFixed(2)}`);
+          }
+          log('   verts ' + parts.join(' | '));
+        }
         const ids = new Set<number>(q.debugAt(x, z).map((d: any) => d[1]));
         for (const id of ids) { const ed = e[id]; log(`  edge ${id} ${ed.style.key} n0=${ed.n0} n1=${ed.n1} len=${ed.len.toFixed(1)} b0=${ed.b0 ? ed.b0.dExit.toFixed(1) + '/' + ed.b0.delta.toFixed(2) : '-'} b1=${ed.b1 ? ed.b1.dExit.toFixed(1) + '/' + ed.b1.delta.toFixed(2) : '-'} ends0=${bt.net.nodes[ed.n0].ends.length} ends1=${bt.net.nodes[ed.n1].ends.length} sink=${ed.sink ? ed.sink.reduce((a, b) => a + b, 0) : 0}`); }
       }
+    }
+  }
+  if (P.get('profile')) {
+    const [px, pz] = P.get('profile')!.split(',').map(Number);
+    const bt = built[0];
+    const net = bt.net;
+    let be: any = null, bs = 0, bd = Infinity;
+    const tmp = { x: 0, z: 0, h: 0, i: 0 };
+    for (const e of net.edges) {
+      if (!e.style.drivable) continue;
+      for (let s = 0; s <= e.len; s += 0.5) { net.pointAt(e, s, tmp); const d = Math.hypot(tmp.x - px, tmp.z - pz); if (d < bd) { bd = d; be = e; bs = s; } }
+    }
+    const hit = makeGroundHit();
+    log(`profile edge ${be.id} ${be.style.key} len ${be.len.toFixed(1)} b0 ${be.b0 ? JSON.stringify({ d: be.b0.dExit, dl: be.b0.delta, f: be.b0.fade }) : '-'} b1 ${be.b1 ? JSON.stringify({ d: be.b1.dExit, dl: be.b1.delta, f: be.b1.fade }) : '-'}`);
+    for (let s = Math.max(0, bs - 15); s <= Math.min(be.len, bs + 15); s += 1) {
+      net.pointAt(be, s, tmp);
+      const ok = bt.rc.sample(tmp.x, tmp.z, hit, tmp.h + 0.5);
+      const items = (bt.rc as any).queries.debugAt(tmp.x, tmp.z).map((d: any) => `${d[1]}:${d[2].toFixed(2)}`).join(' ');
+      log(`  s ${s.toFixed(0)} (${tmp.x.toFixed(1)},${tmp.z.toFixed(1)}) hc ${tmp.h.toFixed(2)} sample ${ok ? hit.height.toFixed(2) : '-'} | ${items}`);
     }
   }
   if (P.get('checks')) runChecks(built, elev);

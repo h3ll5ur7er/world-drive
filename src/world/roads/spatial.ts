@@ -23,7 +23,10 @@ export interface DeformParams {
   mFill: number;
 }
 
+/** terrain sits this far below road ribbons (roads have skirts) */
 const ROAD_DEPTH = 0.2;
+/** paths / tracks-less strips / rail beds have no skirts: keep the terrain just below */
+const PATH_DEPTH = 0.07;
 
 export class RoadQueries {
   readonly net: RoadNet;
@@ -244,7 +247,7 @@ export class RoadQueries {
         if (d <= mCut && T < cap) cap = T;
         continue;
       }
-      const T = H - (e.style.kind === 'rail' ? 0.15 : ROAD_DEPTH);
+      const T = H - (e.style.kind === 'road' ? ROAD_DEPTH : PATH_DEPTH);
       if (d <= mCut && T < cap) cap = T;
       const diff = raw - T;
       let w: number;

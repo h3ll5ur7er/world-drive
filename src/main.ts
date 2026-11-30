@@ -91,7 +91,10 @@ class Game {
       if (document.hidden && this.session?.ready && !this.ui.paused) this.ui.setPaused(true);
     });
 
-    this.ui.showStartMenu(placeFromHash() ?? DEFAULT_START);
+    const initial = placeFromHash() ?? DEFAULT_START;
+    // ?autostart skips the menu (used by automated smoke tests and handy for deep links)
+    if (new URLSearchParams(location.search).has('autostart')) void this.start(initial);
+    else this.ui.showStartMenu(initial);
     this.renderer.setAnimationLoop(() => this.frame());
   }
 
@@ -148,6 +151,7 @@ class Game {
       await world.loadInitial(0, 0, (f, label) => this.ui.showLoading(f, label));
       this.spawnAt(session, 0, 0, true);
       session.ready = true;
+      (window as unknown as { __ready: boolean }).__ready = true;
       this.ui.setAttribution(world.attribution());
       this.ui.hideLoading();
       this.ui.showHud(true);

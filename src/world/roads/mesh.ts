@@ -254,7 +254,7 @@ export function buildMeshes(
     est[layerOf(e.style.prio, false)] += e.n * 3 + 12;
     if (e.style.prio > 1) est[layerOf(e.style.prio, true)] += 40;
   }
-  for (const e of net.edges) est[0] += e.n * 4 + 40;
+  for (const e of net.edges) est[0] += (e.style.kind === 'road' ? e.n * 4 : 0) + 40;
   for (let l = 0; l < N_LAYERS; l++) layers.push(new MB(ox, oz, true, est[l]));
   const L0 = layers[0];
   const st = new MB(ox, oz, false, 4096);
@@ -397,7 +397,7 @@ export function buildMeshes(
       bridgeStructure(e, rows);
       return;
     }
-    for (const side of [-1, 1]) {
+    for (const side of s.kind === 'road' ? [-1, 1] : []) {
       let pt = -1, pb = -1;
       for (const r of rows) {
         const ex = r.x + r.lx * s.hw * side, ez = r.z + r.lz * s.hw * side;
@@ -581,7 +581,7 @@ export function buildMeshes(
     for (const end of [0, 1]) {
       const nid = end ? e.n1 : e.n0;
       const nd = net.nodes[nid];
-      if (nd.clip) continue;
+      if (nd.clip || (end ? e.b1 : e.b0)) continue; // blended branch ends lie inside the master road
       if (nd.x < b.minX || nd.x > b.maxX || nd.z < b.minZ || nd.z > b.maxZ) continue;
       const seg = end ? e.seg0 + e.n - 2 : e.seg0;
       const col = srgb(e.style.color, e.tint);
@@ -596,7 +596,7 @@ export function buildMeshes(
       const hc = hAt(nd.x, nd.z);
       normalAt(seg, nd.x, nd.z, hc, true);
       const c0 = L0.v(nd.x, hc, nd.z, nrm[0], nrm[1], nrm[2], col);
-      const deadEnd = nd.ends.length === 1 && !e.chain;
+      const deadEnd = nd.ends.length === 1 && !e.chain && e.style.kind === 'road';
       const ring: number[] = [];
       const skT: number[] = [], skB: number[] = [];
       for (let k = 0; k <= discSteps; k++) {
