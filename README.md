@@ -1,0 +1,118 @@
+# World Drive
+
+A browser driving simulator built from real-world open data: pick any place on
+Earth and drive there, with a proper manual gearbox and clutch.
+
+**Play:** https://h3ll5ur7er.github.io/world-drive/
+
+The idea: practising for the driving licence (parallel parking, manual
+shifting, hill starts) in an open-world game is useful — it would be even
+better on the streets you actually drive on. World Drive streams terrain,
+aerial imagery and OpenStreetMap data for wherever you are and builds the 3D
+world around the car on the fly. The default start is Thun, Switzerland.
+
+## Features
+
+- **Anywhere on Earth** — search for a city or address, paste GPS coordinates
+  or a map link, use your current location, pick a preset, or click on the
+  in-game map to teleport. The URL hash (`#lat,lon`) always holds your
+  position, so links are shareable.
+- **Real terrain** — elevation tiles (swissALTI3D in Switzerland, global
+  elsewhere) with aerial imagery draped on top, and distant terrain out to the
+  horizon.
+- **Real streets** — roads, junctions, roundabouts, bridges and underpasses
+  from OpenStreetMap, with lane markings; buildings, forests, lakes and rivers.
+- **A driving-school car** — manual gearbox with a real clutch (bite point,
+  stalling, hill starts), an auto-clutch mode and an automatic; handbrake,
+  indicators, lights, horn; left- and right-hand traffic.
+- **Views for manoeuvring** — chase, cockpit (with working mirrors), bonnet,
+  top-down parking camera, orbit.
+- **Parking practice** — press `K` on a straight street to set up a parallel
+  parking exercise with scoring.
+- Keyboard, gamepad, steering wheels (best effort) and touch controls.
+- Day/night cycle, procedural engine and tyre audio, minimap.
+
+## Controls (keyboard)
+
+| | |
+|---|---|
+| `W` / `S` | accelerate / brake |
+| `A` / `D` | steer |
+| `Space` | handbrake |
+| `Shift` | clutch (manual mode) |
+| `E` / `Q` | shift up / down — `1`–`6`, `R`, `N` select a gear directly |
+| `T` | transmission: manual / auto-clutch / automatic |
+| `I` | ignition |
+| `Z` / `X` / `F` | indicators left / right / hazards |
+| `L` / `H` | headlights / horn |
+| `C` / `B` | change camera / look back |
+| `K` | parking practice |
+| `M` | map (click to teleport) |
+| `Backspace` | put the car back on the road |
+| `Esc` | pause, settings, change location |
+
+The full list (including gamepad) is in the pause menu.
+
+## Running locally
+
+```bash
+npm install
+npm run dev        # http://127.0.0.1:5173
+npm test           # unit + physics scenario tests
+npm run build      # production build in dist/
+```
+
+`node scripts/singlefile.mjs` (after a build) writes
+`dist-standalone/world-drive.html`, a single self-contained file that runs
+straight from disk. CI builds both, publishes the site to GitHub Pages and
+attaches the standalone file as a build artifact.
+
+URL parameters: `?autostart` skips the start menu, `?q=low|medium|high`
+overrides the graphics quality for one page load.
+
+## How it works
+
+The world frame is a local Web-Mercator plane (metres, +X east, +Y up, +Z
+south) centred on the chosen place. The world is streamed in chunks (zoom-14
+map tiles, ~1.7 km at 47°N); for each chunk:
+
+1. elevation + vector tiles are fetched and decoded (`src/data`),
+2. the road network is built: smoothed height profiles, ribbons, junctions,
+   bridges, trenches for tunnels (`src/world/roads`),
+3. water is rasterised and its bed carved (`src/world/scenery`),
+4. the terrain grid is deformed to fit roads and water, meshed and draped
+   with imagery (`src/world/terrain`),
+5. buildings and trees are placed and static colliders created
+   (`src/world/scenery`, `src/world/world.ts`).
+
+The car is a Rapier rigid body with a custom suspension / tyre / drivetrain
+model (`src/vehicle`) that queries one ground function for both roads and
+terrain, so what you see is what the wheels touch. Everything else — car
+model, textures, audio — is generated procedurally; the repository contains
+no binary assets.
+
+## Data sources and attribution
+
+| Data | Source | Licence / terms |
+|---|---|---|
+| Elevation | [Mapterhorn](https://mapterhorn.com/attribution) terrain tiles (swisstopo swissALTI3D, Copernicus GLO-30, national datasets) | open data, see attribution page |
+| Roads, buildings, land cover | [OpenStreetMap](https://www.openstreetmap.org/copyright) via [OpenFreeMap](https://openfreemap.org) (OpenMapTiles schema) | ODbL |
+| Imagery, Switzerland | [swisstopo SWISSIMAGE](https://www.swisstopo.admin.ch/en/orthoimage-swissimage-10) | open government data, attribution |
+| Imagery, rest of the world | Esri World Imagery | free to display with attribution; **not open data** |
+| Imagery, optional | Sentinel-2 cloudless by [EOX](https://s2maps.eu) (10 m/px) | see s2maps.eu |
+| Minimap | OpenStreetMap raster tiles | ODbL, light use only |
+| Place search | Nominatim | ODbL, only on explicit search |
+
+All data is fetched by the browser directly from these services; there is no
+backend.
+
+## Known limitations
+
+- Tunnels are rendered as open trenches; very long tunnels become canyons.
+- No traffic, pedestrians, traffic lights or road signs yet.
+- Speed limits and lane counts are not in the map tiles, so road widths and
+  markings are derived from the road class.
+- The left/right-hand-traffic lookup is a coarse table and can be wrong near
+  some borders.
+- Far from the start point (tens of kilometres) the flat world frame
+  accumulates scale error; teleporting re-centres it.
