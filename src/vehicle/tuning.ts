@@ -1,0 +1,246 @@
+/**
+ * Vehicle tuning parameters that are not part of the shared CarSpec contract.
+ * `makeTuning(spec)` derives sensible defaults from the CarSpec; callers may
+ * override any field (pass a Partial<VehicleTuning> to the Vehicle constructor).
+ */
+import type { CarSpec } from '../core/types';
+import { Surface } from '../core/types';
+
+export interface SurfaceProps {
+  /** peak friction coefficient */
+  mu: number;
+  /** rolling resistance coefficient (force / normal load) */
+  rolling: number;
+  /** extra speed-proportional drag per wheel, N per (m/s) per kN of load (deep sand / water) */
+  drag: number;
+}
+
+/** Indexed by `Surface`. */
+export const SURFACES: SurfaceProps[] = [
+  /* Asphalt */ { mu: 1.0, rolling: 0.012, drag: 0 },
+  /* Gravel  */ { mu: 0.62, rolling: 0.03, drag: 0.02 },
+  /* Dirt    */ { mu: 0.66, rolling: 0.035, drag: 0.02 },
+  /* Grass   */ { mu: 0.45, rolling: 0.055, drag: 0.03 },
+  /* Rock    */ { mu: 0.8, rolling: 0.02, drag: 0 },
+  /* Sand    */ { mu: 0.5, rolling: 0.12, drag: 0.15 },
+  /* Water   */ { mu: 0.35, rolling: 0.25, drag: 0.6 },
+  /* Snow    */ { mu: 0.3, rolling: 0.03, drag: 0.03 },
+];
+
+export function surfaceProps(s: Surface): SurfaceProps {
+  return SURFACES[s] ?? SURFACES[Surface.Asphalt];
+}
+
+export interface VehicleTuning {
+  // ── mass distribution ──
+  /** fraction of the static weight on the front axle */
+  frontWeight: number;
+  /** centre of mass height relative to the chassis box centre (local Y, m) */
+  comY: number;
+  /** principal inertia (kg m²) about local X (pitch), Y (yaw), Z (roll) */
+  inertia: [number, number, number];
+
+  // ── chassis collider ──
+  /** the collider bottom is raised this much above the chassis box bottom (kerbs don't snag) */
+  colliderLift: number;
+  colliderFriction: number;
+  colliderRestitution: number;
+
+  // ── suspension ──
+  /** wheel travel above the rest position (m) */
+  bumpTravel: number;
+  /** wheel travel below the rest position (m) */
+  droopTravel: number;
+  /** spring rates per wheel (N/m), front / rear */
+  springFront: number;
+  springRear: number;
+  /** damper coefficients (N s/m) */
+  damperBumpFront: number;
+  damperReboundFront: number;
+  damperBumpRear: number;
+  damperReboundRear: number;
+  /** anti-roll bar stiffness (N per m of compression difference) */
+  arbFront: number;
+  arbRear: number;
+  /** bump stop: engages this far before the top of travel, progressive N/m² */
+  bumpStopZone: number;
+  bumpStopRate: number;
+  /** height above the contact patch where tyre friction forces act on the chassis (roll-centre-ish) */
+  forceHeight: number;
+
+  // ── tyres ──
+  wheelInertia: number;
+  /** longitudinal slip stiffness = coefficient × Fz (per unit slip ratio) */
+  longStiffness: number;
+  /** cornering stiffness = coefficient × Fz (per rad) */
+  latStiffness: number;
+  /** relaxation lengths (m) */
+  relaxLong: number;
+  relaxLat: number;
+  /** low-speed bristle damping ratio and the speed (m/s) by which it has faded out */
+  lowSpeedDamping: number;
+  lowSpeedFade: number;
+  /** sliding friction as a fraction of peak friction */
+  slideRatio: number;
+  /** load sensitivity: mu = mu0 * (1 - loadSens * (Fz/Fz0 - 1)) */
+  loadSensitivity: number;
+
+  // ── engine ──
+  /** [rpm, Nm] full-load torque curve */
+  torqueCurve: [number, number][];
+  engineInertia: number;
+  /** engine friction / pumping drag (Nm) = a + b * rpm */
+  engineDragA: number;
+  engineDragB: number;
+  /** engine-off static breakaway torque (compression), Nm */
+  engineBreakaway: number;
+  /** below this rpm a running engine stalls */
+  stallRpm: number;
+  /** maximum throttle the idle controller may use */
+  idleMaxThrottle: number;
+  idleKp: number;
+  idleKi: number;
+  starterTorque: number;
+  revLimitRpm: number;
+
+  // ── clutch / gearbox ──
+  clutchMaxTorque: number;
+  /** pedal position (0 = released, 1 = pressed) above which the clutch is fully open */
+  clutchDisengaged: number;
+  /** pedal position below which the clutch is fully closed */
+  clutchEngaged: number;
+  /** keyboard pedal rates (1/s): press, release outside the bite zone, release through the bite zone */
+  clutchPressRate: number;
+  clutchReleaseFast: number;
+  clutchReleaseBite: number;
+  /** gearbox input shaft + clutch disc inertia */
+  gearboxInertia: number;
+  driveEfficiency: number;
+  /** pedal travel at which manual shifts are accepted */
+  shiftClutchThreshold: number;
+  /** automated shift timing (s): open, gear swap / rev match, close */
+  autoShiftOpen: number;
+  autoShiftHold: number;
+  autoShiftClose: number;
+
+  // ── brakes ──
+  brakeTorqueFront: number;
+  brakeTorqueRear: number;
+  handbrakeTorque: number;
+  absEnabled: boolean;
+
+  // ── aero ──
+  dragArea: number;
+  airDensity: number;
+
+  // ── steering ──
+  /** keyboard steering rates (normalised steer units per s) */
+  steerRateLow: number;
+  steerRateHigh: number;
+  steerReturnRate: number;
+  /** assisted max steer: keeps the kinematic lateral accel under this (m/s²) */
+  steerAssistLatAccel: number;
+
+  // ── chassis ground contact (rollover / bottoming) ──
+  groundPenaltyK: number;
+  groundPenaltyC: number;
+  groundFriction: number;
+}
+
+export function makeTuning(spec: CarSpec, o: Partial<VehicleTuning> = {}): VehicleTuning {
+  const m = spec.mass;
+  const g = 9.81;
+  const frontWeight = spec.drive === 'fwd' ? 0.6 : spec.drive === 'rwd' ? 0.5 : 0.55;
+  const droop = 0.12;
+  const cornerF = (m * g * frontWeight) / 2;
+  const cornerR = (m * g * (1 - frontWeight)) / 2;
+  // zero preload at full droop: spring compressed by `droop` at static load
+  const kF = cornerF / droop;
+  const kR = cornerR / droop;
+  const crit = (k: number, mm: number) => 2 * Math.sqrt(k * mm);
+  const mF = cornerF / g;
+  const mR = cornerR / g;
+  const L = spec.length, W = spec.width, H = spec.height;
+  const t: VehicleTuning = {
+    frontWeight,
+    comY: -0.17,
+    inertia: [
+      (0.75 * m * (L * L + H * H)) / 12,
+      (0.8 * m * (L * L + W * W)) / 12,
+      (0.9 * m * (W * W + H * H)) / 12,
+    ],
+    colliderLift: 0.12,
+    colliderFriction: 0.4,
+    colliderRestitution: 0.05,
+    bumpTravel: 0.09,
+    droopTravel: droop,
+    springFront: kF,
+    springRear: kR,
+    damperBumpFront: 0.25 * crit(kF, mF),
+    damperReboundFront: 0.45 * crit(kF, mF),
+    damperBumpRear: 0.25 * crit(kR, mR),
+    damperReboundRear: 0.45 * crit(kR, mR),
+    arbFront: 0.9 * kF,
+    arbRear: 0.6 * kR,
+    bumpStopZone: 0.025,
+    bumpStopRate: 3.0e7,
+    forceHeight: 0.12,
+    wheelInertia: 1.0,
+    longStiffness: 24,
+    latStiffness: 17,
+    relaxLong: 0.12,
+    relaxLat: 0.35,
+    lowSpeedDamping: 0.5,
+    lowSpeedFade: 4,
+    slideRatio: 0.8,
+    loadSensitivity: 0.08,
+    torqueCurve: [
+      [0, 0],
+      [500, 95],
+      [850, 130],
+      [1300, 190],
+      [1700, 250],
+      [3900, 250],
+      [4600, 230],
+      [5500, 192],
+      [6500, 160],
+      [7200, 110],
+    ],
+    engineInertia: 0.18,
+    engineDragA: 12,
+    engineDragB: 0.0048,
+    engineBreakaway: 75,
+    stallRpm: 450,
+    idleMaxThrottle: 0.22,
+    idleKp: 0.004,
+    idleKi: 0.006,
+    starterTorque: 70,
+    revLimitRpm: spec.redlineRpm + 150,
+    clutchMaxTorque: 360,
+    clutchDisengaged: 0.72,
+    clutchEngaged: 0.22,
+    clutchPressRate: 8,
+    clutchReleaseFast: 5,
+    clutchReleaseBite: 0.55,
+    gearboxInertia: 0.02,
+    driveEfficiency: 0.92,
+    shiftClutchThreshold: 0.65,
+    autoShiftOpen: 0.08,
+    autoShiftHold: 0.12,
+    autoShiftClose: 0.18,
+    brakeTorqueFront: 1900,
+    brakeTorqueRear: 950,
+    handbrakeTorque: 2200,
+    absEnabled: true,
+    dragArea: 0.32 * 2.2,
+    airDensity: 1.225,
+    steerRateLow: 2.6,
+    steerRateHigh: 1.1,
+    steerReturnRate: 3.2,
+    steerAssistLatAccel: 13,
+    groundPenaltyK: 1.5e5,
+    groundPenaltyC: 9000,
+    groundFriction: 0.5,
+  };
+  return Object.assign(t, o);
+}

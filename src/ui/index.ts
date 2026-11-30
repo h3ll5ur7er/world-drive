@@ -1,0 +1,654 @@
+/**
+ * World Drive UI: start screen + location picker, loading overlay, driving HUD,
+ * minimap / big map, pause menu, settings, controls help, toasts, attribution.
+ * Plain DOM + CSS + canvas. See the module report for integration notes.
+ */
+import './style.css';
+import type { Settings, VehicleTelemetry } from '../core/types';
+import { latToMercY, lonToMercX } from '../core/geo';
+import { h, svg, ICONS, lPlate, fmtCoord, focusables } from './dom';
+import { Hud } from './hud';
+import { LocationPicker } from './locationPicker';
+import { MapView } from './mapView';
+import { SettingsPanel, TRANSMISSIONS, controlsPanel, controlsSummary } from './panels';
+import { loadSettings, saveSettings, validateSettings } from './settings';
+
+export { loadSettings, saveSettings };
+
+export interface Place {
+  lat: number;
+  lon: number;
+  name: string;
+}
+
+export interface UICallbacks {
+  onStart(place: Place): void;
+  onTeleport(place: Place): void;
+  onSettingsChange(s: Settings, key: keyof Settings): void;
+  onPauseChange(paused: boolean): void;
+  onResetCar(): void;
+}
+
+export interface HudFrame {
+  tel: VehicleTelemetry;
+  lat: number;
+  lon: number;
+  headingDeg: number;
+  roadName: string;
+  placeName: string;
+  fps: number;
+  hint: string;
+}
+
+type PauseView = 'main' | 'settings' | 'controls' | 'location';
+
+function isEditable(t: EventTarget | null): boolean {
+  if (!(t instanceof HTMLElement)) return false;
+  if (t.isContentEditable || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement) return true;
+  if (t instanceof HTMLInputElement) return !['checkbox', 'radio', 'range', 'button', 'submit'].includes(t.type);
+  return false;
+}
+
+export class UI {
+  private root: HTMLElement;
+  private cb: UICallbacks;
+  private settings: Settings;
+  private hud: Hud;
+
+  // layers
+  private startEl: HTMLElement;
+  private loadingEl: HTMLElement;
+  private loadBar: HTMLElement;
+  private loadLabel: HTMLElement;
+  private loadPct: HTMLElement;
+  private pauseEl: HTMLElement;
+  private pauseSheet: HTMLElement;
+  private pauseTitle: HTMLElement;
+  private pauseBack: HTMLButtonElement;
+  private pauseViews: Record<PauseView, HTMLElement>;
+  private pauseView: PauseView = 'main';
+  private bigEl: HTMLElement;
+  private bigMap: MapView;
+  private bigPinTxt: HTMLElement;
+  private bigGo: HTMLButtonElement;
+  private bigPin: { mx: number; my: number; lat: number; lon: number } | null = null;
+  private bigCar = { mx: 0.5, my: 0.5, heading: 0 };
+  private toastsEl: HTMLElement;
+  private attrEl: HTMLElement;
+
+  private startPicker: LocationPicker;
+  private pausePicker: LocationPicker | null = null;
+  private settingsPanels: SettingsPanel[] = [];
+  private startTrans: HTMLInputElement[] = [];
+
+  private menuOpen = false;
+  private mapOpen = false;
+  private wasPaused = false;
+  private hudOn = false;
+  private startOn = false;
+  private loadingOn = false;
+  private lastEsc = 0;
+  private lastToggle = 0;
+  private restoreFocus: HTMLElement | null = null;
+  private carLat = NaN;
+  private carLon = NaN;
+  private loadShown = -1;
+
+  constructor(root: HTMLElement, settings: Settings, cb: UICallbacks) {
+    this.root = root;
+    this.cb = cb;
+    this.settings = validateSettings(settings);
+    root.classList.add('wd-root');
+    try {
+      if (matchMedia('(pointer: coarse)').matches) root.classList.add('wd-touch');
+    } catch {
+      /* ignore */
+    }
+
+    this.hud = new Hud(
+      () => this.setPaused(true),
+      () => this.toggleBigMap(),
+    );
+    this.hud.el.hidden = true;
+
+    this.startPicker = new LocationPicker({ initial: { lat: 46.7548, lon: 7.6296, name: 'Thun, Switzerland' }, idPrefix: 'wd-sp', onSubmit: () => this.drive() });
+    this.startEl = this.buildStart();
+    this.startEl.hidden = true;
+
+    // loading
+    this.loadBar = h('span', { class: 'wd-load-fill' });
+    this.loadLabel = h('span', { class: 'wd-load-label' });
+    this.loadPct = h('span', { class: 'wd-load-pct' });
+    this.loadingEl = h(
+      'div',
+      { class: 'wd-layer wd-loading', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-label': 'Loading' },
+      h(
+        'div',
+        { class: 'wd-load-card' },
+        h('div', { class: 'wd-load-road', 'aria-hidden': 'true' }, h('span')),
+        h('div', { class: 'wd-load-row' }, this.loadLabel, this.loadPct),
+        h('div', { class: 'wd-load-track' }, this.loadBar),
+      ),
+    );
+    this.loadingEl.hidden = true;
+
+    // pause
+    this.pauseTitle = h('h2', { class: 'wd-sheet-title', id: 'wd-pause-title', text: 'Paused' });
+    this.pauseBack = h('button', { class: 'wd-iconbtn', type: 'button', 'aria-label': 'Back' }, svg(ICONS.back));
+    this.pauseBack.addEventListener('click', () => this.setPauseView('main'));
+    const closeBtn = h('button', { class: 'wd-iconbtn', type: 'button', 'aria-label': 'Resume driving' }, svg(ICONS.close));
+    closeBtn.addEventListener('click', () => this.setPaused(false));
+    this.pauseViews = {
+      main: this.buildPauseMain(),
+      settings: this.buildSettingsView(),
+      controls: h('div', { class: 'wd-view' }, controlsPanel([{ label: 'Big map', key: 'M', group: 'View & game' }])),
+      location: h('div', { class: 'wd-view wd-view-loc' }),
+    };
+    this.pauseSheet = h(
+      'div',
+      { class: 'wd-sheet', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'wd-pause-title' },
+      h('header', { class: 'wd-sheet-head' }, this.pauseBack, this.pauseTitle, closeBtn),
+      h('div', { class: 'wd-sheet-body' }, ...Object.values(this.pauseViews)),
+    );
+    this.pauseEl = h('div', { class: 'wd-layer wd-pause' }, this.pauseSheet);
+    this.pauseEl.addEventListener('pointerdown', (e) => {
+      if (e.target === this.pauseEl) this.setPaused(false);
+    });
+    this.pauseEl.hidden = true;
+
+    // big map
+    this.bigMap = new MapView({
+      minZoom: 3,
+      maxZoom: 19,
+      label: 'Map. Drag to pan, plus and minus to zoom, click or press Enter to choose a teleport point.',
+      onPick: (lat, lon) => this.setBigPin(lat, lon),
+    });
+    this.bigPinTxt = h('span', { class: 'wd-big-pin', text: 'Click the map to choose a point' });
+    this.bigGo = h('button', { class: 'wd-btn wd-btn-primary', type: 'button', disabled: true }, svg(ICONS.target), h('span', { text: 'Teleport here' }));
+    this.bigGo.addEventListener('click', () => this.teleportBig());
+    const center = h('button', { class: 'wd-btn wd-btn-ghost', type: 'button' }, svg(ICONS.locate), h('span', { text: 'Centre on car' }));
+    center.addEventListener('click', () => this.centreBig());
+    const bigClose = h('button', { class: 'wd-iconbtn', type: 'button', 'aria-label': 'Close map (M)' }, svg(ICONS.close));
+    bigClose.addEventListener('click', () => this.toggleBigMap(false));
+    this.bigEl = h(
+      'div',
+      { class: 'wd-layer wd-big' },
+      h(
+        'div',
+        { class: 'wd-big-card', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Map' },
+        h('header', { class: 'wd-sheet-head' }, h('span', { class: 'wd-head-ico' }, svg(ICONS.map)), h('h2', { class: 'wd-sheet-title', text: 'Map' }), bigClose),
+        h('div', { class: 'wd-big-map' }, this.bigMap.el),
+        h('footer', { class: 'wd-big-foot' }, this.bigPinTxt, h('span', { class: 'wd-grow' }), center, this.bigGo),
+      ),
+    );
+    this.bigEl.addEventListener('pointerdown', (e) => {
+      if (e.target === this.bigEl) this.toggleBigMap(false);
+    });
+    this.bigEl.hidden = true;
+
+    this.toastsEl = h('div', { class: 'wd-toasts', 'aria-live': 'polite' });
+    this.attrEl = h('div', { class: 'wd-attr' });
+
+    root.append(this.hud.el, this.startEl, this.pauseEl, this.bigEl, this.loadingEl, this.toastsEl, this.attrEl);
+    this.applySettings();
+
+    window.addEventListener('keydown', this.onKeyCapture, true);
+    root.addEventListener('keydown', this.isolateTyping);
+    root.addEventListener('keyup', this.isolateTyping);
+  }
+
+  // ───────────────────────── public API ─────────────────────────
+
+  get paused(): boolean {
+    return this.menuOpen || this.mapOpen;
+  }
+
+  showStartMenu(initial: Place): void {
+    this.startPicker.setPlace(initial, 15);
+    this.showHud(false);
+    this.closeOverlaysForStart();
+    this.startOn = true;
+    this.startEl.hidden = false;
+    this.startPicker.refresh();
+    this.syncStartTrans();
+    requestAnimationFrame(() => {
+      if (!this.startEl.hidden && !this.loadingOn) this.startPicker.focusSearch();
+    });
+  }
+
+  showLoading(progress: number, label: string): void {
+    const p = Math.max(0, Math.min(1, progress || 0));
+    if (!this.loadingOn) {
+      this.loadingOn = true;
+      this.loadingEl.hidden = false;
+      this.blurInside();
+    }
+    const q = Math.round(p * 1000);
+    if (q !== this.loadShown) {
+      this.loadShown = q;
+      this.loadBar.style.transform = `scaleX(${p})`;
+      this.loadPct.textContent = `${Math.round(p * 100)} %`;
+      this.loadingEl.setAttribute('aria-valuenow', String(Math.round(p * 100)));
+    }
+    if (this.loadLabel.textContent !== label) this.loadLabel.textContent = label;
+  }
+
+  hideLoading(): void {
+    this.loadingOn = false;
+    this.loadingEl.hidden = true;
+    this.loadShown = -1;
+  }
+
+  showHud(on: boolean): void {
+    this.hudOn = on;
+    if (on) {
+      this.startOn = false;
+      this.startEl.hidden = true;
+    }
+    this.hud.el.hidden = !on;
+    if (!on && this.mapOpen) this.toggleBigMap(false);
+  }
+
+  setPaused(paused: boolean): void {
+    if (paused === this.menuOpen) return;
+    if (paused && this.startOn) return;
+    if (paused && this.mapOpen) this.closeBig(false);
+    this.menuOpen = paused;
+    if (paused) {
+      this.restoreFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      this.pauseEl.hidden = false;
+      this.setPauseView('main');
+    } else {
+      this.pauseEl.hidden = true;
+      this.blurInside();
+    }
+    this.emitPause();
+  }
+
+  togglePause(): void {
+    const now = performance.now();
+    // the same Esc keypress was already handled by our own key listener
+    if (now - this.lastEsc < 80) return;
+    this.lastToggle = now;
+    if (this.startOn) return;
+    if (this.mapOpen) {
+      this.toggleBigMap(false);
+      return;
+    }
+    if (this.menuOpen && this.pauseView !== 'main') {
+      // typing in the location search must not close the menu (P key)
+      if (isEditable(document.activeElement)) return;
+      this.setPauseView('main');
+      return;
+    }
+    this.setPaused(!this.menuOpen);
+  }
+
+  /** Open/close the big north-up map (also bound to the M key). */
+  toggleBigMap(open?: boolean): void {
+    const want = open ?? !this.mapOpen;
+    if (want === this.mapOpen) return;
+    if (want) {
+      if (!this.hudOn || this.startOn || this.loadingOn) return;
+      if (this.menuOpen) {
+        this.menuOpen = false;
+        this.pauseEl.hidden = true;
+      }
+      this.mapOpen = true;
+      this.bigEl.hidden = false;
+      this.bigPin = null;
+      this.bigMap.markers = { car: this.bigCar, pin: null };
+      this.bigGo.disabled = true;
+      this.bigPinTxt.textContent = 'Click the map to choose a teleport point';
+      if (Number.isFinite(this.carLat)) this.bigMap.setView(this.carLat, this.carLon, 15);
+      this.bigMap.requestDraw();
+      requestAnimationFrame(() => this.bigMap.focus());
+      this.emitPause();
+    } else {
+      this.closeBig(true);
+    }
+  }
+
+  update(frame: HudFrame, dt: number): void {
+    this.carLat = frame.lat;
+    this.carLon = frame.lon;
+    const c = this.bigCar;
+    const mx = lonToMercX(frame.lon);
+    const my = latToMercY(frame.lat);
+    const changed = Math.abs(mx - c.mx) > 1e-9 || Math.abs(my - c.my) > 1e-9 || Math.abs(frame.headingDeg - c.heading) > 0.5;
+    c.mx = mx;
+    c.my = my;
+    c.heading = frame.headingDeg;
+    if (this.mapOpen && changed) this.bigMap.requestDraw();
+    if (this.hudOn) this.hud.update(frame, dt);
+  }
+
+  toast(text: string, ms = 2600, kind: 'info' | 'warn' = 'info'): void {
+    const el = h('div', { class: `wd-toast is-${kind}`, role: kind === 'warn' ? 'alert' : 'status', text });
+    this.toastsEl.append(el);
+    while (this.toastsEl.children.length > 4) this.toastsEl.firstElementChild?.remove();
+    requestAnimationFrame(() => el.classList.add('is-in'));
+    window.setTimeout(() => {
+      el.classList.remove('is-in');
+      el.classList.add('is-out');
+      window.setTimeout(() => el.remove(), 350);
+    }, ms);
+  }
+
+  setAttribution(html: string): void {
+    this.attrEl.innerHTML = html;
+  }
+
+  setSettings(s: Settings): void {
+    this.settings = validateSettings(s);
+    this.applySettings();
+  }
+
+  /** Extra: show/hide the small fps readout (default: shown). */
+  setFpsVisible(on: boolean): void {
+    this.hud.setFpsVisible(on);
+  }
+
+  dispose(): void {
+    window.removeEventListener('keydown', this.onKeyCapture, true);
+    this.root.removeEventListener('keydown', this.isolateTyping);
+    this.root.removeEventListener('keyup', this.isolateTyping);
+    this.hud.dispose();
+    this.startPicker.dispose();
+    this.pausePicker?.dispose();
+    this.bigMap.dispose();
+    for (const el of [this.startEl, this.pauseEl, this.bigEl, this.loadingEl, this.toastsEl, this.attrEl]) el.remove();
+    this.root.classList.remove('wd-root', 'wd-touch');
+  }
+
+  // ───────────────────────── internals ─────────────────────────
+
+  private emitPause(): void {
+    const p = this.paused;
+    if (p !== this.wasPaused) {
+      this.wasPaused = p;
+      this.cb.onPauseChange(p);
+    }
+  }
+
+  private blurInside(): void {
+    const a = document.activeElement;
+    if (a instanceof HTMLElement && this.root.contains(a)) a.blur();
+    if (this.restoreFocus && !this.root.contains(this.restoreFocus) && document.contains(this.restoreFocus)) {
+      try {
+        this.restoreFocus.focus({ preventScroll: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    this.restoreFocus = null;
+  }
+
+  private closeOverlaysForStart(): void {
+    if (this.mapOpen) this.closeBig(false);
+    if (this.menuOpen) {
+      this.menuOpen = false;
+      this.pauseEl.hidden = true;
+    }
+    this.emitPause();
+  }
+
+  private closeBig(emit: boolean): void {
+    if (!this.mapOpen) return;
+    this.mapOpen = false;
+    this.bigEl.hidden = true;
+    this.blurInside();
+    if (emit) this.emitPause();
+  }
+
+  private setBigPin(lat: number, lon: number): void {
+    this.bigPin = { mx: lonToMercX(lon), my: latToMercY(lat), lat, lon };
+    this.bigMap.setMarkers({ car: this.bigCar, pin: this.bigPin });
+    this.bigPinTxt.textContent = fmtCoord(lat, lon, 5);
+    this.bigGo.disabled = false;
+  }
+
+  private centreBig(): void {
+    if (Number.isFinite(this.carLat)) this.bigMap.setView(this.carLat, this.carLon);
+  }
+
+  private teleportBig(): void {
+    const p = this.bigPin;
+    if (!p) return;
+    this.closeBig(true);
+    this.cb.onTeleport({ lat: p.lat, lon: p.lon, name: `${p.lat.toFixed(4)}, ${p.lon.toFixed(4)}` });
+  }
+
+  private drive(): void {
+    if (!this.startOn) return;
+    const place = this.startPicker.place;
+    this.startOn = false;
+    this.startEl.hidden = true;
+    this.blurInside();
+    this.cb.onStart(place);
+  }
+
+  private change = <K extends keyof Settings>(key: K, value: Settings[K]): void => {
+    if (this.settings[key] === value) return;
+    this.settings = { ...this.settings, [key]: value };
+    saveSettings(this.settings);
+    this.applySettings();
+    this.cb.onSettingsChange({ ...this.settings }, key);
+  };
+
+  private applySettings(): void {
+    for (const p of this.settingsPanels) p.set(this.settings);
+    this.hud.applySettings(this.settings);
+    this.syncStartTrans();
+  }
+
+  private syncStartTrans(): void {
+    for (const i of this.startTrans) i.checked = i.value === this.settings.transmission;
+  }
+
+  // ───── start screen ─────
+
+  private buildStart(): HTMLElement {
+    const go = h('button', { class: 'wd-btn wd-btn-drive', type: 'button' }, h('span', { text: 'Drive' }), svg(ICONS.play));
+    go.addEventListener('click', () => this.drive());
+
+    const trans = h('div', { class: 'wd-trans', role: 'radiogroup', 'aria-label': 'Gearbox' });
+    for (const t of TRANSMISSIONS) {
+      const id = `wd-st-${t.value}`;
+      const inp = h('input', { type: 'radio', name: 'wd-start-trans', id, value: t.value, class: 'wd-trans-in' });
+      inp.addEventListener('change', () => inp.checked && this.change('transmission', t.value));
+      this.startTrans.push(inp);
+      trans.append(
+        h(
+          'label',
+          { class: 'wd-trans-opt', for: id },
+          inp,
+          h('span', { class: 'wd-trans-dot', 'aria-hidden': 'true' }),
+          h('span', { class: 'wd-trans-text' }, h('span', { class: 'wd-trans-t', text: t.title }), h('span', { class: 'wd-trans-n', text: t.note })),
+          h('span', { class: 'wd-trans-badge', 'aria-hidden': 'true', html: shiftPattern(t.value) }),
+        ),
+      );
+    }
+
+    const el = h(
+      'div',
+      { class: 'wd-layer wd-start', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'wd-title' },
+      h(
+        'div',
+        { class: 'wd-start-inner' },
+        h(
+          'header',
+          { class: 'wd-brand' },
+          lPlate('wd-lplate-lg'),
+          h(
+            'div',
+            null,
+            h('h1', { id: 'wd-title', class: 'wd-title', html: 'World&nbsp;<span>Drive</span>' }),
+            h('p', { class: 'wd-pitch', text: 'Pick any place on Earth — then drive it for real, with a proper manual gearbox and clutch.' }),
+          ),
+        ),
+        h(
+          'div',
+          { class: 'wd-start-grid' },
+          h('section', { class: 'wd-panel wd-panel-where', 'aria-labelledby': 'wd-where' }, h('h2', { class: 'wd-panel-title', id: 'wd-where' }, h('span', { class: 'wd-step', text: '1' }), 'Where do you want to drive?'), this.startPicker.el),
+          h(
+            'section',
+            { class: 'wd-panel wd-panel-how', 'aria-labelledby': 'wd-how' },
+            h('h2', { class: 'wd-panel-title', id: 'wd-how' }, h('span', { class: 'wd-step', text: '2' }), 'Gearbox'),
+            trans,
+            go,
+            h('p', { class: 'wd-enter-hint', html: 'or press <kbd>Enter</kbd>' }),
+            h('div', { class: 'wd-summary-wrap' }, h('h3', { class: 'wd-mini-title', text: 'Controls' }), controlsSummary()),
+          ),
+        ),
+      ),
+    );
+    el.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || e.defaultPrevented) return;
+      const t = e.target as HTMLElement;
+      if (t instanceof HTMLButtonElement || isEditable(t) || t instanceof HTMLCanvasElement) return;
+      if (t instanceof HTMLInputElement && t.type === 'radio') {
+        e.preventDefault();
+        this.drive();
+        return;
+      }
+      e.preventDefault();
+      this.drive();
+    });
+    return el;
+  }
+
+  // ───── pause menu ─────
+
+  private buildPauseMain(): HTMLElement {
+    const item = (icon: string, label: string, sub: string, fn: () => void, primary = false) => {
+      const b = h('button', { class: 'wd-menu-item' + (primary ? ' is-primary' : ''), type: 'button' }, svg(icon), h('span', { class: 'wd-menu-text' }, h('span', { class: 'wd-menu-t', text: label }), sub ? h('span', { class: 'wd-menu-s', text: sub }) : null));
+      b.addEventListener('click', fn);
+      return b;
+    };
+    return h(
+      'div',
+      { class: 'wd-view wd-view-main' },
+      item(ICONS.play, 'Resume', '', () => this.setPaused(false), true),
+      item(ICONS.reset, 'Reset car', 'Put the car back on the nearest road', () => {
+        this.setPaused(false);
+        this.cb.onResetCar();
+      }),
+      item(ICONS.globe, 'Change location', 'Search anywhere on Earth, coordinates or presets', () => this.setPauseView('location')),
+      item(ICONS.map, 'Map', 'Teleport by clicking the map (M)', () => this.toggleBigMap(true)),
+      item(ICONS.gear, 'Settings', 'Gearbox, imagery, time of day, sound…', () => this.setPauseView('settings')),
+      item(ICONS.keyboard, 'Controls', 'Keyboard and gamepad', () => this.setPauseView('controls')),
+    );
+  }
+
+  private buildSettingsView(): HTMLElement {
+    const p = new SettingsPanel(this.change);
+    this.settingsPanels.push(p);
+    p.set(this.settings);
+    return h('div', { class: 'wd-view' }, p.el);
+  }
+
+  private ensurePausePicker(): void {
+    if (this.pausePicker) return;
+    const init = Number.isFinite(this.carLat) ? { lat: this.carLat, lon: this.carLon, name: 'Current position' } : this.startPicker.place;
+    this.pausePicker = new LocationPicker({ initial: init, idPrefix: 'wd-pp', onSubmit: () => this.teleportPicker() });
+    const go = h('button', { class: 'wd-btn wd-btn-primary wd-btn-wide', type: 'button' }, svg(ICONS.target), h('span', { text: 'Teleport there' }));
+    go.addEventListener('click', () => this.teleportPicker());
+    this.pauseViews.location.append(this.pausePicker.el, h('div', { class: 'wd-loc-actions' }, go));
+  }
+
+  private teleportPicker(): void {
+    if (!this.pausePicker || !this.menuOpen) return;
+    const place = this.pausePicker.place;
+    this.setPaused(false);
+    this.cb.onTeleport(place);
+  }
+
+  private setPauseView(v: PauseView): void {
+    this.pauseView = v;
+    if (v === 'location') {
+      const fresh = !this.pausePicker;
+      this.ensurePausePicker();
+      if (!fresh && Number.isFinite(this.carLat)) {
+        // keep any previous choice, but start near the car on first open
+      } else if (fresh && Number.isFinite(this.carLat)) {
+        this.pausePicker!.setPlace({ lat: this.carLat, lon: this.carLon, name: 'Current position' }, 14);
+      }
+    }
+    for (const k of Object.keys(this.pauseViews) as PauseView[]) this.pauseViews[k].hidden = k !== v;
+    this.pauseTitle.textContent = { main: 'Paused', settings: 'Settings', controls: 'Controls', location: 'Change location' }[v];
+    this.pauseBack.hidden = v === 'main';
+    this.pauseSheet.classList.toggle('is-wide', v !== 'main');
+    this.pauseSheet.dataset.view = v;
+    requestAnimationFrame(() => {
+      if (v === 'location') {
+        this.pausePicker?.refresh();
+        this.pausePicker?.focusSearch();
+      } else {
+        const f = focusables(this.pauseViews[v]);
+        (f[0] ?? this.pauseBack).focus();
+      }
+    });
+  }
+
+  // ───── keyboard ─────
+
+  private topLayer(): HTMLElement | null {
+    if (this.loadingOn) return null;
+    if (this.mapOpen) return this.bigEl;
+    if (this.menuOpen) return this.pauseSheet;
+    if (this.startOn) return this.startEl;
+    return null;
+  }
+
+  private onKeyCapture = (e: KeyboardEvent): void => {
+    if (e.key === 'Escape') {
+      // let an open search-result list close itself first
+      const t = e.target;
+      if (t instanceof HTMLInputElement && t.getAttribute('aria-expanded') === 'true') return;
+      if (performance.now() - this.lastToggle < 80) return;
+      let used = true;
+      if (this.mapOpen) this.toggleBigMap(false);
+      else if (this.menuOpen && this.pauseView !== 'main') this.setPauseView('main');
+      else if (this.menuOpen) this.setPaused(false);
+      else used = false;
+      if (used) {
+        this.lastEsc = performance.now();
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      return;
+    }
+    if (e.code === 'KeyM' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditable(e.target)) {
+      if (this.mapOpen || (this.hudOn && !this.startOn && !this.loadingOn)) this.toggleBigMap();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const layer = this.topLayer();
+      if (!layer) return;
+      const f = focusables(layer);
+      if (!f.length) return;
+      const i = f.indexOf(document.activeElement as HTMLElement);
+      if (e.shiftKey && (i <= 0)) {
+        e.preventDefault();
+        f[f.length - 1].focus();
+      } else if (!e.shiftKey && (i === f.length - 1 || i < 0)) {
+        e.preventDefault();
+        f[0].focus();
+      }
+    }
+  };
+
+  /** Keys typed into UI fields must not drive the car (stops bubbling to window listeners). */
+  private isolateTyping = (e: KeyboardEvent): void => {
+    if (isEditable(e.target) && e.key !== 'Escape') e.stopPropagation();
+  };
+}
+
+/** Tiny gear-lever glyph per transmission mode. */
+function shiftPattern(m: string): string {
+  if (m === 'automatic')
+    return '<svg viewBox="0 0 28 40" width="22" height="32"><g fill="currentColor" font-size="8" font-weight="700" font-family="system-ui,sans-serif" text-anchor="middle"><text x="14" y="9">P</text><text x="14" y="18">R</text><text x="14" y="27">N</text><text x="14" y="37" fill="#38bdf8">D</text></g></svg>';
+  const clutch = m === 'manual';
+  return `<svg viewBox="0 0 40 40" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M8 8v24M20 8v24M32 8v24M8 20h24"/><circle cx="8" cy="8" r="3" fill="#38bdf8" stroke="none"/>${clutch ? '<rect x="25" y="1" width="14" height="9" rx="2" fill="#ff7a1a" stroke="none"/><text x="32" y="8.3" font-size="7" font-weight="800" fill="#111" stroke="none" text-anchor="middle" font-family="system-ui,sans-serif">C</text>' : ''}</svg>`;
+}
