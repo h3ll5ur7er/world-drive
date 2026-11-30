@@ -10,6 +10,7 @@
 import type { GroundHit, GroundSampler } from '../core/types';
 import { makeActor, type Actor, type ActorRegistry } from '../sim/actors';
 import type { EdgePoint, GraphEdge, WorldGraph } from '../world/graph';
+import type { RoadRules } from '../sim/rules';
 import { strideLength } from './gait';
 import { buildNodeInfo, crossable, kerbLateral, laneLateral, sFromNode, spawnWeight, walkable, type NodeInfo } from './routing';
 import {
@@ -61,7 +62,19 @@ class Step {
   hx = 0;
   hz = 0;
   road: GraphEdge | null = null;
+  /** crossing control: CTL_NONE / CTL_ZEBRA / CTL_SIGNAL, and the node the pedestrian signal belongs to */
+  ctl = 0;
+  node = -1;
 }
+
+/** unmarked crossing (gap acceptance) */
+export const CTL_NONE = 0;
+/** zebra: pedestrians have priority (stopping-distance rule only) */
+export const CTL_ZEBRA = 1;
+/** pedestrian signal: wait for green */
+export const CTL_SIGNAL = 2;
+
+const NO_CROSSINGS: readonly number[] = [];
 
 /** Where a path edge runs over a carriageway (no shared node): arclength intervals + the road. */
 interface PathCrossings {
@@ -116,6 +129,10 @@ export class Ped {
   cWait = 0;
   cCheck = 0;
   cRisky = false;
+  /** control of the current crossing (CTL_*), signal node, will cross on red (tiny tunable fraction) */
+  cCtl = 0;
+  cNode = -1;
+  cRed = false;
   cSpeed = 1.5;
   // dodge
   dPrev = MODE_LANE;
@@ -170,6 +187,14 @@ export interface SimParams {
   standProb: number;
   /** chance to spawn a companion walking alongside */
   pairProb: number;
+  /** chance per walked lane on a road with marked crossings that the pedestrian crosses at one (if within reach ahead) */
+  markedUseProb: number;
+  /** marked crossings this far along the kerb are worth walking to, m */
+  markedReach: number;
+  /** on roads with marked crossings, chance of crossing elsewhere relative to the plain mid-block rate */
+  markedMidFactor: number;
+  /** chance a pedestrian starts on red (only when no vehicle is within its stopping distance); default 0 */
+  redRunProb: number;
 }
 
 export const DEFAULT_PARAMS: SimParams = {
@@ -181,6 +206,10 @@ export const DEFAULT_PARAMS: SimParams = {
   idleProb: 0.05,
   standProb: 0.07,
   pairProb: 0.2,
+  markedUseProb: 0.35,
+  markedReach: 40,
+  markedMidFactor: 0.15,
+  redRunProb: 0,
 };
 
 export interface SimHooks {
@@ -227,6 +256,11 @@ export class PedSim {
   private candVer = -1;
   private time = 0;
   private followT = 0;
+  /** signals / marked crossings (null = none posted: behaves exactly as without rules) */
+  rules: RoadRules | null = null;
+  /** per road edge: bit 1 = right side (+lateral), bit 2 = left side covered by a parallel footway */
+  private par = new WeakMap<GraphEdge, number>();
+  private parBudget = 0;
   private warm = 0;
   private px = 0;
   private pz = 0;
@@ -261,8 +295,10 @@ export class PedSim {
     if (g.version !== this.ver) {
       this.ver = g.version;
       this.nodeCache.clear();
+      this.par = new WeakMap();
     }
     this.urbBudget = 12;
+    this.parBudget = 8;
     // vehicles near the player
     const veh = this.veh;
     veh.length = 0;
@@ -545,6 +581,7 @@ export class PedSim {
         p.mode = MODE_KERB;
         p.cWait = 0;
         p.cCheck = 0.7 + this.rng() * 1.3; // look both ways first
+        if (p.cCtl === CTL_SIGNAL) p.cRed = this.params.redRunProb > 0 && this.rng() < this.params.redRunProb;
         p.lookT = 0;
         p.heading = Math.atan2(p.c1x - p.c0x, -(p.c1z - p.c0z));
         break;
@@ -565,12 +602,25 @@ export class PedSim {
     const e = p.cEdge!;
     const len = Math.hypot(p.c1x - p.c0x, p.c1z - p.c0z);
     this.corridor(p.c0x, p.c0z, p.c1x, p.c1z);
-    const speed = Math.max(1.35, p.walkSpeed * 1.15);
-    if (acceptGap(this.veh, COR, len / speed, p.cRisky)) {
+    let speed = Math.max(1.35, p.walkSpeed * 1.15);
+    let go: boolean;
+    let ctl = p.cCtl;
+    if (ctl === CTL_SIGNAL) {
+      const sig = this.rules ? this.rules.pedestrianSignal(p.cNode, e.id) : 'off';
+      if (sig === 'off') ctl = CTL_ZEBRA; // light switched off / no longer known: treat as a marked crossing
+      else if (sig === 'green') go = acceptGap(this.veh, COR, len / speed, false, 1.5, true);
+      // red: never — unless this one runs it, and only with a full normal gap
+      else go = p.cRed && acceptGap(this.veh, COR, len / speed, false);
+    }
+    if (ctl === CTL_ZEBRA) {
+      speed = Math.max(1.1, p.walkSpeed);
+      go = acceptGap(this.veh, COR, len / speed, false, 1.5, true);
+    } else if (ctl === CTL_NONE) go = acceptGap(this.veh, COR, len / speed, p.cRisky);
+    if (go!) {
       p.mode = MODE_CROSS;
       p.cSpeed = speed;
       this.crossings++;
-    } else if (p.cWait > 90 && e) {
+    } else if (p.cWait > 90 && e && ctl !== CTL_SIGNAL) {
       // give up: walk on along this side instead
       p.cRisky = false;
       p.stepIdx = p.stepLen;
@@ -579,6 +629,10 @@ export class PedSim {
   }
 
   private stepCross(p: Ped, dt: number): void {
+    if (p.cCtl === CTL_SIGNAL && this.rules && p.cEdge) {
+      const sig = this.rules.pedestrianSignal(p.cNode, p.cEdge.id);
+      if (sig !== 'green' && sig !== 'off' && p.cSpeed < 2) p.cSpeed = 2; // turned red: finish briskly
+    }
     // threat check on the remaining part of the crossing
     const rx = p.c1x - p.x;
     const rz = p.c1z - p.z;
@@ -683,6 +737,45 @@ export class PedSim {
     return walkable(e, this.urbanity(e, true));
   }
 
+  /**
+   * Sides of road `e` that have a separately mapped footway running parallel
+   * within ~6 m of the carriageway edge for most of the edge's length
+   * (bit 1 = right of a→b, bit 2 = left). -1 if not computed yet and `force` is false.
+   */
+  footwaySides(e: GraphEdge, force = true): number {
+    if (e.kind !== 'road') return 0;
+    const c = this.par.get(e);
+    if (c !== undefined) return c;
+    if (!force && this.parBudget <= 0) return -1;
+    this.parBudget--;
+    const g = this.graph;
+    const n = Math.min(24, Math.max(3, Math.round(e.length / 6)));
+    let res = 0;
+    for (let side = 0; side < 2; side++) {
+      const sg = side === 0 ? 1 : -1;
+      let hits = 0;
+      for (let i = 0; i < n; i++) {
+        const s = ((i + 0.5) / n) * e.length;
+        g.pointAt(e, s, sg * (e.halfWidth + 3.2), EP);
+        const tx = EP.tx;
+        const tz = EP.tz;
+        const h = g.nearestEdge(EP.x, EP.z, 3.6, 'path');
+        if (!h) continue;
+        g.pointAt(h.edge, h.s, 0, EP);
+        if (Math.abs(EP.tx * tx + EP.tz * tz) > 0.85) hits++;
+      }
+      if (hits >= 0.6 * n) res |= side === 0 ? 1 : 2;
+    }
+    this.par.set(e, res);
+    return res;
+  }
+
+  /** May pedestrians walk the kerb lane on side `sigma` of `e` (no parallel footway there)? */
+  private sideOk(e: GraphEdge, sigma: number): boolean {
+    if (e.kind !== 'road') return true;
+    return (this.footwaySides(e) & (sigma > 0 ? 1 : 2)) === 0;
+  }
+
   private resetPlan(p: Ped): void {
     p.stepLen = 0;
     p.stepIdx = 0;
@@ -697,10 +790,32 @@ export class PedSim {
     st.sigma = sigma;
   }
 
-  private pushCross(p: Ped, e: GraphEdge, s: number, sigmaFrom: number): void {
+  private pushCross(p: Ped, e: GraphEdge, s: number, sigmaFrom: number, node = -1): void {
     const st = p.steps[p.stepLen++];
     st.kind = STEP_CROSS;
     st.edge = e;
+    st.ctl = CTL_NONE;
+    st.node = node;
+    const R = this.rules;
+    if (R && e.kind === 'road') {
+      // snap to a marked crossing close by
+      const cr = R.crossings(e);
+      for (let i = 0; i < cr.length; i++)
+        if (Math.abs(cr[i] - s) <= 4) {
+          s = cr[i];
+          st.ctl = CTL_ZEBRA;
+          break;
+        }
+      // pedestrian light: at a junction arm, or at a marked crossing (then: the nearer end node)
+      let nd = node;
+      const dA = s;
+      const dB = e.length - s;
+      if (nd < 0 && (st.ctl === CTL_ZEBRA || Math.min(dA, dB) < 20)) nd = dA <= dB ? e.a : e.b;
+      if (nd >= 0 && R.pedestrianSignal(nd, e.id) !== 'off') {
+        st.ctl = CTL_SIGNAL;
+        st.node = nd;
+      }
+    }
     st.s = s;
     st.fromLat = kerbLateral(e, sigmaFrom);
     st.toLat = kerbLateral(e, -sigmaFrom);
@@ -725,6 +840,7 @@ export class PedSim {
         return;
       }
       p.cEdge = st.road;
+      p.cCtl = CTL_NONE;
       p.c0x = st.gx;
       p.c0z = st.gz;
       p.c1x = st.hx;
@@ -741,6 +857,8 @@ export class PedSim {
       p.after = AFTER_NEXT;
     } else {
       p.cEdge = e;
+      p.cCtl = st.ctl;
+      p.cNode = st.node;
       this.graph.pointAt(e, st.s, st.fromLat, EP);
       p.c0x = EP.x;
       p.c0z = EP.z;
@@ -801,8 +919,27 @@ export class PedSim {
         break;
       }
     }
+    const cr = this.rules && e.kind === 'road' ? this.rules.crossings(e) : NO_CROSSINGS;
     if (p.pathX >= 0) {
       // scheduled above
+    } else if (cr.length > 0 && crossable(e)) {
+      // a road with marked crossings: cross there (if one is within reach ahead), elsewhere only rarely
+      if (this.rng() < this.params.markedUseProb) {
+        const reach = this.params.markedReach;
+        let at = -1;
+        for (let k = 0; k < cr.length; k++) {
+          const c = cr[dir > 0 ? k : cr.length - 1 - k];
+          const ahead = (c - s) * dir;
+          if (ahead > 0.5 && ahead <= reach && (p.sEnd - c) * dir >= 0) {
+            at = c;
+            break;
+          }
+        }
+        if (at >= 0) p.midS = at;
+        else if (rem > 14 && this.rng() < this.params.markedMidFactor) p.midS = s + dir * rem * (0.55 + 0.4 * this.rng());
+      } else if (rem > 14 && this.rng() < this.params.midBlockProb * this.params.markedMidFactor) {
+        p.midS = s + dir * rem * (0.55 + 0.4 * this.rng());
+      }
     } else if (e.kind === 'road' && rem > 14 && crossable(e) && this.rng() < this.params.midBlockProb) {
       // mid-block crossing, usually near the next junction
       p.midS = s + dir * rem * (0.55 + 0.4 * this.rng());
@@ -937,8 +1074,29 @@ export class PedSim {
     return pc;
   }
 
+  /** Where to cross `B` near `node`: a marked crossing within reach along the kerb, else `d` from the node. */
+  private junctionCrossS(B: GraphEdge, node: number, d: number): number {
+    const def = sFromNode(B, node, d);
+    const R = this.rules;
+    if (!R || B.kind !== 'road') return def;
+    const cr = R.crossings(B);
+    let best = def;
+    let bestD = Infinity;
+    for (let i = 0; i < cr.length; i++) {
+      const dn = B.a === node ? cr[i] : B.length - cr[i];
+      if (dn < Math.max(1, d - 6) || dn > this.params.markedReach) continue;
+      const dd = Math.abs(dn - d);
+      if (dd < bestD) {
+        bestD = dd;
+        best = cr[i];
+      }
+    }
+    return best;
+  }
+
   private planMidCross(p: Ped): void {
     const e = p.edge!;
+    if (!this.sideOk(e, -p.sigma)) return; // the far side has its own footway: stay on this side
     this.resetPlan(p);
     this.pushCross(p, e, p.s, p.sigma);
     const s2 = Math.max(0, Math.min(e.length, p.s + p.dir * 0.5));
@@ -996,16 +1154,18 @@ export class PedSim {
     for (let m = 1; m <= 3 && m < k; m++) {
       let ok = true;
       for (let j = 1; j < m && ok; j++) ok = crossable(this.graph.edges.get(ni.ids[(iE + j * delta + 2 * k) % k])!);
-      const X = this.graph.edges.get(ni.ids[(iE + m * delta + 2 * k) % k])!;
-      if (!ok || X === E || !this.canWalk(X)) continue;
+      const iXm = (iE + m * delta + 2 * k) % k;
+      const X = this.graph.edges.get(ni.ids[iXm])!;
+      if (!ok || X === E || !this.canWalk(X) || !this.sideOk(X, -delta * ni.out[iXm])) continue;
       const w = k === 2 ? 1 : m === 1 ? 0.45 : m === 2 ? 0.42 : 0.06;
       M[nOpt] = m;
       W[nOpt++] = w;
       total += w;
     }
     if (k >= 2 && E.kind === 'road' && crossable(E)) {
-      const X = this.graph.edges.get(ni.ids[(iE - delta + 2 * k) % k])!;
-      if (X !== E && this.canWalk(X)) {
+      const iXr = (iE - delta + 2 * k) % k;
+      const X = this.graph.edges.get(ni.ids[iXr])!;
+      if (X !== E && this.canWalk(X) && this.sideOk(X, delta * ni.out[iXr])) {
         const w = k === 2 ? 0.04 : 0.1;
         M[nOpt] = -1;
         W[nOpt++] = w;
@@ -1029,8 +1189,8 @@ export class PedSim {
     if (choice === -1) {
       // cross the street we came along, then walk away along the next one on that side
       const iX = (iE - delta + 2 * k) % k;
-      const sE = sFromNode(E, nodeId, ni.trim[iE] + 1);
-      this.pushCross(p, E, sE, sigma);
+      const sE = this.junctionCrossS(E, nodeId, ni.trim[iE] + 1);
+      this.pushCross(p, E, sE, sigma, nodeId);
       this.pushCorner(p, ni, node, iE, iX, -delta);
       this.pushExit(p, ni, iX, nodeId, delta);
     } else {
@@ -1042,7 +1202,7 @@ export class PedSim {
         iPrev = iB;
         if (B.kind !== 'road') continue; // paths are crossed without stopping
         const sigB = -delta * ni.out[iB];
-        this.pushCross(p, B, sFromNode(B, nodeId, ni.trim[iB] + 1), sigB);
+        this.pushCross(p, B, this.junctionCrossS(B, nodeId, ni.trim[iB] + 1), sigB, nodeId);
       }
       const iX = (iE + choice * delta + 2 * k) % k;
       this.pushCorner(p, ni, node, iPrev, iX, delta);
@@ -1220,7 +1380,13 @@ export class PedSim {
         unknown = true;
         continue;
       }
-      const w = spawnWeight(e, u) * e.length;
+      const fs = this.footwaySides(e, false);
+      if (fs < 0) {
+        unknown = true;
+        continue;
+      }
+      // sides with their own mapped footway get no kerb walkers (the footway gets them)
+      const w = spawnWeight(e, u) * e.length * (fs === 3 ? 0 : fs ? 0.5 : 1);
       if (w <= 0) continue;
       total += w;
       E.push(e);
@@ -1264,8 +1430,12 @@ export class PedSim {
       const pc = this.pathCrossings(e);
       for (let i = 0; i < pc.s0.length; i++) if (s > pc.s0[i] - 1.5 && s < pc.s1[i] + 1.5) return;
     }
-    const sigma = this.rng() < 0.5 ? 1 : -1;
+    let sigma = this.rng() < 0.5 ? 1 : -1;
     const dir = this.rng() < 0.5 ? 1 : -1;
+    if (!this.sideOk(e, sigma)) {
+      if (!this.sideOk(e, -sigma)) return;
+      sigma = -sigma;
+    }
     const p = this.freePed();
     if (!p) return;
     this.initLook(p);
@@ -1377,9 +1547,16 @@ export class PedSim {
         a.x = p.x;
         a.y = p.y;
         a.z = p.z;
-        a.vx = p.vx;
-        a.vz = p.vz;
-        a.heading = p.yaw;
+        if (p.mode === MODE_KERB || (p.mode === MODE_APPROACH && p.after === AFTER_KERB)) {
+          // waiting to cross: face across the road, not moving yet
+          a.heading = Math.atan2(p.c1x - p.c0x, -(p.c1z - p.c0z));
+          a.vx = 0;
+          a.vz = 0;
+        } else {
+          a.vx = p.vx;
+          a.vz = p.vz;
+          a.heading = p.mode === MODE_CROSS ? Math.atan2(p.c1x - p.c0x, -(p.c1z - p.c0z)) : p.yaw;
+        }
       }
     }
   }

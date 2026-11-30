@@ -5,6 +5,7 @@
  *
  * Pure logic, no THREE / Rapier.
  */
+import type { Control } from '../sim/rules';
 import type { GraphEdge, GraphNode, EdgePoint, WorldGraph } from '../world/graph';
 
 /** Road classes cars may drive on, with spawn / route-choice weights. */
@@ -170,6 +171,12 @@ export class Piece {
   turn = 0;
   /** cos of the turn angle */
   turnCos = 1;
+  /** junction by geometry alone (before road rules are applied) */
+  junctionGeo = false;
+  /** posted control of the approach (RoadRules.controlAt, cached; refreshed on rules.version) */
+  control: Control = 'none';
+  /** how far before the curve start the posted stop / give-way line is, m (≥ 0) */
+  stopExtra = 0;
 
   copyFrom(o: Piece): this {
     this.kind = o.kind;
@@ -199,6 +206,9 @@ export class Piece {
     this.az = o.az;
     this.turn = o.turn;
     this.turnCos = o.turnCos;
+    this.junctionGeo = o.junctionGeo;
+    this.control = o.control;
+    this.stopExtra = o.stopExtra;
     return this;
   }
 
@@ -213,6 +223,9 @@ export class Piece {
     this.len = l > 0 ? l : 0;
     this.node = -1;
     this.junction = false;
+    this.junctionGeo = false;
+    this.control = 'none';
+    this.stopExtra = 0;
     this.uturn = false;
     return this;
   }

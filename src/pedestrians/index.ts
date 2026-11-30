@@ -74,6 +74,7 @@ export class Pedestrians {
       contact: (a) => this.contact(a),
     });
     this.fig = new FigureRenderer(pool, ctx.quality !== 'low');
+    this.sim.rules = ctx.rules ?? null;
     this.seeds = new Int32Array(pool).fill(-1);
     this.shown = new Uint8Array(pool);
     ctx.scene.add(this.fig.group);

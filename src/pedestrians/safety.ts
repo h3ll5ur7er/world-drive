@@ -112,9 +112,11 @@ const isVehicle = (a: Actor) => a.kind !== 'pedestrian';
  * stopping distance (normal braking) + margin; normally also requires the
  * vehicle to arrive no earlier than the crossing takes + `spare` seconds.
  * `riskyVsPlayer` waives the time gap (not the stopping distance) for the
- * player's car: the learner must brake — always possible.
+ * player's car: the learner must brake — always possible. `priority` (zebra,
+ * pedestrian green) waives the time gap for every vehicle: they must give way
+ * and can still stop comfortably.
  */
-export function acceptGap(actors: readonly Actor[], c: Corridor, crossTime: number, riskyVsPlayer = false, spare = 1.5): boolean {
+export function acceptGap(actors: readonly Actor[], c: Corridor, crossTime: number, riskyVsPlayer = false, spare = 1.5, priority = false): boolean {
   for (let i = 0; i < actors.length; i++) {
     const a = actors[i];
     if (!isVehicle(a)) continue;
@@ -124,6 +126,7 @@ export function acceptGap(actors: readonly Actor[], c: Corridor, crossTime: numb
     const v = Math.hypot(a.vx, a.vz);
     const d = iv.t0 * v;
     if (d < stoppingDistance(v) + STOP_MARGIN) return false;
+    if (priority) continue; // zebra / green light: vehicles must give way — only the stopping distance matters
     if (riskyVsPlayer && a.kind === 'player') continue;
     if (v < 1.5) continue; // creeping / yielding car with room to stop
     if (iv.t0 < crossTime + spare) return false;

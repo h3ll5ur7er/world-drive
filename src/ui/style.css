@@ -2436,7 +2436,9 @@
 }
 @media (max-width: 640px), (max-height: 500px) and (min-width: 641px) {
   .wd-dials .wd-limit-slot {
-    margin-right: -2px;
+    margin-right: calc(var(--dial) * -0.08);
+    position: relative;
+    z-index: 1;
   }
 }
 

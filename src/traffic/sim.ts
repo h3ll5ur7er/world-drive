@@ -8,6 +8,7 @@
  * planned ~5 s ahead. Allocation-free in steady state (cars and pieces are pooled).
  */
 import type { Actor, ActorRegistry } from '../sim/actors';
+import type { Control, RoadRules } from '../sim/rules';
 import { makeActor } from '../sim/actors';
 import type { GraphEdge, GraphNode, WorldGraph } from '../world/graph';
 import {
@@ -56,6 +57,8 @@ export interface SimOptions {
   leftHandTraffic: boolean;
   styles: StyleDims[];
   rng?: () => number;
+  /** traffic lights, signs, speed limits, crossings (optional: without them the default right-of-way rules apply) */
+  rules?: RoadRules;
   /** called just before a car is removed (free its render slot / physics body) */
   onRemove?: (car: SimCar) => void;
   /** called after a car is spawned */
@@ -73,6 +76,12 @@ const B_MAX = 8;
 const GAP_T = 2.5;
 /** cars wait this far before the start of a junction curve, m */
 const STOP_BACK = 1.0;
+/** half width of a marked pedestrian crossing along the road, m */
+const CROSS_HALF = 2.0;
+/** comfortable braking used when stopping at a line (signal, stop sign, crossing), m/s² */
+const B_LINE = 1.8;
+/** amber: stop only if it needs no more than this deceleration, m/s² */
+const B_AMBER = 3.0;
 const SPAWN_MIN_HIDDEN = 50;
 const SPAWN_MIN_VISIBLE = 140;
 const STUCK_DESPAWN = 30;
@@ -92,6 +101,8 @@ export class SimCar {
   acc = 0;
   // driver personality
   speedFactor = 1;
+  /** how this driver treats posted speed limits (0.92–1.03 × limit) */
+  limitFactor = 1;
   aMax = 1.5;
   T = 1.4;
   s0 = 2.2;
@@ -125,6 +136,13 @@ export class SimCar {
   blocker = 0;
   /** gap to a stop line we must hold at (Infinity = none) */
   stopGap = Infinity;
+  /** gap to a line where road rules make us stop: red light, stop sign, busy crossing (Infinity = none) */
+  ruleGap = Infinity;
+  /** gap to the stop point before a busy marked crossing ahead (from perception) */
+  crossGap = Infinity;
+  /** stop sign: already came to a full stop at the line for the current junction */
+  stopDone = false;
+  stopTimer = 0;
   vLimit = 10;
   // junction
   jp: Piece | null = null;
@@ -215,6 +233,8 @@ export class TrafficSim {
 
   private graph: WorldGraph;
   private actors: ActorRegistry;
+  private rules: RoadRules | null;
+  private rulesVersion = -1;
   private lht: boolean;
   private styles: StyleDims[];
   private styleCum: number[] = [];
@@ -249,6 +269,7 @@ export class TrafficSim {
   constructor(o: SimOptions) {
     this.graph = o.graph;
     this.actors = o.actors;
+    this.rules = o.rules ?? null;
     this.lht = o.leftHandTraffic;
     this.styles = o.styles;
     let acc = 0;
@@ -314,6 +335,7 @@ export class TrafficSim {
     c.wb = sd.wheelbase;
     const r = this.rng;
     c.speedFactor = (0.9 + r() * 0.14) * sd.speed;
+    c.limitFactor = (0.92 + r() * 0.11) * Math.min(1, sd.speed);
     c.aMax = (1.2 + r() * 0.6) * sd.accel;
     c.T = 1.2 + r() * 0.6;
     c.s0 = 2.0 + r() * 0.8;
@@ -338,7 +360,9 @@ export class TrafficSim {
     c.reversing = false;
     c.indicator = 0;
     c.brake = false;
-    c.gap = c.stopGap = c.leadDist = Infinity;
+    c.gap = c.stopGap = c.leadDist = c.ruleGap = c.crossGap = Infinity;
+    c.stopDone = false;
+    c.stopTimer = 0;
     c.leadV = 0;
     c.thinkAcc = 1;
     c.acc = 0;
@@ -492,9 +516,29 @@ export class TrafficSim {
     curve.outRing = ne.roundabout;
     curve.laneChange = !uturn && node.edges.length < 3 && lane !== last.lane;
     // sharp bends take part in right of way too: long vehicles sweep into the other lane
-    curve.junction = node.edges.length >= 3 || curve.laneChange || uturn || bendAt(g, node) > 0.6;
+    curve.junctionGeo = node.edges.length >= 3 || curve.laneChange || uturn || bendAt(g, node) > 0.6;
+    this.applyRules(curve);
     c.np += 2;
     return true;
+  }
+
+  /** Cache the posted control / stop line of junction curve p (needs node, inEdge, junctionGeo). */
+  private applyRules(p: Piece): void {
+    const R = this.rules;
+    p.control = 'none';
+    p.stopExtra = 0;
+    if (R && !p.uturn) {
+      p.control = R.controlAt(p.node, p.inEdge);
+      if (p.control !== 'none') {
+        const sd = R.stopDistance(p.node, p.inEdge);
+        const e = this.graph.edges.get(p.inEdge);
+        if (sd > 0 && e) {
+          const extra = sd - trimAt(this.graph, this.graph.nodes.get(p.node), e);
+          p.stopExtra = extra > 0 ? extra : 0;
+        }
+      }
+    }
+    p.junction = p.junctionGeo || p.control !== 'none';
   }
 
   private farFromView(x: number, z: number, r: number): boolean {
@@ -561,6 +605,11 @@ export class TrafficSim {
         }
     }
     const cars = this.cars;
+    if (this.rules && this.rules.version !== this.rulesVersion) {
+      this.rulesVersion = this.rules.version;
+      for (const c of cars)
+        for (let i = 0; i < c.np; i++) if (c.pieces[i].kind === PIECE_CURVE) this.applyRules(c.pieces[i]);
+    }
     // A: perception for thinking cars
     for (const c of cars) {
       c.thinkAcc += dt;
@@ -638,6 +687,8 @@ export class TrafficSim {
       c.wait = 0;
       c.jp = jp;
       c.holding = false;
+      c.stopDone = false;
+      c.stopTimer = 0;
     }
     c.jDist = jd;
     if (jp2 !== c.jp2) c.committed2 = false;
@@ -659,7 +710,7 @@ export class TrafficSim {
       STX[ns] = P.tx;
       STZ[ns] = P.tz;
       SD[ns] = d;
-      SV[ns] = this.pieceSpeed(c, pi);
+      SV[ns] = this.cruiseAt(c, pi, u);
       ns++;
       if (d >= L || ns >= MAXS) break;
       let rem = step;
@@ -684,13 +735,13 @@ export class TrafficSim {
       d += step;
     }
     // ── speed limit: cruise speed + curvature, looked ahead with comfortable braking
-    let vl = SV[0] * c.speedFactor;
+    let vl = SV[0];
     let j = 0;
     for (let i = 0; i < ns; i++) {
       if (j < i) j = i;
       while (j < ns - 1 && SD[j] - SD[i] < 6) j++;
       const dd = SD[i] > c.hl ? SD[i] - c.hl : 0;
-      let vc = SV[i] * c.speedFactor;
+      let vc = SV[i];
       if (j > i) {
         const cr = STX[i] * STZ[j] - STZ[i] * STX[j];
         const dt = STX[i] * STX[j] + STZ[i] * STZ[j];
@@ -751,6 +802,7 @@ export class TrafficSim {
     c.leadV = leadV;
     c.leadDist = leadDist;
     c.blocker = blocker;
+    c.crossGap = this.scanCrossings(c);
   }
 
   private scanV = 0;
@@ -823,15 +875,69 @@ export class TrafficSim {
     return fg;
   }
 
-  /** Cruise speed of the road at piece index pi (curves take the slower of their two roads). */
-  private pieceSpeed(c: SimCar, pi: number): number {
+  /** This driver's cruise speed on a lane piece at distance u along it (road speed, posted limit). */
+  private laneCruise(c: SimCar, pc: Piece, u: number): number {
+    const e = pc.edge!;
+    let v = e.speed * c.speedFactor;
+    if (this.rules) {
+      const lim = this.rules.speedLimit(e, pc.s0 + pc.dir * u, pc.dir > 0 ? 1 : -1);
+      if (lim > 0 && lim * c.limitFactor < v) v = lim * c.limitFactor;
+    }
+    return v;
+  }
+
+  /** Cruise speed at distance u along piece pi (curves take the slower of their two lanes' ends). */
+  private cruiseAt(c: SimCar, pi: number, u: number): number {
     const pc = c.pieces[pi];
-    if (pc.kind === PIECE_LANE) return pc.edge!.speed;
+    if (pc.kind === PIECE_LANE) return this.laneCruise(c, pc, u);
     const a = pi > 0 ? c.pieces[pi - 1] : null;
     const b = pi + 1 < c.np ? c.pieces[pi + 1] : null;
-    const va = a && a.edge ? a.edge.speed : 14;
-    const vb = b && b.edge ? b.edge.speed : va;
+    const va = a && a.edge ? this.laneCruise(c, a, a.len) : 14 * c.speedFactor;
+    const vb = b && b.edge ? this.laneCruise(c, b, 0) : va;
     return va < vb ? va : vb;
+  }
+
+  /** Crossings ahead: gap to stop before the first one that is busy (or that we would block in a queue). */
+  private scanCrossings(c: SimCar): number {
+    const R = this.rules;
+    if (!R) return Infinity;
+    let best = Infinity;
+    let d = -c.u;
+    for (let i = 0; i < c.np && d < 70; i++) {
+      const pc = c.pieces[i];
+      if (pc.kind === PIECE_LANE && pc.len > 0) {
+        const xs = R.crossings(pc.edge!);
+        for (let k = 0; k < xs.length; k++) {
+          const uc = (xs[k] - pc.s0) * pc.dir;
+          if (uc < 0 || uc > pc.len) continue;
+          const dist = d + uc; // our centre → crossing centreline
+          const g = dist - CROSS_HALF - c.hl - 0.8; // front bumper → stop point
+          if (g < -0.5 || dist > 70 || g >= best) continue;
+          // queueing: do not stop ON the crossing if the car ahead leaves no room behind it
+          const blocked = c.leadDist > dist && c.leadV < 2 && c.leadDist - 2.2 - (dist + CROSS_HALF) < 2 * c.hl + c.s0;
+          if (blocked || this.crossingBusy(pc.edge!, xs[k])) best = g > 0 ? g : 0;
+        }
+      }
+      d += pc.len;
+    }
+    return best;
+  }
+
+  /** A pedestrian on the carriageway at the crossing, or waiting within ~1.5 m of the kerb there. */
+  private crossingBusy(e: GraphEdge, s: number): boolean {
+    this.graph.pointAt(e, s, 0, P2);
+    const acts = this.actors.actors;
+    const reach = e.halfWidth + 1.5;
+    for (let k = 0; k < acts.length; k++) {
+      const a = acts[k];
+      if (a.kind !== 'pedestrian') continue;
+      const rx = a.x - P2.x, rz = a.z - P2.z;
+      const along = rx * P2.tx + rz * P2.tz;
+      if (along > CROSS_HALF + 1 || along < -CROSS_HALF - 1) continue;
+      const lat = Math.abs(rx * -P2.tz + rz * P2.tx);
+      if (lat < reach) return true;
+    }
+    return false;
   }
 
   // ───────────────────────────── junctions ─────────────────────────────
