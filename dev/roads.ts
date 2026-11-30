@@ -3,6 +3,7 @@
 //   ?view=top|junction|roundabout|bridge|tunnel|hill|border|driver   &n=<k-th candidate>
 //   &cam=x,y,z&look=x,y,z (override)   &checks=1   &q=low|medium|high   &one=1 (single chunk)
 import * as THREE from 'three';
+if (new URLSearchParams(location.search).get('sigma')) (globalThis as any).__roadSigma = Number(new URLSearchParams(location.search).get('sigma'));
 import { DEFAULT_START } from '../src/core/config';
 import { CHUNK_ZOOM, GeoFrame } from '../src/core/geo';
 import { makeGroundHit, type VectorChunk, type Quality } from '../src/core/types';
@@ -397,7 +398,8 @@ function reliefChecks(built: Built[], elev: ElevationSource) {
       }
     }
     {
-      let n = 0, bad = 0, mx = 0, at = '';
+      let n = 0, bad = 0, mx = 0, at = '', big = 0;
+      const bigAt: string[] = [];
       for (const ge of (bt.rc as any).graphEdges()) {
         const p = ge.points as Float32Array;
         for (let i = 0; i < p.length; i += 3) {
@@ -405,10 +407,11 @@ function reliefChecks(built: Built[], elev: ElevationSource) {
           n++;
           const d = Math.abs(hit.height - p[i + 1]);
           if (d > 0.02) bad++;
+          if (d > 0.3) { big++; if (bigAt.length < 6) bigAt.push(`${ge.cls}/${ge.brunnel} "${ge.name}" @${p[i].toFixed(0)},${p[i + 2].toFixed(0)} ${(hit.height - p[i + 1]).toFixed(2)}`); }
           if (d > mx) { mx = d; at = `${ge.cls} "${ge.name}" @${p[i].toFixed(1)},${p[i + 2].toFixed(1)}`; }
         }
       }
-      log(`CHECK graph-y ${bt.vc.ty}: ${n} exported points, ${bad} differ from sample() by > 2 cm, max ${(mx * 100).toFixed(1)} cm at ${at}`);
+      log(`CHECK graph-y ${bt.vc.ty}: ${n} exported points, ${bad} differ from sample() by > 2 cm, ${big} by > 30 cm (another surface within the car's reach above), max ${(mx * 100).toFixed(1)} cm at ${at}; e.g. ${bigAt.join(' | ')}`);
     }
     log(`CHECK dem-deviation ${bt.vc.ty}: ${JSON.stringify(by)} (plain edges within 10 m of a bridge/tunnel end: ${plainNear}); plain worst: ${worst.join('; ')}`);
     // (b) terrain vs raw DEM on a 10 m grid
