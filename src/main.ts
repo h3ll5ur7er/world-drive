@@ -1,1 +1,453 @@
-// entry point (integrator)
+/**
+ * World Drive — entry point: boots the renderer/UI, owns the game loop and
+ * wires the modules together.
+ */
+import RAPIER from '@dimforge/rapier3d-compat';
+import './style.css';
+import * as THREE from 'three';
+import { GameAudio } from './audio';
+import { CameraRig } from './camera';
+import { CarVisual } from './car';
+import { DEFAULT_CAR, DEFAULT_START } from './core/config';
+import { GeoFrame, headingDeg } from './core/geo';
+import type { Settings, TransmissionMode } from './core/types';
+import { InputManager } from './input';
+import { UI, loadSettings, saveSettings, type HudFrame, type Place } from './ui';
+import { Vehicle } from './vehicle';
+import { Environment } from './world/environment';
+import { World } from './world/world';
+
+const PHYSICS_DT = 1 / 120;
+const MAX_SUBSTEPS = 8;
+/** Re-centre the world frame when the player teleports farther than this from the origin. */
+const REFRAME_DISTANCE = 20000;
+
+const PIXEL_RATIO_CAP: Record<Settings['quality'], number> = { low: 1, medium: 1.5, high: 2 };
+
+interface Session {
+  frame: GeoFrame;
+  scene: THREE.Scene;
+  physics: RAPIER.World;
+  world: World;
+  env: Environment;
+  vehicle: Vehicle;
+  car: CarVisual;
+  rig: CameraRig;
+  ready: boolean;
+}
+
+class Game {
+  private renderer: THREE.WebGLRenderer;
+  private camera: THREE.PerspectiveCamera;
+  private ui: UI;
+  private input: InputManager;
+  private audio = new GameAudio();
+  private settings: Settings;
+  private session: Session | null = null;
+  private starting = false;
+
+  private last = performance.now();
+  private acc = 0;
+  private fps = 60;
+  private hudFrame: HudFrame | null = null;
+  private hint = '';
+  private hintUntil = 0;
+  private waterTime = 0;
+  private notLoadedTime = 0;
+  private hashTimer = 0;
+  private roadName = '';
+  private placeName = '';
+  private infoTimer = 0;
+  private prevEngineRunning = true;
+  private focus = new THREE.Vector3();
+
+  constructor() {
+    this.settings = loadSettings();
+    const app = document.getElementById('app')!;
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, PIXEL_RATIO_CAP[this.settings.quality]));
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    app.appendChild(this.renderer.domElement);
+    this.camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.3, 90000);
+
+    this.input = new InputManager(window);
+    this.input.setEnabled(false);
+
+    this.ui = new UI(document.getElementById('ui')!, this.settings, {
+      onStart: (p) => void this.start(p),
+      onTeleport: (p) => void this.teleportTo(p),
+      onSettingsChange: (s, key) => this.applySetting(s, key),
+      onPauseChange: (paused) => {
+        this.input.setEnabled(!paused && !!this.session?.ready);
+        this.audio.setPaused(paused);
+      },
+      onResetCar: () => this.resetCar(),
+    });
+
+    window.addEventListener('resize', () => this.resize());
+    window.addEventListener('keydown', () => void this.audio.unlock(), { once: true });
+    window.addEventListener('pointerdown', () => void this.audio.unlock(), { once: true });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && this.session?.ready && !this.ui.paused) this.ui.setPaused(true);
+    });
+
+    this.ui.showStartMenu(placeFromHash() ?? DEFAULT_START);
+    this.renderer.setAnimationLoop(() => this.frame());
+  }
+
+  private resize(): void {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    this.renderer.setSize(w, h);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+  }
+
+  // ───────────── session lifecycle ─────────────
+
+  private disposeSession(): void {
+    const s = this.session;
+    if (!s) return;
+    this.session = null;
+    s.vehicle.dispose();
+    s.car.dispose();
+    s.world.dispose();
+    s.env.dispose();
+    s.physics.free();
+  }
+
+  private async start(place: Place): Promise<void> {
+    if (this.starting) return;
+    this.starting = true;
+    void this.audio.unlock();
+    this.ui.showHud(false);
+    this.ui.showLoading(0.02, `Travelling to ${place.name}…`);
+    this.input.setEnabled(false);
+    try {
+      this.disposeSession();
+      const settings = this.settings;
+      const frame = new GeoFrame(place.lat, place.lon);
+      const scene = new THREE.Scene();
+      const physics = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+      physics.timestep = PHYSICS_DT;
+
+      const env = new Environment(scene, this.renderer, { quality: settings.quality, lat: place.lat, lon: place.lon });
+      env.setTimeOfDay(settings.timeOfDay);
+      const world = new World({ frame, scene, renderer: this.renderer, rapier: RAPIER, physics, settings });
+      const vehicle = new Vehicle(RAPIER, physics, world, DEFAULT_CAR);
+      vehicle.setTransmission(settings.transmission);
+      vehicle.setSteeringAssist(settings.steeringAssist);
+      const car = new CarVisual(DEFAULT_CAR, { mirrors: settings.mirrors });
+      car.setNight(env.isNight);
+      scene.add(car.group);
+      const rig = new CameraRig(this.camera, world);
+
+      const session: Session = { frame, scene, physics, world, env, vehicle, car, rig, ready: false };
+      this.session = session;
+
+      await world.loadInitial(0, 0, (f, label) => this.ui.showLoading(f, label));
+      this.spawnAt(session, 0, 0, true);
+      session.ready = true;
+      this.ui.setAttribution(world.attribution());
+      this.ui.hideLoading();
+      this.ui.showHud(true);
+      this.input.setEnabled(!this.ui.paused);
+      this.acc = 0;
+      this.last = performance.now();
+      this.setHint(startHint(settings.transmission), 9000);
+      setHash(place.lat, place.lon);
+    } catch (err) {
+      console.error(err);
+      this.disposeSession();
+      this.ui.hideLoading();
+      this.ui.toast(`Could not load this location: ${(err as Error).message}`, 7000, 'warn');
+      this.ui.showStartMenu(place);
+    } finally {
+      this.starting = false;
+    }
+  }
+
+  /** Teleport: within the current frame if close enough, otherwise rebuild the world around the new place. */
+  private async teleportTo(place: Place): Promise<void> {
+    const s = this.session;
+    if (!s || !s.ready) return this.start(place);
+    const p = s.frame.toLocal(place.lat, place.lon);
+    if (Math.hypot(p.x, p.z) > REFRAME_DISTANCE) return this.start(place);
+    if (this.starting) return;
+    this.starting = true;
+    s.ready = false;
+    this.input.setEnabled(false);
+    this.ui.showLoading(0.05, `Travelling to ${place.name}…`);
+    try {
+      await s.world.loadInitial(p.x, p.z, (f, label) => this.ui.showLoading(f, label));
+      this.spawnAt(s, p.x, p.z, true);
+      this.ui.setAttribution(s.world.attribution());
+    } catch (err) {
+      console.error(err);
+      this.ui.toast(`Could not load this location: ${(err as Error).message}`, 7000, 'warn');
+    } finally {
+      s.ready = true;
+      this.starting = false;
+      this.ui.hideLoading();
+      if (this.ui.paused) this.ui.setPaused(false);
+      this.input.setEnabled(true);
+      this.last = performance.now();
+      this.acc = 0;
+    }
+  }
+
+  /** Put the car on the nearest road to (x,z), or on the terrain there if no road is near. */
+  private spawnAt(s: Session, x: number, z: number, snapCamera: boolean): void {
+    const road = s.world.nearestRoad(x, z, 600);
+    if (road) s.vehicle.teleport(road.x, road.z, road.heading, road.y);
+    else s.vehicle.teleport(x, z, 0);
+    s.vehicle.updateTelemetry(0);
+    s.car.update(s.vehicle.telemetry, 0);
+    if (snapCamera) s.rig.reset(s.vehicle.telemetry);
+    this.waterTime = 0;
+    this.notLoadedTime = 0;
+  }
+
+  private resetCar(): void {
+    const s = this.session;
+    if (!s || !s.ready) return;
+    const p = s.vehicle.telemetry.position;
+    this.spawnAt(s, p.x, p.z, true);
+    if (this.ui.paused) this.ui.setPaused(false);
+  }
+
+  private applySetting(next: Settings, key: keyof Settings): void {
+    const prev = this.settings;
+    this.settings = next;
+    const s = this.session;
+    switch (key) {
+      case 'transmission':
+        s?.vehicle.setTransmission(next.transmission);
+        break;
+      case 'steeringAssist':
+        s?.vehicle.setSteeringAssist(next.steeringAssist);
+        break;
+      case 'masterVolume':
+        this.audio.setVolume(next.masterVolume);
+        break;
+      case 'timeOfDay':
+        if (s) {
+          s.env.setTimeOfDay(next.timeOfDay);
+          s.car.setNight(s.env.isNight);
+        }
+        break;
+      case 'mirrors':
+        s?.car.setMirrorsEnabled(next.mirrors);
+        break;
+      case 'imagery':
+        if (s) {
+          s.world.terrain.setImagery(next.imagery);
+          this.ui.setAttribution(s.world.attribution());
+        }
+        break;
+      case 'quality':
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, PIXEL_RATIO_CAP[next.quality]));
+        this.resize();
+        if (s && s.ready && prev.quality !== next.quality) {
+          // geometry detail is baked into the chunks: rebuild the world where the car is
+          const p = s.vehicle.telemetry.position;
+          const ll = s.frame.toLatLon(p.x, p.z);
+          void this.start({ lat: ll.lat, lon: ll.lon, name: this.placeName || 'current location' });
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
+  private setHint(text: string, ms: number): void {
+    this.hint = text;
+    this.hintUntil = performance.now() + ms;
+  }
+
+  // ───────────── frame ─────────────
+
+  private frame(): void {
+    const now = performance.now();
+    let dt = (now - this.last) / 1000;
+    this.last = now;
+    if (dt > 0.25) dt = 0.25;
+    if (dt > 0) this.fps += (1 / dt - this.fps) * 0.05;
+
+    const s = this.session;
+    if (!s) {
+      this.renderer.setClearColor(0x0b1016);
+      this.renderer.clear();
+      return;
+    }
+
+    const input = this.input.poll(dt);
+    const paused = this.ui.paused || !s.ready;
+
+    if (s.ready) {
+      if (input.pause) this.ui.togglePause();
+      if (!this.ui.paused) this.handleActions(s, input);
+    }
+
+    const tel = s.vehicle.telemetry;
+    if (!paused) {
+      s.vehicle.setInput(input);
+      this.acc += dt;
+      let steps = 0;
+      while (this.acc >= PHYSICS_DT && steps < MAX_SUBSTEPS) {
+        s.vehicle.prePhysics(PHYSICS_DT);
+        s.physics.step();
+        s.vehicle.postPhysics(PHYSICS_DT);
+        this.acc -= PHYSICS_DT;
+        steps++;
+      }
+      if (steps === MAX_SUBSTEPS) this.acc = 0;
+      s.vehicle.updateTelemetry(this.acc / PHYSICS_DT);
+      this.watchdogs(s, dt);
+    }
+
+    s.car.update(tel, paused ? 0 : dt);
+    s.rig.update(tel, input, dt);
+    s.car.setInteriorView(s.rig.interior);
+
+    this.focus.copy(tel.position);
+    s.world.update(this.focus, dt);
+    s.env.update(this.focus, this.camera, dt);
+    this.audio.update(tel, paused ? 0 : dt, { interior: s.rig.interior });
+
+    if (s.ready) this.updateHud(s, dt, now);
+
+    if (this.settings.mirrors) s.car.renderMirrors(this.renderer, s.scene);
+    this.renderer.render(s.scene, this.camera);
+  }
+
+  private handleActions(s: Session, input: ReturnType<InputManager['poll']>): void {
+    if (input.cycleCamera) s.rig.cycle();
+    if (input.reset) this.resetCar();
+    if (input.cycleTransmission) {
+      const order: TransmissionMode[] = ['manual-autoclutch', 'manual', 'automatic'];
+      const next = order[(order.indexOf(this.settings.transmission) + 1) % order.length];
+      this.settings = { ...this.settings, transmission: next };
+      saveSettings(this.settings);
+      this.ui.setSettings(this.settings);
+      s.vehicle.setTransmission(next);
+      this.ui.toast(`Transmission: ${TRANSMISSION_LABEL[next]}`, 2500);
+      this.setHint(startHint(next), 6000);
+    }
+  }
+
+  /** Recover from driving into a lake or outrunning the streaming. */
+  private watchdogs(s: Session, dt: number): void {
+    const tel = s.vehicle.telemetry;
+    const p = tel.position;
+    const level = s.world.waterLevelAt(p.x, p.z);
+    if (level > p.y + 0.1) {
+      this.waterTime += dt;
+      if (this.waterTime > 1.5) {
+        this.ui.toast('Splash! Towed back to the nearest road.', 3500, 'warn');
+        this.resetCar();
+      }
+    } else this.waterTime = 0;
+
+    if (!s.world.isLoaded(p.x, p.z)) {
+      this.notLoadedTime += dt;
+      if (this.notLoadedTime > 0.5) this.setHint('Loading map data…', 500);
+    } else this.notLoadedTime = 0;
+
+    if (this.prevEngineRunning && !tel.engineRunning && tel.stalled) {
+      this.setHint(
+        tel.transmission === 'manual'
+          ? 'Engine stalled — hold the clutch (Shift) and press I to restart'
+          : 'Engine stalled — press I to restart',
+        6000,
+      );
+    }
+    this.prevEngineRunning = tel.engineRunning;
+  }
+
+  private updateHud(s: Session, dt: number, now: number): void {
+    const tel = s.vehicle.telemetry;
+    const p = tel.position;
+    this.infoTimer -= dt;
+    if (this.infoTimer <= 0) {
+      this.infoTimer = 0.4;
+      const road = s.world.nearestRoad(p.x, p.z, 25);
+      this.roadName = road ? road.name : '';
+      this.placeName = s.world.placeNameAt(p.x, p.z);
+    }
+    this.hashTimer -= dt;
+    const ll = s.frame.toLatLon(p.x, p.z);
+    if (this.hashTimer <= 0) {
+      this.hashTimer = 3;
+      setHash(ll.lat, ll.lon);
+    }
+    FWD.set(0, 0, -1).applyQuaternion(tel.quaternion);
+    const f = (this.hudFrame ??= {
+      tel,
+      lat: 0,
+      lon: 0,
+      headingDeg: 0,
+      roadName: '',
+      placeName: '',
+      fps: 0,
+      hint: '',
+    });
+    f.tel = tel;
+    f.lat = ll.lat;
+    f.lon = ll.lon;
+    f.headingDeg = headingDeg(FWD.x, FWD.z);
+    f.roadName = this.roadName;
+    f.placeName = this.placeName;
+    f.fps = this.fps;
+    f.hint = now < this.hintUntil ? this.hint : '';
+    this.ui.update(f, dt);
+  }
+}
+
+const FWD = new THREE.Vector3();
+
+const TRANSMISSION_LABEL: Record<TransmissionMode, string> = {
+  manual: 'Manual (you work the clutch)',
+  'manual-autoclutch': 'Manual, automatic clutch',
+  automatic: 'Automatic',
+};
+
+function startHint(mode: TransmissionMode): string {
+  switch (mode) {
+    case 'manual':
+      return 'Hold clutch (Shift), select 1st (E), add a little gas (W) and release the clutch slowly';
+    case 'manual-autoclutch':
+      return 'Shift up with E, down with Q — R for reverse. W accelerates, S brakes';
+    default:
+      return 'W accelerates, S brakes — R for reverse, E for drive';
+  }
+}
+
+function placeFromHash(): Place | null {
+  const m = /^#(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/.exec(location.hash);
+  if (!m) return null;
+  const lat = Number(m[1]);
+  const lon = Number(m[2]);
+  if (!(Math.abs(lat) <= 85 && Math.abs(lon) <= 180)) return null;
+  return { lat, lon, name: `${lat.toFixed(4)}, ${lon.toFixed(4)}` };
+}
+
+function setHash(lat: number, lon: number): void {
+  history.replaceState(null, '', `#${lat.toFixed(5)},${lon.toFixed(5)}`);
+}
+
+async function boot(): Promise<void> {
+  await RAPIER.init();
+  const game = new Game();
+  (window as unknown as { __game: Game }).__game = game;
+}
+
+boot().catch((err) => {
+  console.error(err);
+  document.body.insertAdjacentHTML(
+    'beforeend',
+    `<pre style="position:fixed;inset:0;margin:0;padding:24px;background:#111;color:#f88;font:14px monospace;white-space:pre-wrap">World Drive failed to start:\n${String(
+      (err as Error)?.stack ?? err,
+    )}</pre>`,
+  );
+});

@@ -1,0 +1,495 @@
+/**
+ * World streaming: decides which chunks (zoom-14 tiles) exist around the
+ * player, runs the per-chunk build pipeline
+ *
+ *   DEM + vector tile → roads → water → terrain (deformed) → scenery → colliders
+ *
+ * and implements the GroundSampler used by physics, cameras and placement.
+ */
+import type RAPIER from '@dimforge/rapier3d-compat';
+import * as THREE from 'three';
+import { SOURCES } from '../core/config';
+import { CHUNK_ZOOM, GeoFrame } from '../core/geo';
+import {
+  Surface,
+  makeGroundHit,
+  type CylinderCollider,
+  type GroundHit,
+  type GroundSampler,
+  type PlaceFeature,
+  type PrismCollider,
+  type Settings,
+  type VectorChunk,
+} from '../core/types';
+import { ElevationSource } from '../data/elevation';
+import { VectorTileSource } from '../data/vectorTiles';
+import { buildRoadChunk, type RoadChunk, type RoadSpawn } from './roads';
+import { buildScenery, buildWater, type SceneryChunk, type WaterChunk } from './scenery';
+import { Terrain, type TerrainChunk } from './terrain';
+
+interface Chunk {
+  tx: number;
+  ty: number;
+  key: number;
+  vc: VectorChunk;
+  roads: RoadChunk;
+  water: WaterChunk;
+  terrain: TerrainChunk;
+  scenery: SceneryChunk | null;
+  collider: RAPIER.Collider | null;
+  group: THREE.Group;
+}
+
+const TERRAIN_RES: Record<Settings['quality'], number> = { low: 128, medium: 256, high: 384 };
+
+/** Chunks within this Chebyshev tile distance of the player are loaded… */
+const LOAD_RADIUS = 1;
+/** …and dropped once farther than this. */
+const KEEP_RADIUS = 2;
+
+const ckey = (tx: number, ty: number) => tx * 65536 + ty;
+
+export interface WorldOptions {
+  frame: GeoFrame;
+  scene: THREE.Scene;
+  renderer: THREE.WebGLRenderer;
+  rapier: typeof RAPIER;
+  physics: RAPIER.World;
+  settings: Settings;
+}
+
+export class World implements GroundSampler {
+  readonly frame: GeoFrame;
+  readonly elevation: ElevationSource;
+  readonly vector: VectorTileSource;
+  readonly terrain: Terrain;
+  readonly group = new THREE.Group();
+
+  private scene: THREE.Scene;
+  private rapier: typeof RAPIER;
+  private physics: RAPIER.World;
+  private settings: Settings;
+  private chunks = new Map<number, Chunk>();
+  private building = new Set<number>();
+  private failedAt = new Map<number, number>();
+  private queue: { tx: number; ty: number }[] = [];
+  private busy = false;
+  private disposed = false;
+  private centerTx = NaN;
+  private centerTy = NaN;
+  private tileSize: number;
+  private originTx: number;
+  private originTy: number;
+  private originX: number;
+  private originZ: number;
+  private lastChunk: Chunk | null = null;
+  private tmpHit = makeGroundHit();
+  private staticBody: RAPIER.RigidBody;
+
+  constructor(o: WorldOptions) {
+    this.frame = o.frame;
+    this.scene = o.scene;
+    this.rapier = o.rapier;
+    this.physics = o.physics;
+    this.settings = o.settings;
+    this.elevation = new ElevationSource(o.frame, SOURCES.elevation.maxZoom);
+    this.vector = new VectorTileSource(o.frame, CHUNK_ZOOM);
+    this.terrain = new Terrain({
+      frame: o.frame,
+      elevation: this.elevation,
+      renderer: o.renderer,
+      imagery: o.settings.imagery,
+      quality: o.settings.quality,
+    });
+    this.group.name = 'world';
+    this.group.add(this.terrain.group);
+    this.scene.add(this.group);
+    this.staticBody = this.physics.createRigidBody(this.rapier.RigidBodyDesc.fixed());
+
+    this.tileSize = o.frame.tileSize(CHUNK_ZOOM);
+    const t0 = o.frame.tileAt(0, 0, CHUNK_ZOOM);
+    this.originTx = t0.x;
+    this.originTy = t0.y;
+    const b = o.frame.tileBounds(CHUNK_ZOOM, t0.x, t0.y);
+    this.originX = b.minX;
+    this.originZ = b.minZ;
+  }
+
+  // ───────────── chunk lookup ─────────────
+
+  private tileX(x: number): number {
+    return this.originTx + Math.floor((x - this.originX) / this.tileSize);
+  }
+  private tileY(z: number): number {
+    return this.originTy + Math.floor((z - this.originZ) / this.tileSize);
+  }
+
+  private chunkAt(x: number, z: number): Chunk | null {
+    const tx = this.tileX(x);
+    const ty = this.tileY(z);
+    const last = this.lastChunk;
+    if (last && last.tx === tx && last.ty === ty) return last;
+    const c = this.chunks.get(ckey(tx, ty)) ?? null;
+    if (c) this.lastChunk = c;
+    return c;
+  }
+
+  /** true if the chunk containing (x,z) is fully built */
+  isLoaded(x: number, z: number): boolean {
+    return this.chunkAt(x, z) !== null;
+  }
+
+  // ───────────── GroundSampler ─────────────
+
+  sample(x: number, z: number, out: GroundHit, yHint?: number): boolean {
+    const c = this.chunkAt(x, z);
+    if (!c) {
+      const h = this.elevation.sampleRaw(x, z);
+      out.height = h === h ? h : 0;
+      out.nx = 0;
+      out.ny = 1;
+      out.nz = 0;
+      out.surface = Surface.Grass;
+      out.onRoad = false;
+      return false;
+    }
+    if (c.roads.sample(x, z, out, yHint)) return true;
+    c.terrain.sample(x, z, out);
+    out.onRoad = false;
+    out.surface = c.water.levelAt(x, z) > out.height ? Surface.Water : Surface.Grass;
+    return true;
+  }
+
+  heightAt(x: number, z: number): number {
+    this.sample(x, z, this.tmpHit);
+    return this.tmpHit.height;
+  }
+
+  /** Water surface height at (x,z) or -Infinity. */
+  waterLevelAt(x: number, z: number): number {
+    const c = this.chunkAt(x, z);
+    return c ? c.water.levelAt(x, z) : -Infinity;
+  }
+
+  // ───────────── queries ─────────────
+
+  /** Nearest drivable road point over the loaded chunks around (x,z). */
+  nearestRoad(x: number, z: number, maxDist: number): RoadSpawn | null {
+    let best: RoadSpawn | null = null;
+    const tx = this.tileX(x);
+    const ty = this.tileY(z);
+    const r = Math.max(1, Math.ceil(maxDist / this.tileSize));
+    for (let dy = -r; dy <= r; dy++)
+      for (let dx = -r; dx <= r; dx++) {
+        const c = this.chunks.get(ckey(tx + dx, ty + dy));
+        if (!c) continue;
+        // skip chunks that cannot contain anything closer than the current best
+        const b = c.vc.bounds;
+        const ddx = Math.max(b.minX - x, 0, x - b.maxX);
+        const ddz = Math.max(b.minZ - z, 0, z - b.maxZ);
+        const lim = best ? best.dist : maxDist;
+        if (ddx * ddx + ddz * ddz > lim * lim) continue;
+        const s = c.roads.nearestRoad(x, z, lim);
+        if (s && (!best || s.dist < best.dist)) best = s;
+      }
+    return best;
+  }
+
+  /** Name of the nearest town/village/suburb label among the loaded chunks. */
+  placeNameAt(x: number, z: number): string {
+    let best: PlaceFeature | null = null;
+    let bestScore = Infinity;
+    for (const c of this.chunks.values()) {
+      for (const p of c.vc.places) {
+        if (!p.name) continue;
+        const d = Math.hypot(p.x - x, p.z - z);
+        // bigger places (lower rank) are allowed to be farther away
+        const score = d * (p.cls === 'city' || p.cls === 'town' ? 0.35 : p.cls === 'village' ? 0.6 : 1);
+        if (score < bestScore) {
+          bestScore = score;
+          best = p;
+        }
+      }
+    }
+    return best ? best.name : '';
+  }
+
+  attribution(): string {
+    return [this.terrain.attribution(), SOURCES.vector.attribution, SOURCES.elevation.attribution]
+      .filter(Boolean)
+      .join(' · ');
+  }
+
+  get loadedChunkCount(): number {
+    return this.chunks.size;
+  }
+
+  // ───────────── streaming ─────────────
+
+  /**
+   * Load everything needed to start driving at (x,z): the chunk under the
+   * player first (resolves `ready` as soon as that one exists), neighbours
+   * keep streaming in afterwards.
+   */
+  async loadInitial(x: number, z: number, onProgress: (f: number, label: string) => void): Promise<void> {
+    const tx = this.tileX(x);
+    const ty = this.tileY(z);
+    this.centerTx = tx;
+    this.centerTy = ty;
+    onProgress(0.05, 'Downloading elevation and map data…');
+    // warm the caches for the whole neighbourhood in parallel
+    const b = this.frame.tileBounds(CHUNK_ZOOM, tx, ty);
+    const m = this.tileSize * 0.9;
+    const warm = this.elevation.ensureArea(b.minX - m, b.minZ - m, b.maxX + m, b.maxZ + m);
+    for (let dy = -LOAD_RADIUS; dy <= LOAD_RADIUS; dy++)
+      for (let dx = -LOAD_RADIUS; dx <= LOAD_RADIUS; dx++) void this.vector.load(tx + dx, ty + dy);
+    await warm;
+    onProgress(0.35, 'Building roads and terrain…');
+    await this.buildChunk(tx, ty);
+    if (!this.chunks.has(ckey(tx, ty))) throw new Error('Could not load map data for this location.');
+    onProgress(0.7, 'Building surroundings…');
+    // the quadrant the player is closest to, so nearby streets exist right away
+    const sx = x - b.minX > this.tileSize / 2 ? 1 : -1;
+    const sz = z - b.minZ > this.tileSize / 2 ? 1 : -1;
+    const near: [number, number][] = [
+      [sx, 0],
+      [0, sz],
+      [sx, sz],
+    ];
+    let done = 0;
+    for (const [dx, dy] of near) {
+      await this.buildChunk(tx + dx, ty + dy);
+      onProgress(0.7 + (++done / near.length) * 0.3, 'Building surroundings…');
+    }
+    this.refreshQueue();
+  }
+
+  /** Per frame. Schedules chunk loads/unloads around the focus and updates terrain LOD/imagery. */
+  update(focus: THREE.Vector3, dt: number): void {
+    const tx = this.tileX(focus.x);
+    const ty = this.tileY(focus.z);
+    if (tx !== this.centerTx || ty !== this.centerTy) {
+      this.centerTx = tx;
+      this.centerTy = ty;
+      this.refreshQueue();
+      this.unloadFar();
+    }
+    if (!this.busy && this.queue.length) void this.pump();
+    this.terrain.update(focus, dt);
+  }
+
+  private refreshQueue(): void {
+    const q: { tx: number; ty: number; d: number }[] = [];
+    const now = performance.now();
+    for (let dy = -LOAD_RADIUS; dy <= LOAD_RADIUS; dy++)
+      for (let dx = -LOAD_RADIUS; dx <= LOAD_RADIUS; dx++) {
+        const tx = this.centerTx + dx;
+        const ty = this.centerTy + dy;
+        const k = ckey(tx, ty);
+        if (this.chunks.has(k) || this.building.has(k)) continue;
+        const failed = this.failedAt.get(k);
+        if (failed !== undefined && now - failed < 15000) continue;
+        q.push({ tx, ty, d: Math.abs(dx) + Math.abs(dy) });
+      }
+    q.sort((a, b) => a.d - b.d);
+    this.queue = q;
+  }
+
+  private async pump(): Promise<void> {
+    this.busy = true;
+    try {
+      while (this.queue.length && !this.disposed) {
+        const next = this.queue.shift()!;
+        if (Math.abs(next.tx - this.centerTx) > LOAD_RADIUS || Math.abs(next.ty - this.centerTy) > LOAD_RADIUS) continue;
+        await this.buildChunk(next.tx, next.ty);
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private unloadFar(): void {
+    for (const c of [...this.chunks.values()]) {
+      if (Math.abs(c.tx - this.centerTx) > KEEP_RADIUS || Math.abs(c.ty - this.centerTy) > KEEP_RADIUS) {
+        this.disposeChunk(c);
+      }
+    }
+    this.elevation.prune(this.centerTx, this.centerTy, KEEP_RADIUS + 1);
+    this.vector.prune(this.centerTx, this.centerTy, KEEP_RADIUS + 1);
+  }
+
+  private async buildChunk(tx: number, ty: number): Promise<void> {
+    const key = ckey(tx, ty);
+    if (this.chunks.has(key) || this.building.has(key)) return;
+    this.building.add(key);
+    try {
+      const b = this.frame.tileBounds(CHUNK_ZOOM, tx, ty);
+      const m = this.tileSize * 0.9;
+      const [, vc] = await Promise.all([
+        this.elevation.ensureArea(b.minX - m, b.minZ - m, b.maxX + m, b.maxZ + m),
+        this.vector.load(tx, ty),
+      ]);
+      if (this.disposed) return;
+      if (!vc || !this.elevation.hasTile(tx, ty)) {
+        this.failedAt.set(key, performance.now());
+        return;
+      }
+      const quality = this.settings.quality;
+      const cell = this.tileSize / TERRAIN_RES[quality];
+
+      const roads = buildRoadChunk(vc, this.elevation, { terrainCellSize: cell, quality });
+      await nextFrame();
+      const water = buildWater(vc, this.elevation, { quality });
+      await nextFrame();
+      const terrain = await this.terrain.addChunk(tx, ty, (x, z, h) => roads.deform(x, z, water.deform(x, z, h)));
+      if (this.disposed) {
+        roads.dispose();
+        water.dispose();
+        return;
+      }
+
+      const group = new THREE.Group();
+      group.name = `chunk ${tx}/${ty}`;
+      group.add(roads.group, water.group);
+      this.group.add(group);
+
+      const chunk: Chunk = { tx, ty, key, vc, roads, water, terrain, scenery: null, collider: null, group };
+      // Roads + terrain are enough to drive on: publish the chunk now, decorate it afterwards.
+      this.chunks.set(key, chunk);
+      this.lastChunk = null;
+      await nextFrame();
+
+      const hit = makeGroundHit();
+      const ground: GroundSampler = {
+        sample: (x, z, out, yHint) => this.sample(x, z, out, yHint),
+        heightAt: (x, z) => {
+          // scenery placement wants the terrain, not bridge decks
+          const c = this.chunkAt(x, z);
+          if (!c) {
+            const h = this.elevation.sampleRaw(x, z);
+            return h === h ? h : 0;
+          }
+          return c.terrain.heightAt(x, z);
+        },
+      };
+      const isBlocked = (x: number, z: number, r: number): boolean => {
+        if (water.isWater(x, z)) return true;
+        if (roads.sample(x, z, hit)) return true;
+        if (r <= 0) return false;
+        return (
+          roads.sample(x + r, z, hit) ||
+          roads.sample(x - r, z, hit) ||
+          roads.sample(x, z + r, hit) ||
+          roads.sample(x, z - r, hit)
+        );
+      };
+      const scenery = await buildScenery(vc, ground, { quality, isBlocked });
+      if (this.disposed || !this.chunks.has(key)) {
+        scenery.dispose();
+        return;
+      }
+      chunk.scenery = scenery;
+      group.add(scenery.group);
+      await nextFrame();
+      chunk.collider = this.buildCollider(scenery.prisms, scenery.cylinders);
+    } catch (err) {
+      console.error(`[world] chunk ${tx}/${ty} failed`, err);
+      this.failedAt.set(key, performance.now());
+    } finally {
+      this.building.delete(key);
+    }
+  }
+
+  /** One static trimesh per chunk: building walls + tree trunks (as hexagonal prisms). */
+  private buildCollider(prisms: PrismCollider[], cylinders: CylinderCollider[]): RAPIER.Collider | null {
+    let nv = 0;
+    let ni = 0;
+    for (const p of prisms) {
+      const n = p.ring.length / 2;
+      nv += n * 2;
+      ni += n * 6;
+    }
+    const SIDES = 6;
+    nv += cylinders.length * SIDES * 2;
+    ni += cylinders.length * SIDES * 6;
+    if (!nv) return null;
+    const verts = new Float32Array(nv * 3);
+    const idx = new Uint32Array(ni);
+    let v = 0;
+    let i = 0;
+    const wall = (base: number, n: number) => {
+      for (let k = 0; k < n; k++) {
+        const a = base + k * 2;
+        const b = base + ((k + 1) % n) * 2;
+        idx[i++] = a;
+        idx[i++] = b;
+        idx[i++] = a + 1;
+        idx[i++] = b;
+        idx[i++] = b + 1;
+        idx[i++] = a + 1;
+      }
+    };
+    for (const p of prisms) {
+      const n = p.ring.length / 2;
+      const base = v / 3;
+      for (let k = 0; k < n; k++) {
+        const x = p.ring[k * 2];
+        const z = p.ring[k * 2 + 1];
+        verts[v++] = x;
+        verts[v++] = p.y0;
+        verts[v++] = z;
+        verts[v++] = x;
+        verts[v++] = p.y1;
+        verts[v++] = z;
+      }
+      wall(base, n);
+    }
+    for (const c of cylinders) {
+      const base = v / 3;
+      for (let k = 0; k < SIDES; k++) {
+        const a = (k / SIDES) * Math.PI * 2;
+        const x = c.x + Math.cos(a) * c.radius;
+        const z = c.z + Math.sin(a) * c.radius;
+        verts[v++] = x;
+        verts[v++] = c.y - 0.5;
+        verts[v++] = z;
+        verts[v++] = x;
+        verts[v++] = c.y + c.height;
+        verts[v++] = z;
+      }
+      wall(base, SIDES);
+    }
+    const desc = this.rapier.ColliderDesc.trimesh(verts, idx).setFriction(0.4).setRestitution(0.05);
+    return this.physics.createCollider(desc, this.staticBody);
+  }
+
+  private disposeChunk(c: Chunk): void {
+    this.chunks.delete(c.key);
+    if (this.lastChunk === c) this.lastChunk = null;
+    this.group.remove(c.group);
+    c.roads.dispose();
+    c.water.dispose();
+    c.scenery?.dispose();
+    if (c.collider) this.physics.removeCollider(c.collider, false);
+    this.terrain.removeChunk(c.tx, c.ty);
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const c of [...this.chunks.values()]) this.disposeChunk(c);
+    this.queue.length = 0;
+    this.terrain.dispose();
+    this.scene.remove(this.group);
+    this.physics.removeRigidBody(this.staticBody);
+  }
+}
+
+function nextFrame(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof requestAnimationFrame === 'function' && document.visibilityState === 'visible') {
+      requestAnimationFrame(() => resolve());
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
+}
