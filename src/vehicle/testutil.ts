@@ -15,7 +15,8 @@ export class FnGround implements GroundSampler {
     public height: HeightFn,
     public surface: (x: number, z: number) => Surface = () => Surface.Asphalt,
   ) {}
-  /** optional stacked "ribbon" (onRoad) surface: height or NaN; honours yHint like the world sampler */
+  /** optional stacked "ribbon" (onRoad) surface: height or NaN; honours yHint like the world sampler
+   *  (highest surface ≤ yHint + 0.6, else the lowest within yHint + 1.5; with one ribbon: ≤ yHint + 1.5) */
   overlay: (x: number, z: number) => number = () => NaN;
   sample(x: number, z: number, out: GroundHit, yHint?: number): boolean {
     const o = this.overlay(x, z);

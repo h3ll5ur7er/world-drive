@@ -11,7 +11,13 @@ import { CarVisual } from './car';
 import { DEFAULT_CAR, DEFAULT_START } from './core/config';
 import { GeoFrame, headingDeg } from './core/geo';
 import { ParkingPractice, type ParkingKind } from './game/parking';
-import { makeGroundHit, type Settings, type TransmissionMode, type VehicleTelemetry } from './core/types';
+import {
+  makeGroundHit,
+  type GroundSampler,
+  type Settings,
+  type TransmissionMode,
+  type VehicleTelemetry,
+} from './core/types';
 import { InputManager } from './input';
 import { Navigator, type NavUi } from './nav';
 import { Pedestrians } from './pedestrians';
@@ -181,7 +187,17 @@ class Game {
       const car = new CarVisual(DEFAULT_CAR, { mirrors: settings.mirrors });
       car.setNight(env.isNight);
       scene.add(car.group);
-      const rig = new CameraRig(this.camera, world);
+      // The camera must stay on the car's level: under a bridge or inside a tunnel the "ground" for the
+      // camera is the surface the car is on, not the deck or hilltop above it.
+      const camHit = makeGroundHit();
+      const cameraGround: GroundSampler = {
+        sample: (x, z, out, yHint) => world.sample(x, z, out, yHint ?? vehicle.telemetry.position.y + 0.5),
+        heightAt: (x, z) => {
+          world.sample(x, z, camHit, vehicle.telemetry.position.y + 0.5);
+          return camHit.height;
+        },
+      };
+      const rig = new CameraRig(this.camera, cameraGround);
 
       const parking = new ParkingPractice({
         scene,

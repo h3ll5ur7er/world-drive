@@ -7,6 +7,7 @@ import type RAPIER from '@dimforge/rapier3d-compat';
 import { Surface } from '../core/types';
 import { DEFAULT_CAR } from '../core/config';
 import { FnGround, finiteState, H, initRapier, Sim, slopeNorth } from './testutil';
+import type { VehicleTuning } from './tuning';
 
 let R: typeof RAPIER;
 beforeAll(async () => {
@@ -1079,5 +1080,213 @@ describe('grip with keyboard inputs', () => {
     log('grass field at 40 km/h: heading after the turn, forward.z =', fz.toFixed(2), 'max roll/pitch rate', maxW.toFixed(2));
     expect(fz).toBeGreaterThan(0.5); // turned around (now heading south-ish)
     expect(maxW).toBeLessThan(1.5); // busy on rough grass, but no pogo / rollover tendency
+  });
+});
+
+// ───────────────────── imperfect ground, touch / stick steering, ESC (play-test 2) ─────────────────────
+
+/** side-slip angle at the rear axle (0 for a car following its wheels, whatever the radius) */
+function sideSlip(s: Sim): number {
+  const r = s.car.body.rotation(), v = s.car.body.linvel(), w = s.car.body.angvel(), c = s.car.body.worldCom();
+  const fx = -2 * (r.x * r.z + r.y * r.w), fz = -(1 - 2 * (r.x * r.x + r.y * r.y));
+  const rx = -fz, rz = fx;
+  const t = s.car.body.translation(), hb = DEFAULT_CAR.wheelbase / 2;
+  const px = t.x - fx * hb - c.x, pz = t.z - fz * hb - c.z; // rear axle midpoint relative to the CoM
+  const vpx = v.x + w.y * pz, vpz = v.z - w.y * px;
+  const vf = vpx * fx + vpz * fz, vl = vpx * rx + vpz * rz;
+  return Math.atan2(vl, Math.max(Math.abs(vf), 1));
+}
+
+/** coast north at `kmh` onto ground that changes at z < -15 */
+function strike(ground: FnGround, kmh: number) {
+  const s = new Sim(R, ground, { mode: 'automatic' });
+  s.input.brake = 1;
+  s.run(0.3);
+  s.input.brake = 0;
+  s.input.gearSelect = 0;
+  s.run(0.05);
+  const v = kmh / 3.6;
+  s.car.body.setLinvel({ x: 0, y: 0, z: -v }, true);
+  for (let i = 0; i < 4; i++) s.car.extra.wheelOmega[i] = v / DEFAULT_CAR.wheelRadius;
+  const car = s.car as unknown as { sGeo: Float64Array; travel: number };
+  let maxVy = 0, maxPitch = 0, maxAir = 0, minUp = 1;
+  const air = [0, 0, 0, 0];
+  runChecked(s, 40 / Math.max(v, 5), (ss) => {
+    maxVy = Math.max(maxVy, Math.abs(ss.car.body.linvel().y));
+    const q = ss.car.body.rotation();
+    maxPitch = Math.max(maxPitch, Math.abs(Math.asin(clampN(2 * (q.w * q.x - q.y * q.z)))));
+    minUp = Math.min(minUp, 1 - 2 * (q.x * q.x + q.z * q.z));
+    for (let i = 0; i < 4; i++) {
+      air[i] = ss.car.extra.wheelLoad[i] <= 0 && car.sGeo[i] < car.travel - 0.01 ? air[i] + H : 0;
+      maxAir = Math.max(maxAir, air[i]);
+    }
+  });
+  return { maxVy, pitchDeg: (maxPitch * 180) / Math.PI, maxAir, minUp, kmhEnd: s.speed() * 3.6, z: s.pos().z };
+}
+const clampN = (x: number) => Math.max(-1, Math.min(1, x));
+
+describe('imperfect ground never launches the car', () => {
+  test('10 cm vertical step at 50/80/120 km/h: small vertical speed, no airtime, no rotation kick', () => {
+    for (const kmh of [50, 80, 120]) {
+      const r = strike(new FnGround((_x, z) => (z < -15 ? 0.1 : 0)), kmh);
+      log(`10 cm step @${kmh}: body vy max ${r.maxVy.toFixed(2)} m/s, pitch ${r.pitchDeg.toFixed(1)}°, airtime ${r.maxAir.toFixed(3)} s, v end ${r.kmhEnd.toFixed(0)}`);
+      expect(r.maxVy).toBeLessThan(1);
+      expect(r.maxAir).toBeLessThan(0.1);
+      expect(r.pitchDeg).toBeLessThan(5);
+    }
+  });
+
+  test('30 cm step at 50 km/h: thump and speed loss, stays on its wheels; 1 m wall: stops, never flies', () => {
+    const a = strike(new FnGround((_x, z) => (z < -15 ? 0.3 : 0)), 50);
+    log(`30 cm step @50: vy ${a.maxVy.toFixed(2)}, pitch ${a.pitchDeg.toFixed(1)}°, min up.y ${a.minUp.toFixed(3)}, v end ${a.kmhEnd.toFixed(0)}`);
+    expect(a.maxVy).toBeLessThan(2.5);
+    expect(a.minUp).toBeGreaterThan(0.9);
+    expect(a.kmhEnd).toBeLessThan(45);
+    for (const kmh of [50, 80]) {
+      const w = strike(new FnGround((_x, z) => (z < -15 ? 1 : 0)), kmh);
+      log(`1 m wall @${kmh}: vy ${w.maxVy.toFixed(2)}, pitch ${w.pitchDeg.toFixed(1)}°, v end ${w.kmhEnd.toFixed(1)}, front at z ${(w.z - DEFAULT_CAR.length / 2).toFixed(2)}`);
+      expect(Math.abs(w.kmhEnd)).toBeLessThan(3);
+      expect(w.maxVy).toBeLessThan(0.5);
+      expect(w.pitchDeg).toBeLessThan(5);
+      expect(w.minUp).toBeGreaterThan(0.95);
+    }
+  });
+
+  test('a stacked ribbon 5 cm / 30 cm / 1 m above the road (pavement, deck) does not capture the wheels', () => {
+    for (const h of [0.05, 0.3, 1]) for (const kmh of [50, 80]) {
+      const g = new FnGround(() => 0);
+      g.overlay = (_x, z) => (z < -15 && z > -18 ? h : NaN);
+      const r = strike(g, kmh);
+      log(`ribbon +${h} m @${kmh}: vy ${r.maxVy.toFixed(2)}, pitch ${r.pitchDeg.toFixed(1)}°, v end ${r.kmhEnd.toFixed(0)}`);
+      expect(r.maxVy).toBeLessThan(h < 0.1 ? 0.6 : 0.2);
+      expect(r.kmhEnd).toBeGreaterThan(kmh * 0.9);
+    }
+  });
+});
+
+/** touch-style driving: digital pedals, analogue thumb stick (device 'stick'), automatic */
+function touchSim(kmh: number, tuning?: Partial<VehicleTuning>, device: 'stick' | 'wheel' = 'stick') {
+  const s = new Sim(R, flat(), { mode: 'automatic', tuning });
+  const v0 = kmh / 3.6;
+  s.run(0.3);
+  s.car.body.setLinvel({ x: 0, y: 0, z: -v0 }, true);
+  for (let i = 0; i < 4; i++) s.car.extra.wheelOmega[i] = v0 / DEFAULT_CAR.wheelRadius;
+  s.input.throttle = 0.01; // release the post-teleport hold
+  s.run(0.05);
+  s.input.steerAnalog = true;
+  s.input.steerDevice = device;
+  return s;
+}
+
+describe('touch / gamepad stick steering and stability control', () => {
+  test('full stick at 50 km/h is range-limited to what the tyres can do (stick path); a real wheel stays 1:1', () => {
+    const s = touchSim(50);
+    let maxSlipF = 0, maxBeta = 0, la = 0, n = 0;
+    runChecked(s, 4, (ss) => {
+      ss.input.steer = 1;
+      ss.input.throttle = ss.tel.speed * 3.6 < 49 ? 1 : 0;
+      maxSlipF = Math.max(maxSlipF, Math.abs(ss.tel.wheels[0].slipAngle), Math.abs(ss.tel.wheels[1].slipAngle));
+      maxBeta = Math.max(maxBeta, Math.abs(sideSlip(ss)));
+      if (ss.t > 2.5) {
+        la += ss.tel.accelLat;
+        n++;
+      }
+    });
+    log(`full stick @50: path ${s.car.extra.steerPath}, steer ${s.tel.steer.toFixed(2)} (limit ${s.car.extra.steerLimit.toFixed(2)}), lat ${(la / n).toFixed(2)} g, max front slip ${maxSlipF.toFixed(3)} rad, max side-slip ${(maxBeta * 57.3).toFixed(1)}°`);
+    expect(s.car.extra.steerPath).toBe('stick');
+    expect(s.tel.steer).toBeLessThan(0.4);
+    expect(maxSlipF).toBeLessThan(0.16);
+    expect(maxBeta).toBeLessThan(0.1);
+    expect(Math.abs(la / n)).toBeGreaterThan(0.7);
+    const w = touchSim(50, undefined, 'wheel');
+    w.input.steer = 0.5;
+    w.run(0.5);
+    expect(w.car.extra.steerPath).toBe('wheel');
+    expect(w.tel.steer).toBeCloseTo(0.5, 1);
+  });
+
+  test('ESC: a lift-off flick + brake at 100 km/h (1:1 wheel input) spins without ESC, stays controlled with it', () => {
+    const run = (esc: boolean) => {
+      const s = touchSim(100, { stabilityControl: esc }, 'wheel');
+      let maxBeta = 0, escSeen = false;
+      runChecked(s, 4, (ss) => {
+        ss.input.throttle = 0;
+        ss.input.steer = ss.t < 0.4 ? 0 : ss.t < 1.0 ? 0.25 : ss.t < 1.8 ? -0.25 : 0;
+        ss.input.brake = ss.t > 1.0 && ss.t < 2 ? 0.5 : 0;
+        maxBeta = Math.max(maxBeta, Math.abs(sideSlip(ss)));
+        if (ss.car.extra.escActive) escSeen = true;
+      });
+      return { maxBeta, escSeen, v: s.speed() * 3.6 };
+    };
+    const off = run(false), on = run(true);
+    log(`flick @100: max rear side-slip ESC off ${(off.maxBeta * 57.3).toFixed(1)}° (end ${off.v.toFixed(0)} km/h), ESC on ${(on.maxBeta * 57.3).toFixed(1)}° (end ${on.v.toFixed(0)} km/h, intervened ${on.escSeen})`);
+    expect(off.maxBeta).toBeGreaterThan(0.4); // spins
+    expect(on.escSeen).toBe(true);
+    expect(on.maxBeta).toBeLessThan(0.15);
+  });
+
+  test('deliberate full stick at 80 km/h: tight but controlled line, no spin; braking in the corner stays stable', () => {
+    const s = touchSim(80);
+    let maxBeta = 0, maxYaw = 0;
+    runChecked(s, 5, (ss) => {
+      ss.input.steer = 1;
+      ss.input.throttle = 0;
+      ss.input.brake = ss.t > 2 && ss.t < 3.5 ? 1 : 0; // digital brake mid-corner
+      maxBeta = Math.max(maxBeta, Math.abs(sideSlip(ss)));
+      maxYaw = Math.max(maxYaw, Math.abs(ss.car.body.angvel().y));
+    });
+    log(`full stick @80 + brake in the corner: max side-slip ${(maxBeta * 57.3).toFixed(1)}°, max yaw rate ${maxYaw.toFixed(2)} rad/s`);
+    expect(maxBeta).toBeLessThan(0.2); // at the limit under ABS braking, no spin
+    expect(maxYaw).toBeLessThan(1.2);
+  });
+
+  test('touch-style manoeuvres: lane change @50, junction @30, roundabout @33, emergency stop @80 while steering', () => {
+    // lane change: fast full deflections, release to centre
+    const lc = touchSim(50);
+    let b1 = 0, sk1 = 0;
+    runChecked(lc, 4, (ss) => {
+      ss.input.throttle = ss.tel.speed * 3.6 < 49 ? 1 : 0;
+      ss.input.steer = ss.t < 0.5 ? 0 : ss.t < 0.9 ? 1 : ss.t < 1.5 ? -1 : 0;
+      b1 = Math.max(b1, Math.abs(sideSlip(ss)));
+      for (const w of ss.tel.wheels) sk1 = Math.max(sk1, w.skid);
+    });
+    const lat = lc.pos().x;
+    // junction: full stick until 90° turned
+    const j = touchSim(30);
+    let b2 = 0, sk2 = 0, turned = 0;
+    runChecked(j, 5, (ss) => {
+      const r = ss.car.body.rotation();
+      turned = Math.atan2(-2 * (r.x * r.z + r.y * r.w), 1 - 2 * (r.x * r.x + r.y * r.y));
+      ss.input.steer = turned < Math.PI / 2 - 0.15 ? 1 : 0;
+      ss.input.throttle = ss.tel.speed * 3.6 < 29 ? 1 : 0;
+      b2 = Math.max(b2, Math.abs(sideSlip(ss)));
+      for (const w of ss.tel.wheels) sk2 = Math.max(sk2, w.skid);
+    });
+    // roundabout: 0.7 stick at 33 km/h for a full circle
+    const rb = touchSim(33);
+    let b3 = 0, sk3 = 0;
+    runChecked(rb, 10, (ss) => {
+      ss.input.steer = 0.7;
+      ss.input.throttle = ss.tel.speed * 3.6 < 32 ? 1 : 0;
+      b3 = Math.max(b3, Math.abs(sideSlip(ss)));
+      for (const w of ss.tel.wheels) sk3 = Math.max(sk3, w.skid);
+    });
+    // emergency stop from 80 while steering half
+    const es = touchSim(80);
+    const p0 = es.pos();
+    let b4 = 0;
+    runChecked(es, 6, (ss) => {
+      ss.input.throttle = 0;
+      ss.input.brake = 1;
+      ss.input.steer = 0.5;
+      b4 = Math.max(b4, Math.abs(sideSlip(ss)));
+      return ss.tel.speed < 0.05;
+    });
+    const stopDist = Math.hypot(es.pos().x - p0.x, es.pos().z - p0.z);
+    log(`lane change @50: max side-slip ${(b1 * 57.3).toFixed(1)}°, max skid ${sk1.toFixed(2)}, lateral move ${lat.toFixed(1)} m | junction @30: side-slip ${(b2 * 57.3).toFixed(1)}°, skid ${sk2.toFixed(2)} | roundabout @33: side-slip ${(b3 * 57.3).toFixed(1)}°, skid ${sk3.toFixed(2)} | emergency stop @80 steering: ${stopDist.toFixed(1)} m, side-slip ${(b4 * 57.3).toFixed(1)}°`);
+    for (const b of [b1, b2, b3, b4]) expect(b).toBeLessThan(0.1);
+    for (const sk of [sk1, sk2, sk3]) expect(sk).toBeLessThan(0.5);
+    expect(Math.abs(lat)).toBeGreaterThan(1);
+    expect(stopDist).toBeLessThan(36);
   });
 });

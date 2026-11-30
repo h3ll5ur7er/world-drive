@@ -233,6 +233,7 @@ export class Vehicle {
   private steerDevice: SteerDevice = 'keyboard';
   private readonly escBrake = new Float64Array(4);
   private escThr = 1;
+  private escRearRelease = 1;
   private assist = true;
   private engineT = 0;
   private engineLoadF = 0;
@@ -446,7 +447,7 @@ export class Vehicle {
     for (let i = 0; i < 4; i++) {
       const wx = x + rxh * this.mountX[i] - fx * this.mountZ[i];
       const wz = z + rzh * this.mountX[i] - fz * this.mountZ[i];
-      const ok = this.ground.sample(wx, wz, hit, y !== undefined ? y + 1 : undefined);
+      const ok = this.ground.sample(wx, wz, hit, y);
       let h = hit.height;
       if (!ok) okAll = false;
       if (y !== undefined && (!ok || Math.abs(h - y) > 1.5)) h = y;
@@ -1141,7 +1142,10 @@ export class Vehicle {
       // following its own surface instead of being launched onto it.
       const gKnown = this.gValid[i] === 1;
       const base = gKnown ? this.gY[i] : this.wheelYHint[i] - r;
-      const yHint = base + t.ribbonReach - 1.5;
+      // ground contract: sample() returns the highest surface at most 0.6 m above yHint
+      // (else the lowest within yHint + 1.5) → this hint admits surfaces up to
+      // base + ribbonReach; anything returned higher than base + stepReach is a wall
+      const yHint = base + t.ribbonReach - 0.6;
       if (!this.ground.sample(qx, qz, hit, yHint)) return false;
       let rejected = false;
       if (gKnown && hit.height > base + t.stepReach) {
@@ -1425,13 +1429,14 @@ export class Vehicle {
     const brk = this.autoHold ? Math.max(this.brkApplied, 0.35) : this.brkApplied;
     for (let i = 0; i < 4; i++) {
       const front = i < 2;
-      let tb = brk * (front ? t.brakeTorqueFront : t.brakeTorqueRear) + this.escBrake[i];
+      let tb = brk * (front ? t.brakeTorqueFront : t.brakeTorqueRear) * (front ? 1 : this.escRearRelease) + this.escBrake[i];
       if (t.absEnabled && tb > 0 && this.contact[i] && Math.abs(this.vxC[i]) > 1.5) {
         const vx = this.vxC[i];
         const kap = (this.omega[i] * r - vx) / Math.abs(vx);
-        if (kap * Math.sign(vx) < -0.14) this.absScale[i] = Math.max(0.25, this.absScale[i] - 7 * h);
+        if (kap * Math.sign(vx) < -0.12) this.absScale[i] = Math.max(0.25, this.absScale[i] - 7 * h);
         else this.absScale[i] = Math.min(1, this.absScale[i] + 2.5 * h);
-        const lim = 1.02 * this.muEff(i) * this.load[i] * r * this.absScale[i];
+        // combined slip: only brake as hard as the tyre can while keeping its cornering force
+        const lim = 1.02 * this.longGrip(i) * r * this.absScale[i];
         if (tb > lim) {
           tb = lim;
           absActive = true;
@@ -1674,6 +1679,7 @@ export class Vehicle {
     const t = this.tuning, sp = this.spec;
     for (let i = 0; i < 4; i++) this.escBrake[i] = 0;
     this.escThr = Math.min(1, this.escThr + 2 * h);
+    this.escRearRelease = 1;
     this.extra.escActive = false;
     if (!t.stabilityControl || this.hbApplied > 0.1) return;
     const vF = this.forwardSpeed();
@@ -1696,6 +1702,8 @@ export class Vehicle {
     const outerFront = sgn > 0 ? 0 : 1, innerRear = sgn > 0 ? 3 : 2;
     if (over > 0) {
       this.escBrake[outerFront] = Math.min(t.escMaxBrake, t.escGain * over) * fade;
+      // give the rear tyres their cornering force back: release rear brake pressure
+      this.escRearRelease = 1 - Math.min(0.8, 4 * over) * fade;
       this.escThr = Math.max(0.2, this.escThr - 6 * h);
       this.extra.escActive = true;
     } else if (under > 0 && Math.abs(rDes) > 0.05) {
@@ -1748,8 +1756,9 @@ export class Vehicle {
       const wy = this.py + this.ry * lx + this.uy * ly + this.by * lz;
       const wz = this.pz + this.rz * lx + this.uz * ly + this.bz * lz;
       if (upright && gMax > -1e8 && wy > gMax + 0.35) continue;
-      // admit only surfaces at or below the corner: stacked ribbons/decks above are
-      // ignored (terrain is always returned by the sampler and still detected as a wall)
+      // admit only surfaces below the corner: with hint = corner − 1.5 the sampler returns the
+      // highest surface ≤ corner − 0.9, else the lowest one up to the corner itself; decks
+      // above are ignored (terrain is always returned and still detected as a wall)
       if (!this.ground.sample(wx, wz, hit, wy - 1.5)) continue;
       const depth = hit.height - wy;
       if (depth <= 0) {
