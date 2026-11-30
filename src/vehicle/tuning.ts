@@ -54,6 +54,11 @@ export interface VehicleTuning {
   /** spring rates per wheel (N/m), front / rear */
   springFront: number;
   springRear: number;
+  /** spring force at full droop, as a fraction of the static corner load */
+  springPreloadFraction: number;
+  /** resulting preload forces (N) */
+  springPreloadFront: number;
+  springPreloadRear: number;
   /** damper coefficients (N s/m) */
   damperBumpFront: number;
   damperReboundFront: number;
@@ -174,9 +179,11 @@ export function makeTuning(spec: CarSpec, o: Partial<VehicleTuning> = {}): Vehic
   const droop = 0.12;
   const cornerF = (m * g * frontWeight) / 2;
   const cornerR = (m * g * (1 - frontWeight)) / 2;
-  // zero preload at full droop: spring compressed by `droop` at static load
-  const kF = cornerF / droop;
-  const kR = cornerR / droop;
+  // the spring is preloaded at full droop (so an unloaded wheel extends briskly) and
+  // reaches the static corner load after `droop` of compression
+  const pre = o.springPreloadFraction ?? 0.22;
+  const kF = (cornerF * (1 - pre)) / droop;
+  const kR = (cornerR * (1 - pre)) / droop;
   const crit = (k: number, mm: number) => 2 * Math.sqrt(k * mm);
   const mF = cornerF / g;
   const mR = cornerR / g;
@@ -196,12 +203,15 @@ export function makeTuning(spec: CarSpec, o: Partial<VehicleTuning> = {}): Vehic
     droopTravel: droop,
     springFront: kF,
     springRear: kR,
+    springPreloadFraction: pre,
+    springPreloadFront: pre * cornerF,
+    springPreloadRear: pre * cornerR,
     damperBumpFront: 0.45 * crit(kF, mF),
     damperReboundFront: 0.75 * crit(kF, mF),
     damperBumpRear: 0.45 * crit(kR, mR),
     damperReboundRear: 0.75 * crit(kR, mR),
-    arbFront: 0.9 * kF,
-    arbRear: 0.6 * kR,
+    arbFront: 0.7 * kF,
+    arbRear: 0.3 * kR,
     bumpStopZone: 0.05,
     bumpStopRate: 1.0e7,
     damperKnee: 0.2,

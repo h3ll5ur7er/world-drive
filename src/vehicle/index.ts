@@ -1177,6 +1177,7 @@ export class Vehicle {
       const sGeom = this.sGeo[i];
       const xGeom = T - sGeom; // suspension compression if the tyre were rigid
       const ks = front ? t.springFront : t.springRear;
+      const f0 = front ? t.springPreloadFront : t.springPreloadRear;
       const ka = front ? t.arbFront : t.arbRear;
       const xo = xPrev[i ^ 1];
       const x = xPrev[i];
@@ -1203,7 +1204,7 @@ export class Vehicle {
       for (let pass = 0; pass < 2; pass++) {
         const c = pass === 0 ? cb : cr;
         const ch = c / h;
-        const num = ch * x + ka * xo - fbs + kbs * x;
+        const num = ch * x + ka * xo - fbs + kbs * x - f0;
         const den = ch + ks + ka + kbs;
         xNew = (num + kt * xGeom + ct * (dxg + x)) / (den + kt + ct);
         N = kt * (xGeom - xNew) + ct * (dxg - (xNew - x));

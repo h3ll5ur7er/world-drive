@@ -54,6 +54,8 @@ export interface EdgeRules {
   crossings: number[];
   /** signalised mid-block pedestrian crossings on this edge */
   mid: MidSignal[];
+  /** pedestrian signal of each crossing (parallel to `crossings`; null = uncontrolled zebra) */
+  crossSig: (PedSignal | null)[];
 }
 
 /** A sign post with one or more faces stacked on it. */
@@ -320,7 +322,7 @@ export function buildRules(inp: BuildInput): RuleSet {
     if (!back) back = g;
     if (osm) edgesOsm++;
     else edgesGuess++;
-    R.edges.set(e.id, { fwd, back, osm, crossings: [], mid: [] });
+    R.edges.set(e.id, { fwd, back, osm, crossings: [], mid: [], crossSig: [] });
   }
   const limitOf = (e: GraphEdge, dir: 1 | -1) => {
     const r = R.edges.get(e.id);
@@ -688,6 +690,23 @@ export function buildRules(inp: BuildInput): RuleSet {
       r.crossings.push(m.s);
       r.crossings.sort((a, b) => a - b);
       crossKeyed.push({ e: m.e, s: m.s, kind: 'signals', junction: false });
+    }
+  }
+
+  // pedestrian signal per crossing
+  for (const [eid, r] of R.edges) {
+    if (!r.crossings.length) continue;
+    const e = graph.edges.get(eid)!;
+    for (const c of r.crossings) {
+      let ps: PedSignal | null = null;
+      for (const m of r.mid) if (Math.abs(m.s - c) < 6) ps = { ctrl: m.ctrl, phase: 0 };
+      if (!ps)
+        for (const n of [e.a, e.b]) {
+          const d = n === e.a ? c : e.length - c;
+          const p = d < 25 ? R.peds.get(key(n, eid)) : undefined;
+          if (p) ps = p;
+        }
+      r.crossSig.push(ps);
     }
   }
 

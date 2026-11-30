@@ -143,6 +143,7 @@ export class RoadNet {
     t.push(performance.now());
     for (const e of this.edges) this.processGeometry(e, opts);
     t.push(performance.now());
+    for (const e of this.edges) if (!e.chain) smoothProfile(e, 8);
     this.buildSegments();
     this.grid = this.segGrid();
     t.push(performance.now());
@@ -1080,3 +1081,60 @@ function reversePts(p: number[]): void {
 
 const EMPTY = new Float64Array(0);
 const EMPTY8 = new Uint8Array(0);
+
+/**
+ * Along-road low-pass of an at-grade profile: triangle kernel of half-width W (exact integral of
+ * the piecewise-linear profile, so it barely depends on where the samples are), with the end
+ * heights kept exact (the correction fades out over W) so junction nodes stay shared.
+ */
+function smoothProfile(e: Edge, W: number): void {
+  const n = e.n;
+  if (n < 3 || e.len < 2) return;
+  const s = e.s, h = e.h;
+  // cumulative integrals for ∫h ds and ∫s·h ds on each segment (linear h)
+  const I0 = new Float64Array(n), I1 = new Float64Array(n);
+  for (let i = 1; i < n; i++) {
+    const a = s[i - 1], b = s[i], ha = h[i - 1], hb = h[i];
+    const L = b - a;
+    I0[i] = I0[i - 1] + (L * (ha + hb)) / 2;
+    // ∫ s·h ds over [a,b] with h linear
+    I1[i] = I1[i - 1] + (L / 6) * (a * (2 * ha + hb) + b * (ha + 2 * hb));
+  }
+  // F0(x) = ∫_0^x h, F1(x) = ∫_0^x s·h  (piecewise exact)
+  let seg = 0;
+  const locate = (x: number) => {
+    if (x <= 0) return 0;
+    if (x >= e.len) return n - 2;
+    while (seg > 0 && s[seg] > x) seg--;
+    while (seg < n - 2 && s[seg + 1] < x) seg++;
+    return seg;
+  };
+  const F = (x: number, out: number[]) => {
+    x = x < 0 ? 0 : x > e.len ? e.len : x;
+    const i = locate(x);
+    const a = s[i], L = s[i + 1] - a, ha = h[i];
+    const t = L > 0 ? (x - a) / L : 0;
+    const hx = ha + (h[i + 1] - ha) * t;
+    const d = x - a;
+    out[0] = I0[i] + (d * (ha + hx)) / 2;
+    out[1] = I1[i] + (d / 6) * (a * (2 * ha + hx) + x * (ha + 2 * hx));
+  };
+  const A = [0, 0], B = [0, 0], C = [0, 0];
+  const out = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const c = s[i];
+    const lo = Math.max(0, c - W), hi = Math.min(e.len, c + W);
+    F(lo, A); F(c, B); F(hi, C);
+    // weights w(s) = 1 - |s - c|/W on [lo, hi]
+    const left = (B[0] - A[0]) * (1 - c / W) + (B[1] - A[1]) / W; // ∫ (1 - (c - s)/W) h
+    const right = (C[0] - B[0]) * (1 + c / W) - (C[1] - B[1]) / W; // ∫ (1 - (s - c)/W) h
+    const wl = (c - lo) - ((c - lo) * (c - lo)) / (2 * W);
+    const wr = (hi - c) - ((hi - c) * (hi - c)) / (2 * W);
+    out[i] = wl + wr > 1e-9 ? (left + right) / (wl + wr) : h[i];
+  }
+  const d0 = h[0] - out[0], d1 = h[n - 1] - out[n - 1];
+  for (let i = 0; i < n; i++) {
+    const a = Math.max(0, 1 - s[i] / W), b = Math.max(0, 1 - (e.len - s[i]) / W);
+    h[i] = out[i] + d0 * a * a * (3 - 2 * a) + d1 * b * b * (3 - 2 * b);
+  }
+}

@@ -1,15 +1,15 @@
 import { test } from 'vitest';
 import { FnGround, initRapier, Sim } from './testutil';
 const edge = (x: number) => { const a = Math.abs(x); return a < 3.5 ? 0 : a > 3.6 ? -0.16 : -1.6 * (a - 3.5); };
-function drop(R: any, tuning?: any) {
+function drop(R: any, tuning?: any, hgt = 0.3, pitch = 0) {
   const s = new Sim(R, new FnGround(() => 0), { mode: 'automatic', tuning });
   s.input.brake = 1; s.run(1);
   const t0 = s.car.body.translation(); const rest = t0.y;
-  s.car.body.setTranslation({ x: t0.x, y: t0.y + 0.3, z: t0.z }, true); s.car.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
+  if (pitch) { s.car.body.setAngvel({ x: pitch, y: 0, z: 0 }, true); } else { s.car.body.setTranslation({ x: t0.x, y: t0.y + hgt, z: t0.z }, true); s.car.body.setLinvel({ x: 0, y: 0, z: 0 }, true); }
   const ys: number[] = [];
-  s.run(4, (ss) => { ys.push(ss.pos().y - rest); });
+  s.run(4, (ss) => { ys.push(pitch ? ss.car.body.rotation().x : ss.pos().y - rest); });
   let cross = 0, sign = 0, maxUp = 0, minD = 0, landed = false;
-  for (let i = 0; i < ys.length; i++) { const y = ys[i]; if (y < 0) landed = true; if (landed) maxUp = Math.max(maxUp, y); minD = Math.min(minD, y); const sg = y > 0.003 ? 1 : y < -0.003 ? -1 : 0; if (sg && sg !== sign) { if (sign) cross++; sign = sg; } }
+  for (let i = 0; i < ys.length; i++) { const y = ys[i]; if (y < 0) landed = true; if (landed) maxUp = Math.max(maxUp, y); minD = Math.min(minD, y); const sg = y > 0.001 ? 1 : y < -0.001 ? -1 : 0; if (sg && sg !== sign) { if (sign) cross++; sign = sg; } }
   let settle = ys.length; while (settle > 0 && Math.abs(ys[settle - 1]) < 0.005) settle--;
   return { crossings: cross, reboundAboveRest: +maxUp.toFixed(3), maxCompress: +minD.toFixed(3), settleS: +(settle / 120).toFixed(2) };
 }
@@ -61,6 +61,7 @@ test('explore', async () => {
     const tu = variant(o);
     let worstAir = 0, worstRms = 0, worstMax = 0; const rows: string[] = [];
     for (const up of [false, true]) for (const ang of [20, 45, 90]) for (const kmh of [30, 50]) { const c = cross(R, ang, kmh, up, tu); worstAir = Math.max(worstAir, c.maxAir); worstRms = Math.max(worstRms, c.rmsAyG); worstMax = Math.max(worstMax, c.maxAyG); rows.push(`${up ? 'U' : 'D'}${ang}/${kmh}:${c.maxAir}`); }
+    console.log('small', JSON.stringify(drop(R, tu, 0.04)), 'pitch', JSON.stringify(drop(R, tu, 0, 0.4)));
     console.log('V', JSON.stringify(o), 'drop', JSON.stringify(drop(R, tu)), 'air', worstAir, 'rms', worstRms, 'max', worstMax, rows.join(' '));
   }
 });

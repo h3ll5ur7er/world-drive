@@ -486,7 +486,7 @@ class Game {
       if (steps === MAX_SUBSTEPS) this.acc = 0;
       s.vehicle.updateTelemetry(this.acc / PHYSICS_DT);
       this.watchdogs(s, dt);
-      s.parking.update(tel, dt);
+      guard('parking', () => s.parking.update(tel, dt));
       // publish the player to the other road users, then let them move
       const pl = s.player;
       pl.x = tel.position.x;
@@ -496,7 +496,7 @@ class Game {
       pl.vz = tel.velocity.z;
       FWD.set(0, 0, -1).applyQuaternion(tel.quaternion);
       pl.heading = Math.atan2(FWD.x, -FWD.z);
-      s.nav.update(tel, dt);
+      guard('navigation', () => s.nav.update(tel, dt));
     }
 
     s.car.update(tel, paused ? 0 : dt);
@@ -504,9 +504,10 @@ class Game {
     s.car.setInteriorView(s.rig.interior);
     // after the camera moved, so "out of sight" spawn checks use this frame's view
     if (!paused) {
-      s.signs.update(tel, dt, this.camera);
-      s.traffic.update(tel, dt, this.camera);
-      s.pedestrians.update(tel, dt, this.camera);
+      // each of these is optional to the drive itself: a failure in one must not stop the others or the frame
+      guard('signs', () => s.signs.update(tel, dt, this.camera));
+      guard('traffic', () => s.traffic.update(tel, dt, this.camera));
+      guard('pedestrians', () => s.pedestrians.update(tel, dt, this.camera));
     }
 
     this.focus.copy(tel.position);
@@ -606,6 +607,19 @@ class Game {
 }
 
 const FWD = new THREE.Vector3();
+
+const failed = new Set<string>();
+/** Run an optional subsystem; log its first failure instead of letting it break the frame. */
+function guard(name: string, fn: () => void): void {
+  try {
+    fn();
+  } catch (err) {
+    if (!failed.has(name)) {
+      failed.add(name);
+      console.error(`[${name}] update failed`, err);
+    }
+  }
+}
 const SPAWN_HIT = makeGroundHit();
 
 

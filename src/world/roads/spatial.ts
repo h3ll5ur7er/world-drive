@@ -136,6 +136,23 @@ export class RoadQueries {
           for (let j = i; j >= 0 && e.s[i] - e.s[j] <= chord; j--) if (sl > slack[j]) slack[j] = sl;
           for (let j = i + 1; j < n && e.s[j] - e.s[i] <= chord; j++) if (sl > slack[j]) slack[j] = sl;
         }
+      // bends on grades: the along-road position of points in a terrain triangle is not linear in
+      // their position when the road turns, so the extended plane misses by ≈ |g|·chord²/(8·R)
+      // (doubled for the inside of the bend)
+      if (kind !== 2)
+        for (let i = 1; i < n - 1; i++) {
+          const l0 = e.s[i] - e.s[i - 1], l1 = e.s[i + 1] - e.s[i];
+          if (l0 < 1e-6 || l1 < 1e-6) continue;
+          const ax = (e.x[i] - e.x[i - 1]) / l0, az = (e.z[i] - e.z[i - 1]) / l0;
+          const bx = (e.x[i + 1] - e.x[i]) / l1, bz = (e.z[i + 1] - e.z[i]) / l1;
+          const ang = Math.acos(Math.max(-1, Math.min(1, ax * bx + az * bz)));
+          if (ang < 1e-3) continue;
+          const g = Math.max(Math.abs(hb[i] - hb[i - 1]) / l0, Math.abs(hb[i + 1] - hb[i]) / l1);
+          const Rh = Math.max(e.style.hw + 1, (l0 + l1) / 2 / ang);
+          const sl = Math.min(0.6, (g * chord * chord) / (8 * Rh));
+          for (let j = i; j >= 0 && e.s[i] - e.s[j] <= chord; j--) if (sl > slack[j]) slack[j] = sl;
+          for (let j = i + 1; j < n && e.s[j] - e.s[i] <= chord; j++) if (sl > slack[j]) slack[j] = sl;
+        }
       for (let i = 0; i < n - 1; i++) {
         const k = e.seg0 + i;
         const o = k * DP;
@@ -365,7 +382,7 @@ export class RoadQueries {
       let Tn = T0 + dTdt * t;
       if (tp < 0 && (ext === 1 || ext === 3)) Tn += P[o + 12] * Math.max(tp, -hw - cell * 1.5);
       else if (tp > L && ext >= 2) Tn += P[o + 13] * Math.min(tp - L, hw + cell * 1.5);
-      const steep = dTdt > 0.12 || dTdt < -0.12;
+      const steep = false; // (bend + sag slack in the packed targets make the plain cap safe)
       const ei = this.dEdgeOf[k];
       const d = Math.sqrt(d2) - hw;
       const sa = P[o + 9] + t;
