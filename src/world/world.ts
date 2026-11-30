@@ -10,6 +10,7 @@ import type RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
 import { SOURCES } from '../core/config';
 import { CHUNK_ZOOM, GeoFrame } from '../core/geo';
+import { isLeftHandTraffic } from '../core/traffic';
 import {
   Surface,
   makeGroundHit,
@@ -64,6 +65,8 @@ export class World implements GroundSampler {
   readonly vector: VectorTileSource;
   readonly terrain: Terrain;
   readonly group = new THREE.Group();
+  /** traffic drives on the left around the frame origin */
+  readonly leftHandTraffic: boolean;
 
   private scene: THREE.Scene;
   private rapier: typeof RAPIER;
@@ -92,6 +95,7 @@ export class World implements GroundSampler {
     this.rapier = o.rapier;
     this.physics = o.physics;
     this.settings = o.settings;
+    this.leftHandTraffic = isLeftHandTraffic(o.frame.lat0, o.frame.lon0);
     this.elevation = new ElevationSource(o.frame, SOURCES.elevation.maxZoom);
     this.vector = new VectorTileSource(o.frame, CHUNK_ZOOM);
     this.terrain = new Terrain({
@@ -337,7 +341,11 @@ export class World implements GroundSampler {
       const quality = this.settings.quality;
       const cell = this.tileSize / TERRAIN_RES[quality];
 
-      const roads = buildRoadChunk(vc, this.elevation, { terrainCellSize: cell, quality });
+      const roads = buildRoadChunk(vc, this.elevation, {
+        terrainCellSize: cell,
+        quality,
+        leftHandTraffic: this.leftHandTraffic,
+      });
       await nextFrame();
       const water = buildWater(vc, this.elevation, { quality });
       await nextFrame();

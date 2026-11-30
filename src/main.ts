@@ -10,6 +10,7 @@ import { CameraRig } from './camera';
 import { CarVisual } from './car';
 import { DEFAULT_CAR, DEFAULT_START } from './core/config';
 import { GeoFrame, headingDeg } from './core/geo';
+import { ParkingPractice } from './game/parking';
 import type { Settings, TransmissionMode } from './core/types';
 import { InputManager } from './input';
 import { UI, loadSettings, saveSettings, type HudFrame, type Place } from './ui';
@@ -34,6 +35,7 @@ interface Session {
   vehicle: Vehicle;
   car: CarVisual;
   rig: CameraRig;
+  parking: ParkingPractice;
   ready: boolean;
 }
 
@@ -94,6 +96,12 @@ class Game {
     });
 
     window.addEventListener('resize', () => this.resize());
+    window.addEventListener('keydown', (e) => {
+      if (e.code !== 'KeyK' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+      this.toggleParking();
+    });
     window.addEventListener('keydown', () => void this.audio.unlock(), { once: true });
     window.addEventListener('pointerdown', () => void this.audio.unlock(), { once: true });
     document.addEventListener('visibilitychange', () => {
@@ -121,6 +129,7 @@ class Game {
     const s = this.session;
     if (!s) return;
     this.session = null;
+    s.parking.dispose();
     s.vehicle.dispose();
     s.car.dispose();
     s.world.dispose();
@@ -154,7 +163,17 @@ class Game {
       scene.add(car.group);
       const rig = new CameraRig(this.camera, world);
 
-      const session: Session = { frame, scene, physics, world, env, vehicle, car, rig, ready: false };
+      const parking = new ParkingPractice({
+        scene,
+        rapier: RAPIER,
+        physics,
+        spec: DEFAULT_CAR,
+        sample: (x, z, out, yHint) => world.sample(x, z, out, yHint),
+        nearestRoad: (x, z, maxDist, streetsOnly) => world.nearestRoad(x, z, maxDist, streetsOnly),
+        leftHandTraffic: world.leftHandTraffic,
+        toast: (text, ms, kind) => this.ui.toast(text, ms, kind),
+      });
+      const session: Session = { frame, scene, physics, world, env, vehicle, car, rig, parking, ready: false };
       this.session = session;
 
       await world.loadInitial(0, 0, (f, label) => this.ui.showLoading(f, label));
@@ -292,6 +311,17 @@ class Game {
     }
   }
 
+  private toggleParking(): void {
+    const s = this.session;
+    if (!s || !s.ready || this.ui.paused) return;
+    if (s.parking.active) {
+      s.parking.stop();
+      this.ui.toast('Parking practice ended', 2000);
+    } else if (!s.parking.start(s.vehicle.telemetry)) {
+      this.ui.toast('No suitable street for parking practice here — drive onto a straight street and press K', 4500, 'warn');
+    }
+  }
+
   private setHint(text: string, ms: number): void {
     this.hint = text;
     this.hintUntil = performance.now() + ms;
@@ -336,6 +366,7 @@ class Game {
       if (steps === MAX_SUBSTEPS) this.acc = 0;
       s.vehicle.updateTelemetry(this.acc / PHYSICS_DT);
       this.watchdogs(s, dt);
+      s.parking.update(tel, dt);
     }
 
     s.car.update(tel, paused ? 0 : dt);
@@ -431,7 +462,7 @@ class Game {
     f.roadName = this.roadName;
     f.placeName = this.placeName;
     f.fps = this.fps;
-    f.hint = now < this.hintUntil ? this.hint : '';
+    f.hint = now < this.hintUntil ? this.hint : s.parking.hint;
     this.ui.update(f, dt);
   }
 }

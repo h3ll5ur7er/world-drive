@@ -69,6 +69,8 @@ class RoadChunkImpl implements RoadChunk {
   readonly net: RoadNet;
   readonly queries: RoadQueries;
   private readonly classOf: RoadClass[];
+  /** set by buildRoadChunk: spawn points use the left lane */
+  leftHandTraffic = false;
 
   constructor(group: THREE.Group, net: RoadNet, q: RoadQueries, stats: RoadBuildStats, classOf: RoadClass[]) {
     this.group = group;
@@ -98,12 +100,17 @@ class RoadChunkImpl implements RoadChunk {
     // right of travel direction: (-fz, fx)
     const hw = e.style.hw;
     const off = e.oneway ? (hw > 3.6 ? hw - 1.8 : 0) : Math.min(hw / 2, 1.9);
-    const sx = cx - fz * off, sz = cz + fx * off;
+    // Left-hand traffic: on a two-way road the lane right of the point order is the correct lane
+    // when travelling against the point order; on a one-way road keep the direction, mirror the lane.
+    const lht = this.leftHandTraffic;
+    const side = lht && e.oneway ? -1 : 1;
+    const sx = cx - fz * off * side, sz = cz + fx * off * side;
+    const flip = lht && !e.oneway;
     return {
       x: sx,
       y: net.heightOnSeg(k, sx, sz),
       z: sz,
-      heading: Math.atan2(fx, -fz),
+      heading: flip ? Math.atan2(-fx, fz) : Math.atan2(fx, -fz),
       cls: this.classOf[e.id],
       name: e.name,
       dist: r.d,
@@ -122,7 +129,7 @@ class RoadChunkImpl implements RoadChunk {
 export function buildRoadChunk(
   vc: VectorChunk,
   elevation: ElevationSource,
-  opts: { terrainCellSize: number; quality: Quality },
+  opts: { terrainCellSize: number; quality: Quality; leftHandTraffic?: boolean },
 ): RoadChunk {
   const t0 = performance.now();
   const b = vc.bounds;
@@ -154,7 +161,9 @@ export function buildRoadChunk(
     vertices: stats.vertices,
     triangles: stats.triangles,
   };
-  return new RoadChunkImpl(group, net, q, st, classOf);
+  const rc = new RoadChunkImpl(group, net, q, st, classOf);
+  rc.leftHandTraffic = opts.leftHandTraffic === true;
+  return rc;
 }
 
 function edgeClass(styleKey: string): RoadClass {
