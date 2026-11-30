@@ -27,6 +27,7 @@ import { VectorTileSource } from '../data/vectorTiles';
 import { WorldGraph } from './graph';
 import { buildRoadChunk, type RoadChunk, type RoadSpawn } from './roads';
 import { buildScenery, buildWater, type SceneryChunk, type WaterChunk } from './scenery';
+import { SurfaceMask } from './surfaceMask';
 import { Terrain, type TerrainChunk } from './terrain';
 
 interface Chunk {
@@ -37,6 +38,7 @@ interface Chunk {
   roads: RoadChunk;
   water: WaterChunk;
   terrain: TerrainChunk;
+  surfaces: SurfaceMask;
   scenery: SceneryChunk | null;
   collider: RAPIER.Collider | null;
   group: THREE.Group;
@@ -163,7 +165,7 @@ export class World implements GroundSampler {
     if (c.roads.sample(x, z, out, yHint)) return true;
     c.terrain.sample(x, z, out);
     out.onRoad = false;
-    out.surface = c.water.levelAt(x, z) > out.height ? Surface.Water : Surface.Grass;
+    out.surface = c.water.levelAt(x, z) > out.height ? Surface.Water : c.surfaces.at(x, z);
     return true;
   }
 
@@ -364,7 +366,8 @@ export class World implements GroundSampler {
       group.add(roads.group, water.group);
       this.group.add(group);
 
-      const chunk: Chunk = { tx, ty, key, vc, roads, water, terrain, scenery: null, collider: null, group };
+      const surfaces = new SurfaceMask(vc);
+      const chunk: Chunk = { tx, ty, key, vc, roads, water, terrain, surfaces, scenery: null, collider: null, group };
       // Roads + terrain are enough to drive on: publish the chunk now, decorate it afterwards.
       this.chunks.set(key, chunk);
       this.lastChunk = null;

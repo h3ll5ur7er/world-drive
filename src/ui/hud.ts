@@ -92,6 +92,12 @@ export class Hud {
   private headTxt: Text;
 
   private inputsEl: HTMLElement;
+  // speed-limit roundel
+  private limitEl: HTMLElement;
+  private limitNum: Text;
+  private limitShown = -1;
+  private over: Flag;
+  private overNum: Flag;
   private fpsAcc = 0;
   private fpsT = 0;
 
@@ -115,6 +121,11 @@ export class Hud {
     this.gearN = new Flag(gearBox, 'is-n');
 
     const dialSpeed = h('div', { class: 'wd-dial' }, this.speedo.canvas, h('div', { class: 'wd-dial-c' }, speedNum, speedUnit));
+    this.overNum = new Flag(dialSpeed, 'is-over');
+    const limNum = h('span', { class: 'wd-limit-n' });
+    this.limitNum = new Text(limNum);
+    this.limitEl = h('div', { class: 'wd-limit', role: 'img', 'aria-label': 'Speed limit unknown' }, limNum);
+    this.over = new Flag(this.limitEl, 'is-over');
     const dialRpm = h('div', { class: 'wd-dial' }, this.tacho.canvas, h('div', { class: 'wd-dial-c' }, gearBox));
     this.redline = new Flag(dialRpm, 'is-red');
 
@@ -166,7 +177,7 @@ export class Hud {
       'div',
       { class: 'wd-cluster' },
       h('div', { class: 'wd-tt-row' }, arrowL, h('span', { class: 'wd-tt-mid' }, tLights, tBrake, tHand, tEngine, tStall), arrowR),
-      h('div', { class: 'wd-dials' }, dialSpeed, dialRpm),
+      h('div', { class: 'wd-dials' }, h('div', { class: 'wd-limit-slot' }, this.limitEl), dialSpeed, dialRpm),
     );
 
     // ── compass tape
@@ -250,6 +261,25 @@ export class Hud {
     const spd = Math.abs(t.speed) * k;
     this.speedo.set(spd);
     this.speedTxt.set(Math.round(spd < 0.6 ? 0 : spd));
+
+    // speed limit (posted value in the user's units, rounded to 5)
+    const lim = f.speedLimit && f.speedLimit > 0 ? Math.round((f.speedLimit * k) / 5) * 5 : 0;
+    if (lim !== this.limitShown) {
+      const prev = this.limitShown;
+      this.limitShown = lim;
+      this.limitEl.classList.toggle('is-on', lim > 0);
+      if (lim > 0) {
+        this.limitNum.set(LIMITS[Math.min(LIMITS.length - 1, lim / 5)]);
+        this.limitNum.el.classList.toggle('is-3', lim >= 100);
+        this.limitEl.setAttribute('aria-label', `Speed limit ${lim} ${this.units === 'mph' ? 'mph' : 'km/h'}`);
+        // pop when the limit changes (not on the very first value)
+        if (prev > 0 && typeof this.limitEl.animate === 'function')
+          this.limitEl.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.28)' }, { transform: 'scale(1)' }], { duration: 420, easing: 'cubic-bezier(.3,1.6,.5,1)' });
+      }
+    }
+    const over = lim > 0 && !!f.speeding;
+    this.over.set(over);
+    this.overNum.set(over);
 
     // rpm
     this.tacho.set(t.engineRunning || t.rpm > 1 ? t.rpm : 0);
@@ -342,5 +372,7 @@ export class Hud {
 const CARD = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
 const HEADINGS: string[] = [];
 for (let i = 0; i < 360; i++) HEADINGS.push(`${CARD[Math.round(i / 45) % 8]} ${String(i).padStart(3, '0')}°`);
+const LIMITS: string[] = [];
+for (let i = 0; i <= 60; i++) LIMITS.push(String(i * 5));
 const FPS: string[] = [];
 for (let i = 0; i <= 240; i++) FPS.push(`${i} fps`);

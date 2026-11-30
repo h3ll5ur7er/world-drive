@@ -359,15 +359,55 @@ export class UI {
   }
 
   toast(text: string, ms = 2600, kind: 'info' | 'warn' = 'info'): void {
-    const el = h('div', { class: `wd-toast is-${kind}`, role: kind === 'warn' ? 'alert' : 'status', text });
+    // the same message again while it is still visible: refresh it (with a ×n counter) instead of stacking duplicates
+    for (const t of this.toastList) {
+      if (t.text === text && t.kind === kind && !t.out) {
+        t.count++;
+        t.countEl.textContent = `×${t.count}`;
+        t.countEl.hidden = false;
+        t.el.classList.remove('is-bump');
+        void t.el.offsetWidth;
+        t.el.classList.add('is-bump');
+        this.scheduleToast(t, ms);
+        return;
+      }
+    }
+    const countEl = h('span', { class: 'wd-toast-n', hidden: true });
+    const el = h(
+      'div',
+      { class: `wd-toast is-${kind}`, role: kind === 'warn' ? 'alert' : 'status' },
+      kind === 'warn' ? h('span', { class: 'wd-toast-ico', 'aria-hidden': 'true', text: '!' }) : null,
+      h('span', { class: 'wd-toast-t', text }),
+      countEl,
+    );
+    const t = { el, text, kind, count: 1, countEl, timer: 0, out: false };
+    this.toastList.push(t);
     this.toastsEl.append(el);
-    while (this.toastsEl.children.length > 4) this.toastsEl.firstElementChild?.remove();
+    // at most 3 on screen: the oldest goes first
+    while (this.toastList.length > 3) this.dropToast(this.toastList[0], true);
     requestAnimationFrame(() => el.classList.add('is-in'));
-    window.setTimeout(() => {
-      el.classList.remove('is-in');
-      el.classList.add('is-out');
-      window.setTimeout(() => el.remove(), 350);
-    }, ms);
+    this.scheduleToast(t, ms);
+  }
+
+  private toastList: { el: HTMLElement; text: string; kind: string; count: number; countEl: HTMLElement; timer: number; out: boolean }[] = [];
+
+  private scheduleToast(t: UI['toastList'][number], ms: number): void {
+    clearTimeout(t.timer);
+    t.timer = window.setTimeout(() => this.dropToast(t, false), ms);
+  }
+
+  private dropToast(t: UI['toastList'][number], now: boolean): void {
+    clearTimeout(t.timer);
+    const i = this.toastList.indexOf(t);
+    if (i >= 0) this.toastList.splice(i, 1);
+    t.out = true;
+    if (now) {
+      t.el.remove();
+      return;
+    }
+    t.el.classList.remove('is-in');
+    t.el.classList.add('is-out');
+    window.setTimeout(() => t.el.remove(), 350);
   }
 
   setAttribution(html: string): void {

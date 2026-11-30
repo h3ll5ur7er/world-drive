@@ -2384,6 +2384,107 @@
   }
 }
 
+/* ══════════════════════ SPEED LIMIT ══════════════════════ */
+.wd-limit-slot {
+  flex: none;
+  width: calc(var(--dial) * 0.34);
+  align-self: flex-start;
+  margin-top: calc(var(--dial) * 0.02);
+}
+.wd-limit {
+  --ls: calc(var(--dial) * 0.34);
+  display: grid;
+  place-items: center;
+  width: var(--ls);
+  height: var(--ls);
+  border-radius: 50%;
+  background: #fff;
+  border: calc(var(--ls) * 0.13) solid #d7261e;
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.9), 0 4px 12px rgba(0, 0, 0, 0.45);
+  color: #111;
+  text-shadow: none;
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity 0.25s, visibility 0.25s;
+}
+.wd-limit.is-on {
+  visibility: visible;
+  opacity: 1;
+}
+.wd-limit-n {
+  font: 800 calc(var(--ls) * 0.4) / 1 var(--font);
+  letter-spacing: -0.04em;
+  font-variant-numeric: tabular-nums;
+}
+.wd-limit-n.is-3 {
+  font-size: calc(var(--ls) * 0.32);
+}
+.wd-limit.is-over {
+  animation: wd-limit-pulse 0.9s ease-in-out infinite;
+}
+@keyframes wd-limit-pulse {
+  50% {
+    box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.9), 0 0 0 calc(var(--ls) * 0.12) rgba(255, 122, 26, 0.55), 0 0 18px rgba(255, 122, 26, 0.75);
+  }
+}
+.wd-dial.is-over .wd-speed-num {
+  color: #ff8a3d;
+  transition: color 0.2s;
+}
+.wd-dial.is-over .wd-speed-unit {
+  color: #ffb27a;
+}
+@media (max-width: 640px), (max-height: 500px) and (min-width: 641px) {
+  .wd-dials .wd-limit-slot {
+    margin-right: -2px;
+  }
+}
+
+/* ══════════════════════ TOASTS (stacking + warn style) ══════════════════════ */
+.wd-toasts {
+  max-width: min(520px, calc(100vw - 32px));
+}
+.wd-toast {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  max-width: 100%;
+  text-align: left;
+}
+.wd-toast.is-warn {
+  padding-left: 10px;
+  border-color: rgba(255, 122, 26, 0.75);
+  background: linear-gradient(90deg, rgba(120, 38, 8, 0.92), rgba(28, 16, 12, 0.92) 60%);
+  color: #ffe2c2;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4), inset 3px 0 0 #ff7a1a;
+}
+.wd-toast-ico {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #ff7a1a;
+  color: #1a0b00;
+  font: 900 13px/1 var(--font);
+}
+.wd-toast-n {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  font-size: 11.5px;
+}
+.wd-toast.is-bump {
+  animation: wd-toast-bump 0.3s ease-out;
+}
+@keyframes wd-toast-bump {
+  40% {
+    transform: scale(1.05);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .wd-root *,
   .wd-root *::before,
