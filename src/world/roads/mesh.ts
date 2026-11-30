@@ -16,7 +16,8 @@ import * as THREE from 'three';
 import type { Quality } from '../../core/types';
 import { Surface } from '../../core/types';
 import { CONCRETE_COLOR, deckThickness, RAIL_COLOR, RAILING_COLOR } from './classes';
-import { N_LAYERS, roadLayerMaterials, structureMaterial } from './material';
+import { N_LAYERS, roadLayerMaterials, structureMaterial, tunnelLightMaterial, tunnelMaterial } from './material';
+import { TUBE_H } from './spatial';
 import type { Edge, RoadNet } from './network';
 import type { FillTris, RoadQueries } from './spatial';
 
@@ -264,6 +265,9 @@ export function buildMeshes(
   for (let l = 0; l < N_LAYERS; l++) layers.push(new MB(ox, oz, true, est[l]));
   const L0 = layers[0];
   const st = new MB(ox, oz, false, 4096);
+  const tb = new MB(ox, oz, false, 1024); // tunnel tubes + portals
+  const tl = new MB(ox, oz, false, 256); // tunnel lights
+  const white = new THREE.Color(1, 1, 1);
   const concrete = srgb(CONCRETE_COLOR);
   const railCol = srgb(RAIL_COLOR);
   const railingCol = srgb(RAILING_COLOR);
@@ -439,6 +443,7 @@ export function buildMeshes(
         }
       }
     }
+    if (e.chain === 'tunnel') tube(e, rows);
     if (tunnelSegs.length) overTrench(e, rows);
     if (s.kind === 'rail') rails(rows);
   }
@@ -460,6 +465,73 @@ export function buildMeshes(
       if (!over) continue;
       const th = 0.7;
       loft(st, [a, c], [[-s.hw, 0, -s.hw, -th, -1, 0], [-s.hw, -th, s.hw, -th, 0, -1], [s.hw, -th, s.hw, 0, 1, 0]], concrete);
+    }
+  }
+
+  /**
+   * Covered tunnel: concrete tube (walls + flat roof, ~5 m clear, carriageway + 1 m each side),
+   * kerb strips, a row of ceiling lights, portal frames at the ends and — where the lid ends near a
+   * portal — a portal wall closing the cutting above / beside the tube.
+   */
+  function tube(e: Edge, rows: Row[]) {
+    const W = e.style.hw + 1, T = 0.4, CH = TUBE_H - T;
+    loft(tb, rows, [
+      [-W, 0, -e.style.hw, 0, 0, 1],
+      [e.style.hw, 0, W, 0, 0, 1],
+      [-W, 0, -W, CH, 1, 0],
+      [-W, CH, W, CH, 0, -1],
+      [W, CH, W, 0, -1, 0],
+      [W + T, 0, W + T, CH + T, 1, 0],
+      [W + T, CH + T, -W - T, CH + T, 0, 1],
+      [-W - T, CH + T, -W - T, 0, -1, 0],
+    ], white);
+    // lights every 8 m along the centre of the roof
+    let next = Math.ceil(rows[0].s / 8) * 8;
+    for (let k = 0; k + 1 < rows.length; k++) {
+      const a = rows[k], c = rows[k + 1];
+      while (next <= c.s) {
+        const t = c.s > a.s ? (next - a.s) / (c.s - a.s) : 0;
+        const x = a.x + (c.x - a.x) * t, z = a.z + (c.z - a.z) * t, h = a.h + (c.h - a.h) * t - 0.02;
+        const ll = Math.hypot(a.lx, a.lz) || 1, ux = a.lx / ll, uz = a.lz / ll, ax = -uz, az = ux;
+        const p = [[-0.15, -0.6], [0.15, -0.6], [0.15, 0.6], [-0.15, 0.6]].map(([l, al]) =>
+          tl.v(x + ux * l + ax * al, h + CH, z + uz * l + az * al, 0, -1, 0, white));
+        tl.quad(p[0], p[1], p[3], p[2], 0, -1, 0);
+        next += 8;
+      }
+    }
+    // portal frames at real tunnel ends inside the core, and walls where the lid starts
+    q.ensureLattice(); // chunks with tunnels need the lid now (portal walls)
+    const cov = q.covered.get(e.id);
+    for (const end of [0, 1]) {
+      const nd = net.nodes[end ? e.n1 : e.n0];
+      if (nd.clip) continue;
+      const r = end ? rows[rows.length - 1] : rows[0];
+      if (Math.abs(r.s - (end ? e.len : 0)) > 0.5) continue;
+      const ll = Math.hypot(r.lx, r.lz) || 1, ux = r.lx / ll, uz = r.lz / ll;
+      box(tb, r.x + ux * (W + T + 0.3), r.z + uz * (W + T + 0.3), ux, uz, 0.6, 0.8, r.h - 0.2, r.h + CH + T + 0.8, white);
+      box(tb, r.x - ux * (W + T + 0.3), r.z - uz * (W + T + 0.3), ux, uz, 0.6, 0.8, r.h - 0.2, r.h + CH + T + 0.8, white);
+      box(tb, r.x, r.z, ux, uz, 2 * (W + T + 0.6), 0.8, r.h + CH + T, r.h + CH + T + 0.8, white);
+    }
+    if (!cov) return;
+    // first / last covered sample (lid present): close the cutting there
+    let i0 = -1, i1 = -1;
+    for (let i = 0; i < e.n; i++) if (cov[i]) { if (i0 < 0) i0 = i; i1 = i; }
+    if (i0 < 0) return;
+    for (const i of i0 === i1 ? [i0] : [i0, i1]) {
+      const r = rows.find((rr) => Math.abs(rr.s - e.s[i]) < 1e-6);
+      if (!r) continue;
+      const ll = Math.hypot(r.lx, r.lz) || 1, ux = r.lx / ll, uz = r.lz / ll;
+      // height of the ground (lid) around this cross-section
+      let top = r.h + CH + T;
+      const Wc = W + T + opts.cell * 1.6;
+      for (const l of [-Wc, -Wc / 2, 0, Wc / 2, Wc]) {
+        const hh = q.lidHeight(r.x + ux * l, r.z + uz * l);
+        if (hh === hh) top = Math.max(top, hh + 0.4);
+      }
+      const side = (W + T + Wc) / 2;
+      box(tb, r.x + ux * side, r.z + uz * side, ux, uz, Wc - W - T, 0.6, r.h - 0.5, top, white);
+      box(tb, r.x - ux * side, r.z - uz * side, ux, uz, Wc - W - T, 0.6, r.h - 0.5, top, white);
+      box(tb, r.x, r.z, ux, uz, 2 * (W + T), 0.6, r.h + CH + T, top, white);
     }
   }
 
@@ -714,6 +786,24 @@ export function buildMeshes(
     mesh.receiveShadow = true;
     mesh.name = `roads-L${l}`;
     mesh.renderOrder = l;
+    group.add(mesh);
+  }
+  const tg = tb.geometry();
+  if (tg) {
+    vertices += tb.nv;
+    triangles += tb.ni / 3;
+    const mesh = new THREE.Mesh(tg, tunnelMaterial());
+    mesh.position.set(ox, 0, oz);
+    mesh.castShadow = true;
+    mesh.receiveShadow = false;
+    mesh.name = 'road-tunnels';
+    group.add(mesh);
+  }
+  const lg = tl.geometry();
+  if (lg) {
+    const mesh = new THREE.Mesh(lg, tunnelLightMaterial());
+    mesh.position.set(ox, 0, oz);
+    mesh.name = 'road-tunnel-lights';
     group.add(mesh);
   }
   const sg = st.geometry();

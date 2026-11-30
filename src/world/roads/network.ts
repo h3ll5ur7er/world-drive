@@ -573,6 +573,14 @@ export class RoadNet {
     this.syncSegHeights();
   }
 
+  /** copy one edge's sample heights into the segment arrays */
+  syncEdge(e: Edge): void {
+    for (let i = 0; i < e.n - 1; i++) {
+      this.sh0[e.seg0 + i] = e.h[i];
+      this.sh1[e.seg0 + i] = e.h[i + 1];
+    }
+  }
+
   /** copy edge sample heights into the segment arrays */
   syncSegHeights(): void {
     for (const e of this.edges)
@@ -1005,13 +1013,6 @@ export class RoadNet {
     }
     if (!xs.length) return;
     xs.sort((a, b) => a.key - b.key);
-    const dbg = (globalThis as any).__sepDbg as number[] | undefined;
-    if (dbg) for (const c of xs) {
-      const px = this.sx0[c.e.seg0] , pz = 0; void px; void pz;
-      const P = { x: 0, z: 0, h: 0, i: 0 };
-      this.pointAt(c.e, c.se, P);
-      if (Math.hypot(P.x - dbg[0], P.z - dbg[1]) < dbg[2]) console.log('[sep]', c.e.style.key, c.e.id, c.f.style.key, c.f.id, P.x.toFixed(1), P.z.toFixed(1), c.he.toFixed(2), c.hf.toFixed(2), c.e.chain, c.f.chain);
-    }
     const crest = new Map<Edge, Float64Array>();
     const dip = new Map<Edge, Float64Array>();
     const arr = (m: Map<Edge, Float64Array>, e: Edge) => {
@@ -1020,7 +1021,34 @@ export class RoadNet {
       return a;
     };
     const isCar = (e: Edge) => e.style.kind === 'road' && e.style.drivable;
+    const rk = (x: Edge) => (isCar(x) ? 100 : x.style.kind === 'rail' ? 0 : 50) + x.style.prio;
+    // 1) at-grade crossings without a node: one surface. Most important roads first, each
+    //    adoption applied at once so that later (less important) ones follow the updated surface.
+    const tmpP = { x: 0, z: 0, h: 0, i: 0 };
+    const plain = xs.filter((c) => !c.e.chain && !c.f.chain);
+    plain.sort((a, b) => Math.max(rk(b.e), rk(b.f)) - Math.max(rk(a.e), rk(a.f)) || Math.min(rk(b.e), rk(b.f)) - Math.min(rk(a.e), rk(a.f)) || a.key - b.key);
+    for (const c of plain) {
+      this.pointAt(c.e, c.se, tmpP);
+      const he = tmpP.h;
+      this.pointAt(c.f, c.sf, tmpP);
+      const g = tmpP.h - he;
+      if (Math.abs(g) < 0.04 || Math.abs(g) >= 2) continue;
+      const minor = rk(c.e) !== rk(c.f) ? (rk(c.e) < rk(c.f) ? c.e : c.f) : c.e.id < c.f.id ? c.f : c.e;
+      const dom = minor === c.e ? c.f : c.e;
+      const cr = new Map<Edge, Float64Array>(), dp = new Map<Edge, Float64Array>();
+      this.adopt(minor, minor === c.e ? c.se : c.sf, dom, minor === c.e ? c.sf : c.se, isCar(minor) ? 0.08 : 0.2, arr, cr, dp);
+      for (const [e, o] of cr) { for (let i = 0; i < e.n; i++) e.h[i] += o[i]; this.syncEdge(e); }
+      for (const [e, o] of dp) { for (let i = 0; i < e.n; i++) e.h[i] -= o[i]; this.syncEdge(e); }
+    }
+    // 2) bridges / tunnels (and plain roads stacked ≥ 2 m): clearance
     for (const c of xs) {
+      if (!c.e.chain && !c.f.chain) {
+        this.pointAt(c.e, c.se, tmpP);
+        c.he = tmpP.h;
+        this.pointAt(c.f, c.sf, tmpP);
+        c.hf = tmpP.h;
+        if (Math.abs(c.hf - c.he) < 2) continue;
+      }
       // which one is below
       let U: Edge, L: Edge, sU: number, sL: number, hU: number, hL: number;
       const eBelow = c.e.chain === 'tunnel' && c.f.chain !== 'tunnel' ? true
@@ -1030,26 +1058,13 @@ export class RoadNet {
         : c.he < c.hf;
       if (eBelow) { L = c.e; U = c.f; sL = c.se; sU = c.sf; hL = c.he; hU = c.hf; }
       else { L = c.f; U = c.e; sL = c.sf; sU = c.se; hL = c.hf; hU = c.he; }
-      const S = isCar(L) ? 4.5 : 2.6;
+      // a car tunnel's tube (4.9 m incl. roof) must fit under what crosses it
+      const S = L.chain === 'tunnel' && isCar(L) ? 5.1 : isCar(L) ? 4.5 : 2.6;
       const g = hU - hL;
       const wp = (U.style.hw + L.style.hw) / Math.max(0.3, c.sin) + 1;
-      if (!c.e.chain && !c.f.chain) {
-        // two at-grade ribbons crossing without a node: one surface if they are close, the less
-        // important one adopting the other's height (ramped out along the graph)
-        if (Math.abs(g) < 0.04) continue;
-        if (Math.abs(g) < 2) {
-          const rk = (x: Edge) => (isCar(x) ? 100 : x.style.kind === 'rail' ? 0 : 50) + x.style.prio;
-          const minor = rk(c.e) !== rk(c.f) ? (rk(c.e) < rk(c.f) ? c.e : c.f) : c.e.id < c.f.id ? c.f : c.e;
-          const sm = minor === c.e ? c.se : c.sf;
-          const delta = minor === c.e ? c.hf - c.he : c.he - c.hf;
-          const gm = isCar(minor) ? 0.08 : 0.2;
-          this.dipAround(minor, sm, wp, Math.abs(delta), (1.5 * Math.abs(delta)) / gm, arr, delta < 0 ? dip : crest);
-          continue;
-        }
-      }
       if (g >= S || g < -3) continue;
       // a very short car bridge that cannot clear the road under it: it is really at grade
-      if (U.chain === 'bridge' && U.len < 12 && g < 1 && isCar(L)) {
+      if (U.chain === 'bridge' && U.len < 12 && g < 1 && isCar(L) && isCar(U)) {
         U.chain = null;
         U.brunnel = 'none';
         for (let i = 0; i < U.n; i++) U.h[i] = this.hf.at(U.x[i], U.z[i]);
@@ -1062,6 +1077,11 @@ export class RoadNet {
         const gU = U.style.kind === 'rail' ? 0.05 : isCar(U) ? 0.12 : 1.5;
         const a = sU - wp, b = U.len - sU - wp;
         const dmin = Math.min(a, b);
+        if (dmin <= 0.5 && !isCar(U) && U.style.kind !== 'rail') {
+          // a footbridge too short to rise over what it crosses: drop it rather than dig the road
+          this.hide(U);
+          continue;
+        }
         if (dmin > 0.5) {
           const amp = Math.min(need, (gU * dmin) / 1.5);
           const o = arr(crest, U);
@@ -1083,6 +1103,67 @@ export class RoadNet {
     for (const [e, o] of crest) for (let i = 0; i < e.n; i++) e.h[i] += o[i];
     for (const [e, o] of dip) for (let i = 0; i < e.n; i++) e.h[i] -= o[i];
     this.syncSegHeights();
+  }
+
+  /**
+   * Make `minor` follow `dom`'s surface wherever its centreline lies on dom's ribbon around the
+   * crossing (sample by sample: dom may slope along the overlap), and ramp the offset out beyond the
+   * overlap with grade `g` — across nodes if needed.
+   */
+  private adopt(minor: Edge, sm: number, dom: Edge, sd: number, g: number,
+    arr: (m: Map<Edge, Float64Array>, e: Edge) => Float64Array, crest: Map<Edge, Float64Array>, dip: Map<Edge, Float64Array>): void {
+    // dom segments near the crossing
+    const segs: number[] = [];
+    for (let i = 0; i < dom.n - 1; i++) {
+      const k = dom.seg0 + i;
+      if (this.ss0[k] + this.slen[k] >= sd - 40 && this.ss0[k] <= sd + 40) segs.push(k);
+    }
+    const mseg = Int32Array.from(segs);
+    const lim = dom.style.hw + minor.style.hw + 0.3;
+    const n = minor.n;
+    const delta = new Float64Array(n).fill(NaN);
+    // contiguous overlap around the crossing
+    let ic = 0;
+    while (ic + 1 < n && minor.s[ic + 1] <= sm) ic++;
+    const on = (i: number) => {
+      const x = minor.x[i], z = minor.z[i];
+      let best = Infinity;
+      for (let q = 0; q < mseg.length; q++) {
+        const k = mseg[q];
+        const d = distSeg(x, z, this.sx0[k], this.sz0[k], this.sx1[k], this.sz1[k]);
+        if (d < best) best = d;
+      }
+      return best <= lim;
+    };
+    let i0 = ic + 1, i1 = ic;
+    while (i0 - 1 >= 0 && on(i0 - 1)) i0--;
+    while (i1 + 1 < n && on(i1 + 1)) i1++;
+    if (i1 < i0) { i0 = ic; i1 = Math.min(n - 1, ic + 1); }
+    for (let i = i0; i <= i1; i++) {
+      const hm = this.masterH(mseg, minor.x[i], minor.z[i]);
+      delta[i] = hm === hm ? hm - minor.h[i] : 0;
+    }
+    const put = (i: number, v: number) => {
+      if (v > 0) { const o = arr(crest, minor); if (v > o[i]) o[i] = v; }
+      else if (v < 0) { const o = arr(dip, minor); if (-v > o[i]) o[i] = -v; }
+    };
+    for (let i = i0; i <= i1; i++) put(i, delta[i]);
+    const ramp = (dv: number, from: number, dir: number) => {
+      if (Math.abs(dv) < 0.005) return;
+      const R = (1.5 * Math.abs(dv)) / g;
+      const sh = (d: number) => { if (d >= R) return 0; const t = 1 - d / R; return dv * t * t * (3 - 2 * t); };
+      let i = from + dir;
+      for (; i >= 0 && i < n; i += dir) {
+        const d = Math.abs(minor.s[i] - minor.s[from]);
+        if (d >= R) return;
+        put(i, sh(d));
+      }
+      // continue past the edge end along the graph
+      const dEnd = dir > 0 ? minor.len - minor.s[from] : minor.s[from];
+      if (dEnd < R) this.rampFrom([[dir > 0 ? minor.n1 : minor.n0, dEnd]], Math.abs(dv), R, (f) => f === minor || f === dom, arr, dv > 0 ? crest : dip);
+    };
+    ramp(delta[i0], i0, -1);
+    ramp(delta[i1], i1, +1);
   }
 
   /** Accumulate a dip of `depth` over [s0−wp, s0+wp] of edge L, ramping to 0 over graph distance R (max over dips). */

@@ -19,7 +19,6 @@ const TERRAIN_RES: Record<Quality, number> = { low: 128, medium: 256, high: 384 
 interface Built { vc: VectorChunk; rc: RoadChunk; net: RoadNet; N: number; size: number; hb: Float32Array; mesh: THREE.Mesh }
 
 async function main() {
-  if (P.get('sepdbg')) (globalThis as any).__sepDbg = P.get('sepdbg')!.split(',').map(Number);
   const frame = new GeoFrame(DEFAULT_START.lat, DEFAULT_START.lon);
   const elev = new ElevationSource(frame);
   const vec = new VectorTileSource(frame);
@@ -91,6 +90,13 @@ async function main() {
     const terr = buildTerrain(vc, rc, elev, cell);
     log(`  terrain ${terr.N}² cells, deform pass ${(performance.now() - td0).toFixed(1)} ms (incl. sampleRaw)`);
     scene.add(terr.mesh);
+    const lid = (rc as any).tunnelLids as THREE.BufferGeometry | null;
+    if (lid) {
+      const lg = lid.clone();
+      lg.computeVertexNormals();
+      scene.add(new THREE.Mesh(lg, new THREE.MeshStandardMaterial({ color: 0x5a7a3a, roughness: 1 })));
+      log(`  tunnel lid: ${lg.getAttribute('position').count / 3} triangles`);
+    }
     built.push({ vc, rc, net: (rc as any).net, ...terr });
   }
   if (P.get('wire')) for (const bt of built) bt.rc.group.traverse((o) => { if ((o as THREE.Mesh).isMesh) ((o as THREE.Mesh).material as THREE.MeshStandardMaterial).wireframe = true; });
@@ -551,7 +557,7 @@ function wheelScan(built: Built[]) {
     return [...mm.entries()].sort((a, b) => Math.abs(b[1].v) - Math.abs(a[1].v)).slice(0, 10).map(([kk, c]) => `${kk} n=${c.n} ${c.v} ${lab(c.o)}`).join(' | ');
   };
   log(`CHECK wheel-scan: ${km.toFixed(1)} km, ${n} samples; steps>6cm ${steps.length} ${JSON.stringify(bucket(steps, (o) => Math.abs(o.dh) > 1 ? '>1m' : Math.abs(o.dh) > 0.3 ? '0.3-1m' : Math.abs(o.dh) > 0.12 ? '12-30cm' : '6-12cm'))} by brunnel ${JSON.stringify(bucket(steps, (o) => o.br))} at edge ends ${steps.filter((o) => o.end).length}`);
-  const ex = steps.filter((o) => o.br === 'none' && Math.abs(o.dh) <= 0.12 && !o.end);
+  const ex = steps.filter((o) => o.br === 'none' && Math.abs(o.dh) <= 0.3 && (P.get('ends') ? o.end : !o.end));
   log(`  plain small steps e.g. ${ex.filter((_, i) => i % Math.max(1, Math.floor(ex.length / 8)) === 0).slice(0, 8).map((o) => `${o.x},${o.z} ${o.dh} ${o.cls} "${o.name}" d=${o.d}/${o.len}`).join(' | ')}`);
   const big = steps.slice().sort((a, b) => Math.abs(b.dh) - Math.abs(a.dh)).slice(0, 8);
   log(`  biggest: ${big.map((o) => `${o.x},${o.z} ${o.dh} ${o.cls}/${o.br} "${o.name}" d=${o.d}/${o.len}`).join(' | ')}`);

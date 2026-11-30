@@ -207,10 +207,35 @@ export function structureMaterial(): THREE.MeshStandardMaterial {
 
 /** Free the shared materials/textures (only when the whole world is torn down). */
 export function disposeRoadMaterials(): void {
+  tunnelMat?.dispose();
+  tunnelLightMat?.dispose();
+  tunnelMat = null;
+  tunnelLightMat = null;
   layerMats?.forEach((m) => m.dispose());
   structMat?.dispose();
   grainTex?.dispose();
   layerMats = null;
   structMat = null;
   grainTex = null;
+}
+
+let tunnelMat: THREE.MeshStandardMaterial | null = null;
+let tunnelLightMat: THREE.MeshBasicMaterial | null = null;
+
+/** Concrete of tunnel tubes / portals (casts shadows so the inside is dark; receives none). */
+export function tunnelMaterial(): THREE.MeshStandardMaterial {
+  if (!tunnelMat) {
+    tunnelMat = new THREE.MeshStandardMaterial({ color: 0x8e8b84, roughness: 0.9, metalness: 0 });
+    tunnelMat.name = 'road-tunnel';
+  }
+  return tunnelMat;
+}
+
+/** Emissive ceiling lights. */
+export function tunnelLightMaterial(): THREE.MeshBasicMaterial {
+  if (!tunnelLightMat) {
+    tunnelLightMat = new THREE.MeshBasicMaterial({ color: 0xffe9c4 });
+    tunnelLightMat.name = 'road-tunnel-light';
+  }
+  return tunnelLightMat;
 }

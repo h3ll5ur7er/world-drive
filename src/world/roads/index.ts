@@ -92,6 +92,12 @@ class RoadChunkImpl implements RoadChunk {
     this.classOf = classOf;
   }
 
+  /** Ground over covered tunnels, on the terrain lattice (see RoadChunk.tunnelLids). */
+  get tunnelLids(): THREE.BufferGeometry | null {
+    this.queries.ensureLattice();
+    return this.queries.lid;
+  }
+
   sample(x: number, z: number, out: GroundHit, yHint?: number): boolean {
     return this.queries.sample(x, z, out, yHint);
   }
@@ -146,6 +152,7 @@ class RoadChunkImpl implements RoadChunk {
   }
 
   dispose(): void {
+    this.queries.lid?.dispose();
     this.group.traverse((o) => {
       const m = o as THREE.Mesh;
       if (m.isMesh) m.geometry.dispose(); // materials are shared across chunks

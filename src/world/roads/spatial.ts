@@ -5,7 +5,8 @@
  *   deform()      – terrain height adjustment (once per terrain vertex at build)
  *   nearestRoad() – spawn / reset / HUD street name
  */
-import type { GroundHit } from '../../core/types';
+import { Surface, type GroundHit } from '../../core/types';
+import * as THREE from 'three';
 import { Grid } from './grid';
 import { fadeW, type RoadNet } from './network';
 
@@ -29,6 +30,10 @@ const EDGE_EPS = 0.03;
 const DP = 20;
 /** surfaces within this height of each other are one driving surface in sample() */
 const LEVEL = 0.6;
+/** height of the tunnel tube incl. its 0.4 m roof slab (4.5 m clear) */
+export const TUBE_H = 4.9;
+/** minimum ground above the tube roof for the lid to be put back */
+const LID_MIN_COVER = 0.6;
 /** sample(): surfaces up to this far above yHint count as the one the wheel is on (kerbs, ramps) */
 const CLIMB = 0.6;
 /** share of the analytic sag / bend slack kept on the terrain lattice (the exact check catches the rest) */
@@ -76,6 +81,12 @@ export class RoadQueries {
   private readonly dS0 = new Float64Array(48);
   /** tolerance on caps from ribbons other than the vertex owner (trade-off poke ↔ edge step) */
   private lat: Float32Array | null = null;
+  /** tunnel lid (world positions on the terrain lattice), or null */
+  lid: THREE.BufferGeometry | null = null;
+  private lidTris: Float64Array | null = null;
+  private lidGrid: Grid | null = null;
+  /** per tunnel edge: samples with a lid above */
+  readonly covered = new Map<number, Uint8Array>();
   private latX0 = 0;
   private latZ0 = 0;
   private latW = 0;
@@ -199,7 +210,7 @@ export class RoadQueries {
         dp[o + 14] = e.style.prio;
       }
     }
-    this.buildLattice();
+
   }
 
   /** Height of road item `it` (segment or fill triangle) at (x,z); NaN if (x,z) is not on it. */
@@ -296,21 +307,32 @@ export class RoadQueries {
       if (h < lowest) lowest = h;
     }
     if (top === -Infinity) top = lowest;
-    let bestH = -Infinity, bestR = -Infinity, bestD = Infinity, best = -1;
+    // class of the level: car roads if any covers the point, else everything at that level
+    let carLevel = false;
     for (let j = 0; j < m; j++) {
       const h = hh[j];
       if (h !== h || h > top + 1e-9 || h < top - LEVEL) continue;
       const it = gI[j];
       const st = edges[it < nSeg ? sEdge[it] : this.fills.edge[it - nSeg]].style;
-      const r = (st.kind === 'road' && st.drivable ? 1000 : st.kind === 'rail' ? 0 : 100) + st.prio * 10 + (it < nSeg ? 1 : 0);
-      const dn = it < nSeg ? gD[j] / (st.hw * st.hw) : 0.5;
-      if (r > bestR || (r === bestR && dn < bestD)) {
-        bestR = r;
-        bestD = dn;
-        bestH = h;
-        best = it;
-      }
+      if (st.kind === 'road' && st.drivable) { carLevel = true; break; }
     }
+    // weighted blend of the ribbons of that class: weight = depth inside the ribbon (0 at its edge),
+    // so entering / leaving / crossing ribbons is continuous; the dominant one gives surface + normal
+    let sw = 0, swh = 0, bestW = -1, bestR = -Infinity, best = -1;
+    for (let j = 0; j < m; j++) {
+      const h = hh[j];
+      if (h !== h || h > top + 1e-9 || h < top - LEVEL) continue;
+      const it = gI[j];
+      const st = edges[it < nSeg ? sEdge[it] : this.fills.edge[it - nSeg]].style;
+      const car = st.kind === 'road' && st.drivable;
+      if (carLevel && !car) continue;
+      const w = it < nSeg ? Math.max(1e-4, st.hw - Math.sqrt(gD[j])) : 0.02;
+      sw += w;
+      swh += w * h;
+      const r = st.prio * 10 + (it < nSeg ? 1 : 0);
+      if (r > bestR || (r === bestR && w > bestW)) { bestR = r; bestW = w; best = it; }
+    }
+    const bestH = sw > 0 ? swh / sw : -Infinity;
     this.coreH = bestH;
     return best;
   }
@@ -319,6 +341,16 @@ export class RoadQueries {
     const best = this.core(x, z, yHint === undefined ? Infinity : yHint + 1.5);
     const bestH = this.coreH;
     const edges = this.net.edges;
+    // ground put back over a covered tunnel: a separate upper level (things on the hill above)
+    if (this.lidTris) {
+      const lh = this.lidAt(x, z, out);
+      if (lh === lh && (yHint === undefined || (yHint + 1.5 >= lh && yHint > lh - 3)) && (best < 0 || lh > bestH)) {
+        out.height = lh;
+        out.surface = Surface.Grass;
+        out.onRoad = false;
+        return true;
+      }
+    }
     if (best < 0) return false;
     const e = 0.25;
     const hx = this.itemHeightLoose(best, x + e, z) - this.itemHeightLoose(best, x - e, z);
@@ -385,7 +417,17 @@ export class RoadQueries {
    * touched by no ribbon blend back to the DEM over 3–8 m beyond (car tunnels: no blend at all).
    * Bridge decks and piers only cap the terrain below them.
    */
+  /** The lattice / lid pass runs lazily on the first deform() (or lid access), off buildRoadChunk. */
+  private latDone = false;
+  ensureLattice(): void {
+    if (this.latDone) return;
+    this.latDone = true;
+    this.buildLattice();
+    this.buildLid();
+  }
+
   deform(x: number, z: number, raw: number): number {
+    if (!this.latDone) this.ensureLattice();
     const lat = this.lat;
     if (lat) {
       const fi = (x - this.latX0) / this.cell, fj = (z - this.latZ0) / this.cell;
@@ -411,7 +453,7 @@ export class RoadQueries {
   private lastOwnD = 0;
 
   /** Analytic deform; `sk` scales the sag / bend slack (1 off the known terrain lattice, 0 on it). */
-  private deformAt(x: number, z: number, raw: number, sk: number): number {
+  private deformAt(x: number, z: number, raw: number, sk: number, noTunnel = false): number {
     this.lastOwned = false;
     const g = this.dg;
     const c = g.cellOf(x, z);
@@ -436,6 +478,7 @@ export class RoadQueries {
       const hw = P[o + 6];
       const T0 = P[o + 7] - sk * P[o + 15], dTdt = L > 0 ? (P[o + 8] - sk * P[o + 16] - T0) / L : 0;
       const kind = P[o + 10];
+      if (noTunnel && kind === 1) continue;
       // part of this segment whose ribbon may touch the fan: clip to the square ±(cell + hw)
       let fanMin = Infinity;
       const R = R0 + hw;
@@ -699,6 +742,138 @@ export class RoadQueries {
     for (let k = 0; k < u.length; k++) if (u[k] === u[k]) u[k] -= low[k];
     this.latStats = { vertices: W * W, msValues: tl1 - tl0, msCheck: performance.now() - tl1, tests: nTests };
     this.lat = u;
+  }
+
+  /** Lid height at (x,z), NaN if none (public, no normal). */
+  lidHeight(x: number, z: number): number {
+    return this.lidTris ? this.lidAt(x, z, this.lidScratch) : NaN;
+  }
+  private readonly lidScratch = { height: 0, nx: 0, ny: 1, nz: 0, surface: 0, onRoad: false } as GroundHit;
+
+  /** Lid height at (x,z) (normal into out), NaN if no lid there. */
+  private lidAt(x: number, z: number, out: GroundHit): number {
+    const g = this.lidGrid!;
+    const c = g.cellOf(x, z);
+    if (c < 0) return NaN;
+    const v = this.lidTris!;
+    for (let q = g.start[c]; q < g.start[c + 1]; q++) {
+      const o = g.items[q] * 9;
+      const x0 = v[o], z0 = v[o + 2], x1 = v[o + 3], z1 = v[o + 5], x2 = v[o + 6], z2 = v[o + 8];
+      const d = (z1 - z2) * (x0 - x2) + (x2 - x1) * (z0 - z2);
+      if (d === 0) continue;
+      const a = ((z1 - z2) * (x - x2) + (x2 - x1) * (z - z2)) / d;
+      const b = ((z2 - z0) * (x - x2) + (x0 - x2) * (z - z2)) / d;
+      const cc = 1 - a - b;
+      if (a < -1e-6 || b < -1e-6 || cc < -1e-6) continue;
+      const y0 = v[o + 1], y1 = v[o + 4], y2 = v[o + 7];
+      // plane normal
+      const ux = x1 - x0, uy = y1 - y0, uz = z1 - z0, wx = x2 - x0, wy = y2 - y0, wz = z2 - z0;
+      let nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+      if (ny < 0) { nx = -nx; ny = -ny; nz = -nz; }
+      const l = Math.hypot(nx, ny, nz) || 1;
+      out.nx = nx / l; out.ny = ny / l; out.nz = nz / l;
+      return a * y0 + b * y1 + cc * y2;
+    }
+    return NaN;
+  }
+
+  /**
+   * Tunnel lids: the lattice cells of this chunk around vertices lowered by a car-tunnel cut, with
+   * the heights the terrain would have without that cut, where the cover over the tube is at least
+   * LID_MIN_COVER (near the portals the cutting stays open; mesh.ts closes it with a portal wall).
+   * Also records, per tunnel edge sample, whether it is covered (for the portal walls).
+   */
+  private buildLid(): void {
+    const net = this.net, edges = net.edges;
+    const tunnels = edges.filter((e) => e.chain === 'tunnel' && !e.hidden && e.n >= 2);
+    if (!tunnels.length || !this.lat) return;
+    const b = net.bounds;
+    const size = b.maxX - b.minX;
+    const N = Math.round(size / this.cell);
+    const cell = size / N;
+    const tsegs: number[] = [];
+    for (const e of tunnels) for (let i = 0; i < e.n - 1; i++) tsegs.push(e.seg0 + i);
+    // floor height and lateral distance of the nearest tunnel centreline point
+    const tun = (x: number, z: number): [number, number] => {
+      let bd = Infinity, bh = NaN;
+      for (const k of tsegs) {
+        const L = net.slen[k];
+        let t = ((x - net.sx0[k]) * net.sdx[k] + (z - net.sz0[k]) * net.sdz[k]) / (L || 1);
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        const px = net.sx0[k] + (net.sx1[k] - net.sx0[k]) * t - x, pz = net.sz0[k] + (net.sz1[k] - net.sz0[k]) * t - z;
+        const d = px * px + pz * pz;
+        if (d < bd) { bd = d; bh = net.sh0[k] + (net.sh1[k] - net.sh0[k]) * t; }
+      }
+      return [Math.sqrt(bd), bh];
+    };
+    const V = N + 1;
+    const noT = new Float32Array(V * V);
+    const cut = new Uint8Array(V * V); // 1 = lowered by a tunnel, 2 = lowered but not enough cover
+    const es = net.es;
+    let any = false;
+    for (let j = 0; j <= N; j++)
+      for (let i = 0; i <= N; i++) {
+        const x = i === N ? b.maxX : b.minX + i * cell, z = j === N ? b.maxZ : b.minZ + j * cell;
+        const raw = es.sampleRaw(x, z);
+        const fin = this.deform(x, z, raw);
+        const k = j * V + i;
+        noT[k] = fin;
+        const [d, fh] = tun(x, z);
+        if (d > 40) continue;
+        const nt = this.deformAt(x, z, raw === raw ? raw : fin, 1, true);
+        if (nt - fin > 0.05) {
+          noT[k] = nt;
+          cut[k] = nt >= fh + TUBE_H + LID_MIN_COVER ? 1 : 2;
+          any = true;
+        }
+      }
+    if (!any) return;
+    const pos: number[] = [];
+    const tris: number[] = [];
+    const P = (i: number, j: number) => {
+      const k = j * V + i;
+      pos.push(i === N ? b.maxX : b.minX + i * cell, noT[k], j === N ? b.maxZ : b.minZ + j * cell);
+    };
+    for (let j = 0; j < N; j++)
+      for (let i = 0; i < N; i++) {
+        const a = j * V + i, bb = a + 1, c = a + V, d = c + 1;
+        const cs = [cut[a], cut[bb], cut[c], cut[d]];
+        if (!cs.some((v) => v > 0) || cs.some((v) => v === 2)) continue;
+        // (a,d,b) and (a,c,d), counter-clockwise seen from +Y
+        P(i, j); P(i + 1, j + 1); P(i + 1, j);
+        P(i, j); P(i, j + 1); P(i + 1, j + 1);
+      }
+    if (!pos.length) return;
+    // fix winding to face up
+    for (let t = 0; t < pos.length; t += 9) {
+      const ux = pos[t + 3] - pos[t], uz = pos[t + 5] - pos[t + 2], wx = pos[t + 6] - pos[t], wz = pos[t + 8] - pos[t + 2];
+      if (uz * wx - ux * wz < 0) {
+        for (let q = 0; q < 3; q++) { const tmp = pos[t + 3 + q]; pos[t + 3 + q] = pos[t + 6 + q]; pos[t + 6 + q] = tmp; }
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.computeBoundingSphere();
+    this.lid = g;
+    const lt = (this.lidTris = Float64Array.from(pos));
+    const nT = lt.length / 9;
+    const boxes = new Float64Array(nT * 4);
+    for (let t = 0; t < nT; t++) {
+      const o = t * 9;
+      boxes[t * 4] = Math.min(lt[o], lt[o + 3], lt[o + 6]);
+      boxes[t * 4 + 1] = Math.min(lt[o + 2], lt[o + 5], lt[o + 8]);
+      boxes[t * 4 + 2] = Math.max(lt[o], lt[o + 3], lt[o + 6]);
+      boxes[t * 4 + 3] = Math.max(lt[o + 2], lt[o + 5], lt[o + 8]);
+    }
+    this.lidGrid = new Grid(b.minX - 10, b.minZ - 10, b.maxX + 10, b.maxZ + 10, 16);
+    this.lidGrid.build(boxes, nT);
+    void tris;
+    // covered samples per tunnel edge (lid present above the centreline)
+    for (const e of tunnels) {
+      const cov = new Uint8Array(e.n);
+      for (let i = 0; i < e.n; i++) cov[i] = Number.isNaN(this.lidAt(e.x[i], e.z[i], { height: 0, nx: 0, ny: 1, nz: 0, surface: 0, onRoad: false } as GroundHit)) ? 0 : 1;
+      this.covered.set(e.id, cov);
+    }
   }
 
   nearestRoad(

@@ -130,10 +130,14 @@
       step();
       // event detection
       let ev = '';
-      for (let i = 0; i < 4; i++) { air[i] = ex.wheelLoad[i] <= 0 ? air[i] + H : 0; if (air[i] > 0.25) ev = 'air'; }
+      // airborne although the ground is within reach of the suspension (a wheel hanging over a pit is not a launch)
+      for (let i = 0; i < 4; i++) { air[i] = ex.wheelLoad[i] <= 0 && v.sGeo[i] < v.travel - 0.01 ? air[i] + H : 0; if (air[i] > 0.25) ev = 'air'; }
       const lv = v.body.linvel(), av = v.body.angvel();
-      if (Math.abs(lv.y) > 2) ev = ev || 'vy';
-      maxVy = Math.max(maxVy, Math.abs(lv.y));
+      // vertical speed relative to the road surface (driving up/down a 15 % grade is not an event)
+      w.sample(p.x, p.z, hit, p.y - 0.7);
+      const vn = lv.x * hit.nx + lv.y * hit.ny + lv.z * hit.nz;
+      if (Math.abs(vn) > 2) ev = ev || 'vy';
+      maxVy = Math.max(maxVy, Math.abs(vn));
       const rp = Math.hypot(av.x * Math.cos(0) , av.z);
       if (rp > 1.5) ev = ev || 'rot';
       w.sample(p.x, p.z, hit, p.y - 0.7);
@@ -141,7 +145,7 @@
       if (ev && sp > 3 && simT - lastEvt > 2 && simNow - placedAt > 1.5) {
         lastEvt = simT; launches++;
         if (latErr < 2.5) onLane++;
-        events.push({ kmh, ev, lat: +latErr.toFixed(1), x: +p.x.toFixed(1), z: +p.z.toFixed(1), y: +p.y.toFixed(2), v: +(sp * 3.6).toFixed(0), vy: +lv.y.toFixed(2), rot: +rp.toFixed(2), road: `${E.cls}/${E.brunnel} "${E.name}"`, ground: [0, 1, 2, 3].map(groundUnder) });
+        events.push({ kmh, ev, lat: +latErr.toFixed(1), x: +p.x.toFixed(1), z: +p.z.toFixed(1), y: +p.y.toFixed(2), v: +(sp * 3.6).toFixed(0), vy: +vn.toFixed(2), rot: +rp.toFixed(2), road: `${E.cls}/${E.brunnel} "${E.name}"`, wh: [0, 1, 2, 3].map((i) => `N${(ex.wheelLoad[i] / 1000).toFixed(1)} sg${v.sGeo[i].toFixed(2)} x${v.comp[i].toFixed(2)} gY${(v.gY ? v.gY[i] - p.y : 0).toFixed(2)} air${air[i].toFixed(2)}`), steerN: +tel.steer.toFixed(2), ground: [0, 1, 2, 3].map(groundUnder) });
       }
     }
     const km = (tel.odometer - odo0) / 1000;

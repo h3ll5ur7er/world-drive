@@ -162,18 +162,15 @@ describe('roads', () => {
     expect(A.sample(bx, bz, low, road + 0.3)).toBe(true); // car on the road below
     expect(Math.abs(low.height - road)).toBeLessThan(0.5); // the road below is not dipped
     expect(low.onRoad).toBe(true);
-    expect(top.height - low.height).toBeGreaterThan(2.2);
+    expect(top.height - low.height).toBeGreaterThan(2.5); // ≥ 2.6 m required under a footbridge
     // approaches are untouched: the path just outside the bridge follows the DEM
     const ax = curve[16] - 25, az = curve[17] - 2.5, ah = makeGroundHit();
     expect(A.sample(ax, az, ah)).toBe(true);
     expect(Math.abs(ah.height - demH(ax, az))).toBeLessThan(0.5);
-    // the short bridge cannot be raised gently: a straight interpolation between its ends
+    // the short footbridge cannot rise over the road within its span: it is dropped
     const net = (A as any).net;
-    const short = net.edges.find((e: any) => e.chain === 'bridge' && e.len < 12);
-    expect(short).toBeTruthy();
-    const mid = short.h[short.n >> 1];
-    const lin = (short.h[0] + short.h[short.n - 1]) / 2;
-    expect(Math.abs(mid - lin)).toBeLessThan(0.05);
+    const short = net.edges.find((e: any) => e.chain === 'bridge' && e.len < 12 && !e.hidden);
+    expect(short).toBeUndefined();
   });
 
   it('nearestRoad returns a right-hand lane spawn with heading along the road', () => {
@@ -240,6 +237,54 @@ describe('roads', () => {
     const hit = makeGroundHit();
     expect(C.sample(x, z, hit)).toBe(true);
     expect(t).toBeLessThan(hit.height);
+    C.dispose();
+  });
+
+  it('builds a covered tunnel through a hill: floor, lid on the lattice, lid level, export', () => {
+    const ty = T0.y + 3;
+    const b = frame.tileBounds(Z, T0.x, ty);
+    const cx = (b.minX + b.maxX) / 2, cz = (b.minZ + b.maxZ) / 2;
+    const hill = (x: number, z: number) => 560 + 25 * Math.exp(-((x - cx) ** 2 + (z - cz) ** 2) / (2 * 60 * 60));
+    const es2 = new ElevationSource(frame);
+    const ts = es2.tileSize, ppm = 2 ** Z * ts;
+    for (let yy = ty - 1; yy <= ty + 1; yy++)
+      for (let xx = T0.x - 1; xx <= T0.x + 1; xx++) {
+        const data = new Float32Array(ts * ts);
+        for (let j = 0; j < ts; j++)
+          for (let i = 0; i < ts; i++) data[j * ts + i] = hill(frame.mercToX((xx * ts + i + 0.5) / ppm), frame.mercToZ((yy * ts + j + 0.5) / ppm));
+        (es2 as any).tiles.set(tileKey(Z, xx, yy), { z: Z, x: xx, y: yy, size: ts, data, min: 0, max: 0 });
+      }
+    const C = buildRoadChunk(
+      makeChunk(ty, [
+        { cls: 'secondary', pts: [cx - 400, cz, cx - 90, cz] },
+        { cls: 'secondary', brunnel: 'tunnel', pts: [cx - 90, cz, cx + 90, cz] },
+        { cls: 'secondary', pts: [cx + 90, cz, cx + 400, cz] },
+      ]),
+      es2,
+      { terrainCellSize: cell, quality: 'medium' },
+    );
+    const floor = makeGroundHit(), up = makeGroundHit();
+    const fh = es2.sampleRaw(cx - 90, cz);
+    expect(C.sample(cx, cz, floor, fh + 0.4)).toBe(true);
+    expect(floor.onRoad).toBe(true);
+    expect(Math.abs(floor.height - fh)).toBeLessThan(3);
+    const lid = C.tunnelLids;
+    expect(lid).toBeTruthy();
+    const pos = lid!.getAttribute('position');
+    expect(pos.count % 3).toBe(0);
+    // every lid vertex on this chunk's terrain lattice
+    for (let i = 0; i < pos.count; i++) {
+      const fi = (pos.getX(i) - b.minX) / cell, fj = (pos.getZ(i) - b.minZ) / cell;
+      expect(Math.abs(fi - Math.round(fi))).toBeLessThan(0.02);
+      expect(Math.abs(fj - Math.round(fj))).toBeLessThan(0.02);
+    }
+    // standing on the hill above the tunnel: the lid, not the floor, not the trench
+    const top = hill(cx, cz);
+    expect(C.sample(cx, cz, up, top + 0.3)).toBe(true);
+    expect(up.onRoad).toBe(false);
+    expect(Math.abs(up.height - top)).toBeLessThan(1.5);
+    const tun = C.graphEdges!().filter((g) => g.brunnel === 'tunnel');
+    expect(tun.length).toBeGreaterThan(0);
     C.dispose();
   });
 });
