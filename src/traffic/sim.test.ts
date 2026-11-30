@@ -239,6 +239,30 @@ describe('right of way', () => {
     for (const t of r.t) expect(t).toBeLessThan(60);
   });
 
+  it('a car on the minor road waits for the player approaching on the main road', () => {
+    const g = cross(true, 5);
+    const { sim, actors } = makeSim(g);
+    const west = edgeAt(g, -75, 0).edge;
+    const south = edgeAt(g, 0, 75).edge;
+    const pl = actors.add(makeActor('player', 2.2, 0.9));
+    pl.x = -70;
+    pl.z = 1.875;
+    pl.heading = Math.PI / 2;
+    pl.vx = 12;
+    const A = plain(sim.spawnOn(south, 150 - 30, 1), 8);
+    sim.setRoute(A, [west.id]);
+    let tA = Infinity, tP = Infinity;
+    for (let k = 0; k < 30 * 30; k++) {
+      pl.x += pl.vx / 30;
+      sim.step(1 / 30, HIDDEN);
+      if (tA === Infinity && Math.hypot(A.x, A.z) < 4) tA = k;
+      if (tP === Infinity && pl.x > 0) tP = k;
+      expect(obbOverlap(A.x, A.z, A.tx, A.tz, A.hl, A.hw, pl.x, pl.z, 1, 0, pl.halfLength, pl.halfWidth)).toBe(false);
+    }
+    expect(tP).toBeLessThan(tA);
+    expect(tA).toBeLessThan(30 * 30);
+  });
+
   it('cars in the roundabout have priority over entering cars', () => {
     const g = new WorldGraph();
     const R = 16;
@@ -346,6 +370,26 @@ describe('lifecycle', () => {
     expect(Math.abs(t.z)).toBeLessThan(6);
     expect(t.x).toBeGreaterThan(-4);
     expect(t.x).toBeLessThan(14);
+  });
+});
+
+describe('mixed fleet', () => {
+  it('real body dimensions (cars, vans, lorries): 3 simulated minutes without overlaps', async () => {
+    const { buildStyles } = await import('./models');
+    const styles = buildStyles().map((b) => ({
+      halfLength: b.length / 2, halfWidth: b.width / 2, wheelbase: b.wheelbase, weight: b.weight, accel: b.accel, speed: b.speed,
+    }));
+    const g = buildTown((x, z) => 6 * Math.sin(x / 90) + 3 * Math.cos(z / 70));
+    const actors = new ActorRegistry();
+    const sim = new TrafficSim({ graph: g, actors, leftHandTraffic: false, styles, rng: TrafficSim.seeded(21) });
+    sim.target = 30;
+    let overlaps = 0;
+    for (let k = 0; k < 180 * 30; k++) {
+      sim.step(1 / 30, HIDDEN);
+      overlaps += countOverlaps(sim);
+    }
+    expect(overlaps).toBe(0);
+    expect(sim.stats.despawnStuck).toBeLessThanOrEqual(2);
   });
 });
 

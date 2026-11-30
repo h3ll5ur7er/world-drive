@@ -71,8 +71,10 @@ export class Traffic {
   /** smoothed CPU time of update(), ms */
   private ms = 0;
 
-  constructor(ctx: TrafficContext) {
+  /** `opts.rng`: deterministic random source (tests); default Math.random. */
+  constructor(ctx: TrafficContext, opts: { rng?: () => number } = {}) {
     this.ctx = ctx;
+    const rng = opts.rng ?? Math.random;
     this.density = ctx.density;
     this.renderer = new TrafficRenderer(ctx.scene, CAPACITY, ctx.quality !== 'low');
     const styles = this.renderer.styles.map((s) => ({
@@ -88,7 +90,8 @@ export class Traffic {
       actors: ctx.actors,
       leftHandTraffic: ctx.leftHandTraffic,
       styles,
-      onSpawn: (c) => this.renderer.add(c, Math.random()),
+      rng,
+      onSpawn: (c) => this.renderer.add(c, rng()),
       onRemove: (c) => {
         this.renderer.remove(c);
         this.dropBody(c);

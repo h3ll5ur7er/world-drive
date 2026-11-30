@@ -428,10 +428,8 @@ export class TrafficSim {
       if (f.rank === e.rank) w *= 1.5;
       if (e.roundabout) {
         // in a roundabout: usually leave at one of the next exits, never circle for ever
-        if (f.roundabout) {
-          if (c.ringHops >= 4) continue;
-          w *= 0.6;
-        } else w *= 2.5;
+        if (f.roundabout) w *= c.ringHops >= 4 ? 0.01 : 0.6;
+        else w *= 2.5;
       }
       ce.push(f);
       cw.push(w);
@@ -446,7 +444,8 @@ export class TrafficSim {
     }
     if (forced) ne = forced;
     else if (ce.length === 0) {
-      if (node.open && this.farFromView(node.x, node.z, 160)) {
+      // leaving the loaded area, or a one-way dead end (no legal U-turn): vanish out of sight
+      if ((node.open || e.oneway) && this.farFromView(node.x, node.z, node.open ? 160 : 60)) {
         c.endOfPlan = true;
         return false;
       }
@@ -804,6 +803,9 @@ export class TrafficSim {
     if (vAlong < -1 && ofx * tx + ofz * tz < -0.9) lim = Math.min(lim, 1.2);
     if (lat > lim || (bi === ns - 1 && along - SD[bi] > 3)) return this.footHit(fg, ovx, ovz, best);
     let g = along - extT - c.hl;
+    // already beside us (overlapping lengthwise, e.g. on a diverging lane): only the swept
+    // footprint decides, otherwise two cars side by side would each wait for the other
+    if (g < -0.3) return this.footHit(fg, ovx, ovz, best);
     if (fg < g) g = fg;
     if (g < best) {
       this.scanV = vAlong > 0 ? vAlong : 0;
@@ -906,15 +908,10 @@ export class TrafficSim {
           c.committed2 = c.jp2 !== null;
           c.holding = false;
         } else if (!go) {
-          if (gStop < -1) {
-            // overshot the line: we are in the junction already; clear it
-            c.committed = true;
-            c.holding = false;
-          } else {
-            c.stopGap = gStop;
-            c.holding = gStop < 5 && c.v < 0.6;
-            if (c.holding) c.wait += dt;
-          }
+          // (past the line already, e.g. on short ring segments: stop where we are)
+          c.stopGap = gStop > 0 ? gStop : 0;
+          c.holding = gStop < 5 && c.v < 0.6;
+          if (c.holding) c.wait += dt;
         }
       }
     }

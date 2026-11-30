@@ -477,14 +477,17 @@ class Game {
       pl.vz = tel.velocity.z;
       FWD.set(0, 0, -1).applyQuaternion(tel.quaternion);
       pl.heading = Math.atan2(FWD.x, -FWD.z);
-      s.traffic.update(tel, dt, this.camera);
-      s.pedestrians.update(tel, dt, this.camera);
       s.nav.update(tel, dt);
     }
 
     s.car.update(tel, paused ? 0 : dt);
     s.rig.update(tel, input, dt);
     s.car.setInteriorView(s.rig.interior);
+    // after the camera moved, so "out of sight" spawn checks use this frame's view
+    if (!paused) {
+      s.traffic.update(tel, dt, this.camera);
+      s.pedestrians.update(tel, dt, this.camera);
+    }
 
     this.focus.copy(tel.position);
     s.world.update(this.focus, dt);

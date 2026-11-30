@@ -5,6 +5,7 @@ import { DEFAULT_CAR } from '../core/config';
 import type { GroundHit, GroundSampler, VehicleTelemetry } from '../core/types';
 import { ActorRegistry, makeActor } from '../sim/actors';
 import { Traffic } from './index';
+import { TrafficSim } from './sim';
 import { buildTown } from './testgraph';
 
 const h = (x: number, z: number) => 4 * Math.sin(x / 80) + 2 * Math.cos(z / 60);
@@ -39,7 +40,7 @@ function setup(density: 'off' | 'light' | 'normal' | 'busy' = 'normal') {
   const traffic = new Traffic({
     scene, rapier: RAPIER, physics, graph: buildTown(h), ground, actors, quality: 'high', density,
     leftHandTraffic: false, toast: (t) => toasts.push(t),
-  });
+  }, { rng: TrafficSim.seeded(5) });
   const camera = new THREE.PerspectiveCamera(60, 16 / 9, 0.1, 2000);
   camera.position.set(0, 3, 10);
   camera.lookAt(0, 0, 0);
@@ -66,8 +67,9 @@ describe('Traffic', () => {
     for (const c of sim.cars) {
       expect(Number.isFinite(c.ry + c.pitch + c.roll)).toBe(true);
       if (c.dPlayer < 200) expect(Math.abs(c.ry - h(c.x, c.z))).toBeLessThan(0.15);
-      if (c.dPlayer < 80) near++;
+      if (c.dPlayer < 80) expect(c.body).not.toBe(null);
       if (c.dPlayer > 95) expect(c.body).toBe(null);
+      if (c.body) near++;
     }
     expect(traffic.stats().bodies).toBe(near);
     expect(physics.bodies.len()).toBe(near);
