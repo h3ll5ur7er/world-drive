@@ -11,7 +11,7 @@ import { CarVisual } from './car';
 import { DEFAULT_CAR, DEFAULT_START } from './core/config';
 import { GeoFrame, headingDeg } from './core/geo';
 import { ParkingPractice, type ParkingKind } from './game/parking';
-import type { Settings, TransmissionMode } from './core/types';
+import { makeGroundHit, type Settings, type TransmissionMode } from './core/types';
 import { InputManager } from './input';
 import { Navigator, type NavUi } from './nav';
 import { Pedestrians } from './pedestrians';
@@ -304,7 +304,7 @@ class Game {
   /** Put the car on the nearest road to (x,z), or on the terrain there if no road is near. */
   private spawnAt(s: Session, x: number, z: number, snapCamera: boolean): void {
     const road = this.findSpawn(s, x, z);
-    if (road) s.vehicle.teleport(road.x, road.z, road.heading, road.y);
+    if (road) s.vehicle.teleport(road.x, road.z, road.heading, this.roadHeight(s, road));
     else s.vehicle.teleport(x, z, 0);
     s.vehicle.updateTelemetry(0);
     s.car.update(s.vehicle.telemetry, 0);
@@ -326,6 +326,15 @@ class Game {
     return any;
   }
 
+  /**
+   * Surface height to place the car at for a spawn point. The road network's own estimate
+   * (`road.y`) can be off near junction blends, so ask the ground the wheels will actually
+   * use; `road.y` only picks the right level where a bridge crosses another road.
+   */
+  private roadHeight(s: Session, road: RoadSpawn): number {
+    return s.world.sample(road.x, road.z, SPAWN_HIT, road.y + 1) ? SPAWN_HIT.height : road.y;
+  }
+
   private resetCar(): void {
     const s = this.session;
     if (!s || !s.ready) return;
@@ -333,7 +342,7 @@ class Game {
     // "reset" means: back onto the closest road, whatever it is
     const road = s.world.nearestRoad(p.x, p.z, 600);
     if (road) {
-      s.vehicle.teleport(road.x, road.z, road.heading, road.y);
+      s.vehicle.teleport(road.x, road.z, road.heading, this.roadHeight(s, road));
       s.vehicle.updateTelemetry(0);
       s.car.update(s.vehicle.telemetry, 0);
       s.rig.reset(s.vehicle.telemetry);
@@ -572,6 +581,7 @@ class Game {
 }
 
 const FWD = new THREE.Vector3();
+const SPAWN_HIT = makeGroundHit();
 
 
 const TRANSMISSION_LABEL: Record<TransmissionMode, string> = {
