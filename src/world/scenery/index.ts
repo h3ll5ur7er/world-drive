@@ -33,6 +33,8 @@ export interface SceneryStats {
   wallMs: number;
   slices: number;
   maxSliceMs: number;
+  /** which step ended the longest slice */
+  maxSliceStep: string;
 }
 
 export interface SceneryOptions {
@@ -45,7 +47,7 @@ export interface SceneryOptions {
 
 export async function buildScenery(vc: VectorChunk, ground: GroundSampler, opts: SceneryOptions): Promise<SceneryChunk> {
   const t0 = performance.now();
-  const slicer = new Slicer(12);
+  const slicer = new Slicer(8);
   const group = new THREE.Group();
   group.name = `scenery ${vc.z}/${vc.tx}/${vc.ty}`;
   const cx = (vc.bounds.minX + vc.bounds.maxX) / 2;
@@ -53,11 +55,11 @@ export async function buildScenery(vc: VectorChunk, ground: GroundSampler, opts:
 
   const bld = await buildBuildings(vc.buildings, ground, cx, cz, opts.quality, slicer);
   for (const m of bld.meshes) group.add(m);
-  if (slicer.due()) await slicer.yield();
+  if (slicer.due()) await slicer.yield('building-meshes');
 
   const tr = await buildTrees(vc, ground, opts, slicer);
   for (const m of tr.meshes) group.add(m);
-  slicer.finish();
+  slicer.finish('tree-meshes');
 
   const meshes: THREE.Mesh[] = [...bld.meshes, ...tr.meshes];
   return {
@@ -71,6 +73,7 @@ export async function buildScenery(vc: VectorChunk, ground: GroundSampler, opts:
       wallMs: performance.now() - t0,
       slices: slicer.slices,
       maxSliceMs: slicer.maxSlice,
+      maxSliceStep: slicer.maxLabel,
     },
     dispose() {
       // geometries are per chunk; materials / tree geometries are shared

@@ -361,39 +361,45 @@ function patches(shape: BodyShape, b: Bucket): THREE.Vector3[] {
   };
 
   // ── front ──
-  const head = S([[0.355, 0.605], [0.62, 0.592], [0.8, 0.6], [0.835, 0.655], [0.8, 0.735], [0.6, 0.752], [0.4, 0.755], [0.355, 0.72]], sW, sH);
-  pair('head', front, head, { expect: FWD, nu: 16, nv: 6, offset: 0.004 });
-  const indF = S([[0.64, 0.598], [0.8, 0.604], [0.83, 0.645], [0.66, 0.632]], sW, sH);
-  pair(['indR', 'indL'], front, indF, { expect: FWD, nu: 8, nv: 2, offset: 0.0055 });
-  const grille = S([[-0.352, 0.655], [0.352, 0.655], [0.352, 0.745], [-0.352, 0.752]], sW, sH);
-  b.add('grille', patch(front, grille, { expect: FWD, nu: 16, nv: 3, offset: 0.004 }));
-  const intake = S([[-0.5, 0.27], [0.5, 0.27], [0.43, 0.43], [-0.43, 0.43]], sW, sH);
+  const head = S([[0.36, 0.632], [0.62, 0.615], [0.8, 0.622], [0.845, 0.675], [0.825, 0.748], [0.62, 0.762], [0.38, 0.766], [0.355, 0.74]], sW, sH);
+  pair('head', front, head, { expect: FWD, nu: 16, nv: 6, offset: 0.004, flipU: true });
+  const indF = S([[0.66, 0.62], [0.8, 0.626], [0.832, 0.66], [0.68, 0.645]], sW, sH);
+  pair(['indR', 'indL'], front, indF, { expect: FWD, nu: 8, nv: 2, offset: 0.0055, flipU: true });
+  const grille = S([[-0.352, 0.665], [0.352, 0.665], [0.352, 0.755], [-0.352, 0.755]], sW, sH);
+  b.add('grille', patch(front, grille, { expect: FWD, nu: 16, nv: 3, offset: 0.004, flipU: true }));
+  const intake = S([[-0.5, 0.3], [0.5, 0.3], [0.43, 0.44], [-0.43, 0.44]], sW, sH);
   b.add('intake', patch(front, intake, { expect: FWD, nu: 16, nv: 4, offset: 0.004 }));
   // front bumper lower lip (black) and corner intakes
-  const lip = S([[-0.72, 0.24], [0.72, 0.24], [0.6, 0.265], [-0.6, 0.265]], sW, sH);
+  const lip = S([[-0.7, 0.262], [0.7, 0.262], [0.62, 0.285], [-0.62, 0.285]], sW, sH);
   b.add('black', patch(front, lip, { expect: FWD, nu: 16, nv: 1, offset: 0.003 }));
-  const fog = S([[0.56, 0.3], [0.74, 0.31], [0.76, 0.4], [0.6, 0.41]], sW, sH);
+  const fog = S([[0.56, 0.32], [0.72, 0.33], [0.74, 0.41], [0.6, 0.42]], sW, sH);
   pair('intake', front, fog, { expect: FWD, nu: 6, nv: 3, offset: 0.004 });
   const fpl = S(roundedRect(0.3, 0.08, 0.008).map(([u, v]) => [u, v + 0.505]), sW, sH);
-  b.add('plate', patch(front, fpl, { expect: FWD, nu: 8, nv: 2, offset: 0.012, uv: PLATE_UV.front }));
+  b.add('plate', patch(front, fpl, { expect: FWD, nu: 8, nv: 2, offset: 0.012, uv: PLATE_UV.front, flipU: true }));
   const fplBack = S(roundedRect(0.32, 0.095, 0.01).map(([u, v]) => [u, v + 0.505]), sW, sH);
   b.add('black', patch(front, fplBack, { expect: FWD, nu: 8, nv: 2, offset: 0.008 }));
 
   // ── rear ──
-  const tail = S([[0.42, 0.835], [0.7, 0.82], [0.84, 0.83], [0.85, 0.9], [0.7, 0.925], [0.42, 0.92]], sW, sH);
+  const tail = S([[0.38, 0.84], [0.62, 0.83], [0.835, 0.835], [0.855, 0.895], [0.8, 0.94], [0.55, 0.948], [0.38, 0.945]], sW, sH);
   pair('tail', rear, tail, { expect: BACK, nu: 16, nv: 5, offset: 0.004 });
-  const brake = S([[0.47, 0.85], [0.66, 0.842], [0.66, 0.875], [0.47, 0.878]], sW, sH);
+  const brake = S([[0.44, 0.88], [0.7, 0.875], [0.7, 0.91], [0.44, 0.915]], sW, sH);
   pair('brake', rear, brake, { expect: BACK, nu: 8, nv: 2, offset: 0.0055 });
-  const indR = S([[0.7, 0.882], [0.82, 0.88], [0.82, 0.9], [0.7, 0.905]], sW, sH);
+  const indR = S([[0.73, 0.885], [0.83, 0.88], [0.83, 0.905], [0.73, 0.91]], sW, sH);
   pair(['indR', 'indL'], rear, indR, { expect: BACK, nu: 6, nv: 2, offset: 0.0055 });
-  const rev = S([[0.7, 0.84], [0.8, 0.838], [0.8, 0.865], [0.7, 0.867]], sW, sH);
+  const rev = S([[0.73, 0.845], [0.82, 0.843], [0.82, 0.868], [0.73, 0.87]], sW, sH);
   pair('reverse', rear, rev, { expect: BACK, nu: 6, nv: 2, offset: 0.0055 });
   const rpl = S(roundedRect(0.52, 0.11, 0.01).map(([u, v]) => [u, v + 0.635]), sW, sH);
   b.add('plate', patch(rear, rpl, { expect: BACK, nu: 10, nv: 2, offset: 0.006, uv: PLATE_UV.rear }));
-  const diff = S([[-0.7, 0.305], [0.7, 0.305], [0.66, 0.4], [-0.66, 0.4]], sW, sH);
+  const diff = S([[-0.7, 0.32], [0.7, 0.32], [0.66, 0.41], [-0.66, 0.41]], sW, sH);
   b.add('black', patch(rear, diff, { expect: BACK, nu: 16, nv: 3, offset: 0.003 }));
   const refl = S([[0.68, 0.43], [0.8, 0.43], [0.8, 0.45], [0.68, 0.45]], sW, sH);
   pair('tail', rear, refl, { expect: BACK, nu: 4, nv: 1, offset: 0.003 });
+  // bumper shut lines
+  {
+    const line: [number, number][] = [];
+    for (let i = 0; i <= 20; i++) line.push([(-0.84 + (1.68 * i) / 20) * sW, 0.6 * sH]);
+    b.add('seam', strip(rear, line, 0.004, BACK, 0.0015));
+  }
   // rear emblem (chrome ring)
   const ring: [number, number][] = [];
   for (let i = 0; i < 24; i++) {

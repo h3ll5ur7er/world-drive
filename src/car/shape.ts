@@ -75,7 +75,7 @@ const smooth = (a: number, b: number, x: number) => {
 };
 
 /** Ring point counts per semantic segment (half ring, top centre → panel bottom). */
-export const RING = { roof: 7, corner: 5, side: 7, belt: 2, panel: 15 } as const;
+export const RING = { roof: 7, corner: 5, side: 6, belt: 2, panel: 12 } as const;
 /** number of points of a half ring */
 export const HALF = RING.roof + RING.corner + RING.side + RING.belt + RING.panel;
 /** segment index ranges (segment k joins half-ring points k and k+1) */
@@ -104,12 +104,12 @@ const REF_TOP = 1.276; // ground → top of the chassis box for DEFAULT_CAR
 const LM = {
   wsBase: 1.17,
   wsTop: 2.03,
-  sg0: 1.42,
+  sg0: 1.3,
   sg1: 2.4,
   sg2: 2.5,
   sg3: 3.24,
   rwTop: 3.84,
-  rwBot: 4.035,
+  rwBot: 4.065,
   cabin0: 1.15,
   cabin1: 4.16,
 };
@@ -140,7 +140,7 @@ export class BodyShape {
   private readonly rearRw = 0.27;
   private readonly rearRh = 0.075;
   private readonly frontYc = 0.52;
-  private readonly rearYc = 0.63;
+  private readonly rearYc = 0.64;
   private tmp = new Float64Array(HALF * 2);
   private tmpC = new Float64Array((HALF + 4) * 2);
 
@@ -164,7 +164,7 @@ export class BodyShape {
       [0, 0.775], [0.25, 0.8], [0.6, 0.84], [1.0, 0.885], [1.17, 0.915],
       [1.3, 0.985], [1.6, 1.145], [1.88, 1.3], [2.03, 1.36], [2.2, 1.385],
       [2.8, 1.393], [3.4, 1.382], [3.72, 1.362], [3.82, 1.335], [3.9, 1.255],
-      [4.035, 1.06], [4.1, 1.0], [4.17, 0.985], [4.25, 0.97],
+      [4.065, 1.015], [4.13, 0.995], [4.2, 0.988], [4.25, 0.978],
     ]);
     this.crownK = pchip([
       [0, 0.02], [0.5, 0.035], [1.1, 0.03], [1.5, 0.04], [2.2, 0.052], [3.5, 0.048], [3.9, 0.03], [4.25, 0.018],
@@ -180,7 +180,7 @@ export class BodyShape {
       [0, 0.86], [0.4, 0.885], [0.8, 0.89], [3.5, 0.89], [4.0, 0.88], [4.25, 0.86],
     ]);
     this.yLowK = pchip([
-      [0, 0.31], [0.15, 0.25], [0.5, 0.22], [1.2, 0.205], [3.0, 0.205], [3.7, 0.235], [4.1, 0.285], [4.25, 0.34],
+      [0, 0.27], [0.15, 0.235], [0.5, 0.215], [1.2, 0.205], [3.0, 0.205], [3.7, 0.225], [4.05, 0.26], [4.25, 0.29],
     ]);
     this.cornerRK = pchip([
       [0, 0.03], [1.0, 0.03], [1.25, 0.05], [2.05, 0.075], [3.7, 0.075], [3.95, 0.05], [4.25, 0.035],
@@ -442,7 +442,7 @@ export class BodyShape {
   stations(): number[] {
     const L = this.L;
     const set: number[] = [];
-    for (let d = 0; d <= L; d += 0.05) set.push(d);
+    for (let d = 0; d <= L; d += 0.06) set.push(d);
     for (let i = 0; i <= 18; i++) set.push(this.frontRw * Math.pow(i / 18, 1.7));
     for (let i = 0; i <= 14; i++) set.push(L - this.rearRw * Math.pow(i / 14, 1.7));
     for (const a of this.axleD) for (let i = -18; i <= 18; i++) set.push(a + (this.archR * 1.05 * i) / 18);
@@ -465,4 +465,22 @@ export class BodyShape {
 function se(s: number, n: number) {
   s = clamp(s, 0, 1);
   return Math.pow(1 - Math.pow(1 - s, n), 1 / n);
+}
+
+/**
+ * Camera anchor points in the car frame (chassis-box centre, -Z forward),
+ * shared by the cabin model and the camera rig.
+ */
+export function carAnchors(spec: CarSpec): { eye: { x: number; y: number; z: number }; hood: { x: number; y: number; z: number }; groundY: number } {
+  const sW = spec.width / REF_W;
+  const sL = spec.length / REF_L;
+  const clearance = spec.wheelRadius - spec.rideHeight;
+  const sH = (clearance + spec.height) / REF_TOP;
+  const gY = -spec.height / 2 - clearance;
+  const zF = -spec.length / 2;
+  return {
+    eye: { x: -0.37 * sW, y: 1.15 * sH + gY, z: zF + 2.33 * sL },
+    hood: { x: 0, y: 1.02 * sH + gY, z: zF + 0.95 * sL },
+    groundY: gY,
+  };
 }

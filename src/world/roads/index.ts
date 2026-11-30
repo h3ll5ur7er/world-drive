@@ -1,0 +1,161 @@
+/**
+ * ROADS module: road / path / rail ribbons built from OSM (OpenMapTiles
+ * `transportation`) for one chunk, plus the queries the rest of the game
+ * needs (ground sampling for physics, terrain deformation, spawn points).
+ *
+ * Pipeline (see network.ts / mesh.ts / spatial.ts):
+ *   HeightField (Gaussian-smoothed DEM on the global DEM lattice)
+ *   → RoadNet (graph, merge, corner rounding, resampling, heights, bridge /
+ *     tunnel / pier chains, junction blends)
+ *   → fillets → RoadQueries (spatial grids) → meshes.
+ */
+import type * as THREE from 'three';
+import type { GroundHit, Quality, RoadClass, VectorChunk } from '../../core/types';
+import type { ElevationSource } from '../../data/elevation';
+import { HeightField } from './heightField';
+import { buildFillets, buildMeshes } from './mesh';
+import { RoadNet } from './network';
+import { RoadQueries } from './spatial';
+
+export { disposeRoadMaterials } from './material';
+
+export interface RoadSpawn {
+  x: number;
+  y: number;
+  z: number;
+  /** compass heading in radians of the direction of travel: 0 = north (-Z), +π/2 = east (+X); forward vector = (sin h, 0, -cos h) */
+  heading: number;
+  cls: RoadClass;
+  name: string;
+  /** horizontal distance from the query point */
+  dist: number;
+}
+
+export interface RoadChunk {
+  readonly group: THREE.Group;
+  /** If (x,z) lies on a road ribbon: fill `out` (height, unit normal, surface, onRoad = true) and return true. With stacked ribbons (bridge over road) pick the highest one whose height ≤ yHint + 1.5; without yHint the topmost. */
+  sample(x: number, z: number, out: GroundHit, yHint?: number): boolean;
+  /** Terrain deformation: final terrain height for a terrain vertex at (x,z) whose raw DEM height is rawH. */
+  deform(x: number, z: number, rawH: number): number;
+  /** Nearest point on a car-drivable road within maxDist, in the correct (right-hand) lane, heading along the direction of travel. */
+  nearestRoad(x: number, z: number, maxDist: number): RoadSpawn | null;
+  dispose(): void;
+}
+
+/** Build diagnostics (also handy for the dev harness). */
+export interface RoadBuildStats {
+  ms: number;
+  msHeightField: number;
+  msNetwork: number;
+  msIndex: number;
+  msMesh: number;
+  features: number;
+  edges: number;
+  segments: number;
+  vertices: number;
+  triangles: number;
+}
+
+/** Std-dev of the DEM low-pass for road profiles, in DEM pixels (~3.3 m at z14, 47°N). */
+const SIGMA_PX = 1.4;
+/** Height-field margin around the chunk (covers the tile buffer + junction / deform reach). */
+const HF_MARGIN = 100;
+
+class RoadChunkImpl implements RoadChunk {
+  readonly group: THREE.Group;
+  readonly stats: RoadBuildStats;
+  /** internals, exposed for diagnostics only */
+  readonly net: RoadNet;
+  readonly queries: RoadQueries;
+  private readonly classOf: RoadClass[];
+
+  constructor(group: THREE.Group, net: RoadNet, q: RoadQueries, stats: RoadBuildStats, classOf: RoadClass[]) {
+    this.group = group;
+    this.net = net;
+    this.queries = q;
+    this.stats = stats;
+    this.classOf = classOf;
+  }
+
+  sample(x: number, z: number, out: GroundHit, yHint?: number): boolean {
+    return this.queries.sample(x, z, out, yHint);
+  }
+
+  deform(x: number, z: number, rawH: number): number {
+    return this.queries.deform(x, z, rawH);
+  }
+
+  nearestRoad(x: number, z: number, maxDist: number): RoadSpawn | null {
+    const r = this.queries.nearestRoad(x, z, maxDist);
+    if (!r) return null;
+    const net = this.net;
+    const k = r.k;
+    const e = net.edges[net.sEdge[k]];
+    const fx = net.sdx[k], fz = net.sdz[k];
+    const cx = net.sx0[k] + (net.sx1[k] - net.sx0[k]) * r.t;
+    const cz = net.sz0[k] + (net.sz1[k] - net.sz0[k]) * r.t;
+    // right of travel direction: (-fz, fx)
+    const hw = e.style.hw;
+    const off = e.oneway ? (hw > 3.6 ? hw - 1.8 : 0) : Math.min(hw / 2, 1.9);
+    const sx = cx - fz * off, sz = cz + fx * off;
+    return {
+      x: sx,
+      y: net.heightOnSeg(k, sx, sz),
+      z: sz,
+      heading: Math.atan2(fx, -fz),
+      cls: this.classOf[e.id],
+      name: e.name,
+      dist: r.d,
+    };
+  }
+
+  dispose(): void {
+    this.group.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (m.isMesh) m.geometry.dispose(); // materials are shared across chunks
+    });
+    this.group.removeFromParent();
+  }
+}
+
+export function buildRoadChunk(
+  vc: VectorChunk,
+  elevation: ElevationSource,
+  opts: { terrainCellSize: number; quality: Quality },
+): RoadChunk {
+  const t0 = performance.now();
+  const b = vc.bounds;
+  const hf = new HeightField(elevation, b.minX - HF_MARGIN, b.minZ - HF_MARGIN, b.maxX + HF_MARGIN, b.maxZ + HF_MARGIN, SIGMA_PX);
+  const t1 = performance.now();
+  const net = new RoadNet(vc, elevation, hf, opts);
+  const fil = buildFillets(net);
+  const t2 = performance.now();
+  const cell = opts.terrainCellSize;
+  const q = new RoadQueries(net, fil.tris, {
+    mCut: Math.min(cell * 1.42 + 0.3, 14),
+    mFill: Math.min(cell * 0.75 + 0.5, 8),
+  });
+  const t3 = performance.now();
+  const { group, stats } = buildMeshes(net, q, fil, { quality: opts.quality });
+  const t4 = performance.now();
+  // class per edge (for RoadSpawn)
+  const classOf: RoadClass[] = net.edges.map((e) => edgeClass(e.style.key));
+  const st: RoadBuildStats = {
+    ms: t4 - t0,
+    msHeightField: t1 - t0,
+    msNetwork: t2 - t1,
+    msIndex: t3 - t2,
+    msMesh: t4 - t3,
+    features: vc.roads.length,
+    edges: net.edges.length,
+    segments: net.nSeg,
+    vertices: stats.vertices,
+    triangles: stats.triangles,
+  };
+  return new RoadChunkImpl(group, net, q, st, classOf);
+}
+
+function edgeClass(styleKey: string): RoadClass {
+  const c = styleKey.split(':')[0];
+  return c as RoadClass;
+}

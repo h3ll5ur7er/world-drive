@@ -70,6 +70,10 @@ async function main() {
   let frames = 0;
   let maxFrameMs = 0;
   let last = performance.now();
+  // Software WebGL renders slowly; while streaming, update often but render at most every `renderMs`
+  // (the main thread must stay free to process tile loads). After settling, render every frame.
+  let renderMs = num('renderMs', 1500);
+  let lastRender = 0;
   const loop = () => {
     if (!running) return;
     const now = performance.now();
@@ -79,13 +83,16 @@ async function main() {
     const tu = performance.now();
     terrain.update(focus, dt / 1000);
     updMs = Math.max(updMs, performance.now() - tu);
-    renderer.render(scene, camera);
+    if (now - lastRender >= renderMs) {
+      renderer.render(scene, camera);
+      lastRender = performance.now();
+    }
     frames++;
-    requestAnimationFrame(loop);
+    setTimeout(loop, 16);
   };
   let updMs = 0;
   placeCamera(camera, view, h0);
-  requestAnimationFrame(loop);
+  loop();
 
   const order: [number, number][] = [];
   for (let j = -R; j <= R; j++) for (let i = -R; i <= R; i++) order.push([i, j]);
@@ -109,6 +116,7 @@ async function main() {
     if (((performance.now() - tw) | 0) % 10000 < 500) log(`  streaming… ${JSON.stringify(terrain.stats())}`);
   }
   log(`streaming settled after ${((performance.now() - tw) / 1000).toFixed(1)} s (busy=${terrain.busy})`);
+  renderMs = 0;
   await new Promise((r) => setTimeout(r, 800));
 
   // ── numeric checks ──
@@ -155,7 +163,7 @@ async function main() {
   const st = terrain.stats();
   log(`stats ${JSON.stringify(st)}`);
   log(`renderer: calls ${renderer.info.render.calls} tris ${renderer.info.render.triangles} textures ${renderer.info.memory.textures} geometries ${renderer.info.memory.geometries}`);
-  log(`frames ${frames}, max frame ${maxFrameMs.toFixed(0)} ms, max update() ${updMs.toFixed(2)} ms`);
+  log(`frames ${frames}, max update() ${updMs.toFixed(2)} ms`);
   log(`attribution: ${terrain.attribution()}`);
   (window as unknown as Record<string, unknown>).__terrain = terrain;
   (window as unknown as Record<string, unknown>).__stats = st;

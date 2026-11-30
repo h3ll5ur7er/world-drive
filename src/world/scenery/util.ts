@@ -73,23 +73,31 @@ export class Slicer {
   busy = 0;
   slices = 1;
   maxSlice = 0;
+  /** label of the step that ended the longest slice */
+  maxLabel = '';
   constructor(readonly budgetMs = 12) {}
   due(): boolean {
     return performance.now() - this.start > this.budgetMs;
   }
-  async yield(): Promise<void> {
+  async yield(label = ''): Promise<void> {
     const t = performance.now() - this.start;
     this.busy += t;
-    if (t > this.maxSlice) this.maxSlice = t;
+    if (t > this.maxSlice) {
+      this.maxSlice = t;
+      this.maxLabel = label;
+    }
     await yieldNow();
     this.slices++;
     this.start = performance.now();
   }
   /** call once at the end to account the last slice */
-  finish(): void {
+  finish(label = 'finish'): void {
     const t = performance.now() - this.start;
     this.busy += t;
-    if (t > this.maxSlice) this.maxSlice = t;
+    if (t > this.maxSlice) {
+      this.maxSlice = t;
+      this.maxLabel = label;
+    }
     this.start = performance.now();
   }
 }

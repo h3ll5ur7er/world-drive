@@ -1,0 +1,251 @@
+/**
+ * Uniform-grid spatial indices over road segments and junction fill
+ * triangles, and the three runtime queries built on them:
+ *   sample()      – road surface under a point (vehicle physics, 120 Hz × wheels)
+ *   deform()      – terrain height adjustment (once per terrain vertex at build)
+ *   nearestRoad() – spawn / reset / HUD street name
+ */
+import type { GroundHit } from '../../core/types';
+import { Grid } from './grid';
+import { distSeg, fadeW, type RoadNet } from './network';
+
+/** Junction fill triangles (flat arrays) used by sample(). */
+export interface FillTris {
+  /** x,z,h per vertex, 3 vertices per triangle */
+  v: Float64Array;
+  n: number;
+  /** edge whose surface/priority the triangle uses */
+  edge: Int32Array;
+}
+
+export interface DeformParams {
+  mCut: number;
+  mFill: number;
+}
+
+const ROAD_DEPTH = 0.2;
+
+export class RoadQueries {
+  readonly net: RoadNet;
+  readonly sg: Grid;
+  readonly dg: Grid;
+  readonly fills: FillTris;
+  private readonly nSeg: number;
+  private readonly mCut: number;
+  private readonly mFill: number;
+  /** per-edge: deform influence beyond the ribbon edge */
+  private readonly eInf: Float64Array;
+  // deform scratch (no per-call allocation)
+  private readonly dEdge = new Int32Array(48);
+  private readonly dDist = new Float64Array(48);
+  private readonly dSeg = new Int32Array(48);
+
+  constructor(net: RoadNet, fills: FillTris, p: DeformParams) {
+    this.net = net;
+    this.fills = fills;
+    this.nSeg = net.nSeg;
+    this.mCut = p.mCut;
+    this.mFill = p.mFill;
+    const b = net.bounds;
+    const M = 45;
+    const nS = net.nSeg;
+    // ── sample grid: segments (all kinds) + fill triangles
+    this.sg = new Grid(b.minX - M, b.minZ - M, b.maxX + M, b.maxZ + M, 8);
+    const boxes = new Float64Array((nS + fills.n) * 4);
+    for (let k = 0; k < nS; k++) {
+      const hw = net.edges[net.sEdge[k]].style.hw + 0.05;
+      boxes[k * 4] = Math.min(net.sx0[k], net.sx1[k]) - hw;
+      boxes[k * 4 + 1] = Math.min(net.sz0[k], net.sz1[k]) - hw;
+      boxes[k * 4 + 2] = Math.max(net.sx0[k], net.sx1[k]) + hw;
+      boxes[k * 4 + 3] = Math.max(net.sz0[k], net.sz1[k]) + hw;
+    }
+    for (let t = 0; t < fills.n; t++) {
+      const v = fills.v, o = t * 9, q = (nS + t) * 4;
+      boxes[q] = Math.min(v[o], v[o + 3], v[o + 6]);
+      boxes[q + 1] = Math.min(v[o + 1], v[o + 4], v[o + 7]);
+      boxes[q + 2] = Math.max(v[o], v[o + 3], v[o + 6]);
+      boxes[q + 3] = Math.max(v[o + 1], v[o + 4], v[o + 7]);
+    }
+    this.sg.build(boxes, nS + fills.n);
+    // ── deform grid: segments with their influence radius
+    this.eInf = new Float64Array(net.edges.length);
+    for (const e of net.edges) {
+      const blend = e.chain === 'tunnel' ? 25 : e.chain ? 3 : 10;
+      this.eInf[e.id] = Math.max(this.mCut, this.mFill) + blend;
+    }
+    this.dg = new Grid(b.minX - M, b.minZ - M, b.maxX + M, b.maxZ + M, 16);
+    const db = new Float64Array(nS * 4);
+    for (let k = 0; k < nS; k++) {
+      const e = net.edges[net.sEdge[k]];
+      const r = e.style.hw + this.eInf[e.id];
+      db[k * 4] = Math.min(net.sx0[k], net.sx1[k]) - r;
+      db[k * 4 + 1] = Math.min(net.sz0[k], net.sz1[k]) - r;
+      db[k * 4 + 2] = Math.max(net.sx0[k], net.sx1[k]) + r;
+      db[k * 4 + 3] = Math.max(net.sz0[k], net.sz1[k]) + r;
+    }
+    this.dg.build(db, nS);
+  }
+
+  /** Height of road item `it` (segment or fill triangle) at (x,z); NaN if (x,z) is not on it. */
+  private itemHeight(it: number, x: number, z: number): number {
+    const net = this.net;
+    if (it < this.nSeg) {
+      const k = it;
+      const L = net.slen[k];
+      const dx = x - net.sx0[k], dz = z - net.sz0[k];
+      let t = L > 0 ? (dx * net.sdx[k] + dz * net.sdz[k]) / L : 0;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const px = dx - (net.sx1[k] - net.sx0[k]) * t, pz = dz - (net.sz1[k] - net.sz0[k]) * t;
+      const hw = net.edges[net.sEdge[k]].style.hw;
+      if (px * px + pz * pz > hw * hw) return NaN;
+      return net.heightOnSeg(k, x, z);
+    }
+    const v = this.fills.v, o = (it - this.nSeg) * 9;
+    const x0 = v[o], z0 = v[o + 1], x1 = v[o + 3], z1 = v[o + 4], x2 = v[o + 6], z2 = v[o + 7];
+    const d = (z1 - z2) * (x0 - x2) + (x2 - x1) * (z0 - z2);
+    if (d === 0) return NaN;
+    const a = ((z1 - z2) * (x - x2) + (x2 - x1) * (z - z2)) / d;
+    const b = ((z2 - z0) * (x - x2) + (x0 - x2) * (z - z2)) / d;
+    const c = 1 - a - b;
+    if (a < -1e-6 || b < -1e-6 || c < -1e-6) return NaN;
+    return a * v[o + 2] + b * v[o + 5] + c * v[o + 8];
+  }
+
+  private itemEdge(it: number): number {
+    return it < this.nSeg ? this.net.sEdge[it] : this.fills.edge[it - this.nSeg];
+  }
+
+  /** Height of item `it` extended slightly beyond its footprint (for normals). */
+  private itemHeightLoose(it: number, x: number, z: number): number {
+    if (it < this.nSeg) return this.net.heightOnSeg(it, x, z);
+    const v = this.fills.v, o = (it - this.nSeg) * 9;
+    const x0 = v[o], z0 = v[o + 1], x1 = v[o + 3], z1 = v[o + 4], x2 = v[o + 6], z2 = v[o + 7];
+    const d = (z1 - z2) * (x0 - x2) + (x2 - x1) * (z0 - z2);
+    const a = ((z1 - z2) * (x - x2) + (x2 - x1) * (z - z2)) / d;
+    const b = ((z2 - z0) * (x - x2) + (x0 - x2) * (z - z2)) / d;
+    return a * v[o + 2] + b * v[o + 5] + (1 - a - b) * v[o + 8];
+  }
+
+  sample(x: number, z: number, out: GroundHit, yHint?: number): boolean {
+    const g = this.sg;
+    const c = g.cellOf(x, z);
+    if (c < 0) return false;
+    const edges = this.net.edges;
+    const lim = yHint === undefined ? Infinity : yHint + 1.5;
+    let bestH = -Infinity, bestP = -1, best = -1;
+    for (let q = g.start[c], q1 = g.start[c + 1]; q < q1; q++) {
+      const it = g.items[q];
+      const h = this.itemHeight(it, x, z);
+      if (h !== h || h > lim) continue;
+      const p = edges[this.itemEdge(it)].style.prio;
+      if (h > bestH + 0.3 || (h > bestH - 0.3 && p > bestP)) {
+        bestH = h;
+        bestP = p;
+        best = it;
+      }
+    }
+    if (best < 0) return false;
+    const e = 0.25;
+    const hx = this.itemHeightLoose(best, x + e, z) - this.itemHeightLoose(best, x - e, z);
+    const hz = this.itemHeightLoose(best, x, z + e) - this.itemHeightLoose(best, x, z - e);
+    let nx = -hx / (2 * e), nz = -hz / (2 * e);
+    const inv = 1 / Math.sqrt(nx * nx + 1 + nz * nz);
+    nx *= inv;
+    nz *= inv;
+    const st = edges[this.itemEdge(best)].style;
+    out.height = bestH;
+    out.nx = nx;
+    out.ny = inv;
+    out.nz = nz;
+    out.surface = st.surface;
+    out.onRoad = st.kind !== 'rail';
+    return true;
+  }
+
+  deform(x: number, z: number, raw: number): number {
+    const g = this.dg;
+    const c = g.cellOf(x, z);
+    if (c < 0) return raw;
+    const net = this.net;
+    const edges = net.edges;
+    const dE = this.dEdge, dD = this.dDist, dS = this.dSeg;
+    let m = 0;
+    for (let q = g.start[c], q1 = g.start[c + 1]; q < q1; q++) {
+      const k = g.items[q];
+      const ei = net.sEdge[k];
+      const e = edges[ei];
+      const d = distSeg(x, z, net.sx0[k], net.sz0[k], net.sx1[k], net.sz1[k]) - e.style.hw;
+      if (d > this.eInf[ei]) continue;
+      let j = 0;
+      while (j < m && dE[j] !== ei) j++;
+      if (j < m) {
+        if (d < dD[j]) { dD[j] = d; dS[j] = k; }
+      } else if (m < dE.length) {
+        dE[m] = ei; dD[m] = d; dS[m] = k; m++;
+      }
+    }
+    if (m === 0) return raw;
+    let sw = 0, swt = 0, cap = Infinity;
+    const mCut = this.mCut, mFill = this.mFill;
+    for (let j = 0; j < m; j++) {
+      const e = edges[dE[j]];
+      const d = dD[j];
+      const H = net.heightOnSeg(dS[j], x, z);
+      const ch = e.chain;
+      if (ch === 'bridge' || ch === 'pier') {
+        const T = H - (ch === 'pier' ? 0.8 : 0.35);
+        if (d <= mCut && T < cap) cap = T;
+        continue;
+      }
+      const T = H - (e.style.kind === 'rail' ? 0.15 : ROAD_DEPTH);
+      if (d <= mCut && T < cap) cap = T;
+      const diff = raw - T;
+      let w: number;
+      if (diff > 0) {
+        const B = ch === 'tunnel' ? Math.min(25, Math.max(4, diff * 0.8)) : Math.min(10, Math.max(3, diff * 0.6 + 3));
+        w = fadeW(d, mCut, B);
+      } else {
+        const B = Math.min(10, Math.max(3, -diff * 0.6 + 3));
+        w = fadeW(d, mFill, B);
+      }
+      sw += w;
+      swt += w * (T - raw);
+    }
+    let h = raw + (sw > 1 ? swt / sw : swt);
+    if (h > cap) h = cap;
+    return h;
+  }
+
+  nearestRoad(
+    x: number,
+    z: number,
+    maxDist: number,
+  ): { k: number; t: number; d: number } | null {
+    const g = this.sg;
+    const net = this.net;
+    const cx0 = Math.max(0, Math.floor((x - maxDist - g.minX) / g.cell));
+    const cz0 = Math.max(0, Math.floor((z - maxDist - g.minZ) / g.cell));
+    const cx1 = Math.min(g.nx - 1, Math.floor((x + maxDist - g.minX) / g.cell));
+    const cz1 = Math.min(g.nz - 1, Math.floor((z + maxDist - g.minZ) / g.cell));
+    let best = maxDist, bk = -1, bt = 0;
+    for (let cz = cz0; cz <= cz1; cz++)
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const c = cz * g.nx + cx;
+        for (let q = g.start[c], q1 = g.start[c + 1]; q < q1; q++) {
+          const k = g.items[q];
+          if (k >= this.nSeg) continue;
+          const e = net.edges[net.sEdge[k]];
+          if (!e.style.drivable) continue;
+          const L = net.slen[k];
+          let t = L > 0 ? ((x - net.sx0[k]) * net.sdx[k] + (z - net.sz0[k]) * net.sdz[k]) / L : 0;
+          t = t < 0 ? 0 : t > 1 ? 1 : t;
+          const px = net.sx0[k] + (net.sx1[k] - net.sx0[k]) * t - x;
+          const pz = net.sz0[k] + (net.sz1[k] - net.sz0[k]) * t - z;
+          const d = Math.sqrt(px * px + pz * pz);
+          if (d < best) { best = d; bk = k; bt = t; }
+        }
+      }
+    return bk < 0 ? null : { k: bk, t: bt, d: best };
+  }
+}
+

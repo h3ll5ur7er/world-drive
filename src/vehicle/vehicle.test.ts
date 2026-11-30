@@ -1,0 +1,684 @@
+/**
+ * Headless vehicle scenario tests (Node + Rapier compat). Measured values are
+ * printed with `[measure]` so they can be read from `npx vitest run src/vehicle --silent=false`.
+ */
+import { beforeAll, describe, expect, test } from 'vitest';
+import type RAPIER from '@dimforge/rapier3d-compat';
+import { Surface } from '../core/types';
+import { DEFAULT_CAR } from '../core/config';
+import { FnGround, finiteState, H, initRapier, Sim, slopeNorth } from './testutil';
+
+let R: typeof RAPIER;
+beforeAll(async () => {
+  R = await initRapier();
+});
+
+const flat = () => new FnGround(() => 0);
+const log = (...a: unknown[]) => console.log('[measure]', ...a);
+const dist3 = (a: { x: number; y: number; z: number }, b: { x: number; y: number; z: number }) =>
+  Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+
+/** run with a check that the state stays finite */
+function runChecked(s: Sim, sec: number, fn?: (s: Sim) => void | boolean): void {
+  let bad = false;
+  s.run(sec, (ss) => {
+    if (ss.steps % 30 === 0 && !finiteState(ss.car)) bad = true;
+    return fn?.(ss);
+  });
+  expect(bad, 'non-finite state').toBe(false);
+  expect(finiteState(s.car)).toBe(true);
+}
+
+/** press clutch, select gear, (optionally) release */
+function selectGearManual(s: Sim, g: number): void {
+  s.input.clutch = 1;
+  s.run(0.3);
+  s.input.gearSelect = g;
+  s.run(0.05);
+}
+
+describe('standstill', () => {
+  test('settles at ride height on flat ground and stays still', () => {
+    const s = new Sim(R, flat(), { mode: 'manual' });
+    runChecked(s, 2);
+    const p0 = s.pos();
+    runChecked(s, 10);
+    const p = s.pos();
+    const d = dist3(p, p0);
+    const sp = DEFAULT_CAR;
+    // box bottom clearance at rest should be ≈ wheelRadius - rideHeight
+    const clearance = p.y - sp.height / 2;
+    log('flat: drift over 10 s (m)', d.toExponential(2), 'ground clearance (m)', clearance.toFixed(3), 'expected', (sp.wheelRadius - sp.rideHeight).toFixed(3));
+    expect(d).toBeLessThan(0.01);
+    expect(Math.abs(clearance - (sp.wheelRadius - sp.rideHeight))).toBeLessThan(0.03);
+    expect(Math.abs(s.tel.speed)).toBeLessThan(0.01);
+  });
+
+  for (const how of ['handbrake', 'brake', 'first-gear-engine-off', 'reverse-gear-engine-off-downhill'] as const) {
+    test(`15 % slope, held by ${how}: drift < 1 cm over 10 s`, () => {
+      const downhill = how.endsWith('downhill');
+      const s = new Sim(R, new FnGround(slopeNorth(0.15)), { mode: 'manual', heading: downhill ? Math.PI : 0 });
+      if (how === 'handbrake') s.input.handbrake = 1;
+      else if (how === 'brake') s.input.brake = 0.5;
+      else {
+        s.input.brake = 1;
+        selectGearManual(s, downhill ? -1 : 1);
+        s.input.toggleEngine = true; // engine off
+        s.run(0.5);
+        s.input.clutch = 0;
+        s.run(1.0);
+        s.input.brake = 0;
+        expect(s.tel.engineRunning).toBe(false);
+      }
+      runChecked(s, 1.5);
+      const p0 = s.pos();
+      runChecked(s, 10);
+      const d = dist3(s.pos(), p0);
+      log(`slope 15% ${how}: drift (m)`, d.toExponential(2));
+      expect(d).toBeLessThan(0.01);
+    });
+  }
+
+  test('no jitter at v≈0: velocities stay tiny on flat ground', () => {
+    const s = new Sim(R, flat(), { mode: 'manual' });
+    s.run(2);
+    let maxV = 0, maxW = 0;
+    runChecked(s, 5, (ss) => {
+      const v = ss.car.body.linvel();
+      const w = ss.car.body.angvel();
+      maxV = Math.max(maxV, Math.hypot(v.x, v.y, v.z));
+      maxW = Math.max(maxW, Math.hypot(w.x, w.y, w.z));
+    });
+    log('flat rest: max |v|', maxV.toExponential(2), 'max |w|', maxW.toExponential(2));
+    expect(maxV).toBeLessThan(0.002);
+    expect(maxW).toBeLessThan(0.002);
+  });
+});
+
+/** full-throttle run with test-side upshifts at `shiftRpm` (autoclutch) or the automatic's own logic */
+function accelRun(mode: 'manual-autoclutch' | 'automatic', seconds: number, shiftRpm = 6100) {
+  const s = new Sim(R, flat(), { mode });
+  s.run(0.5);
+  s.input.throttle = 1;
+  let t100 = -1, lastShift = -10;
+  const t0 = s.t;
+  runChecked(s, seconds, (ss) => {
+    const t = ss.tel;
+    if (mode === 'manual-autoclutch' && t.rpm > shiftRpm && t.gear >= 1 && t.gear < 6 && ss.t - lastShift > 0.6) {
+      ss.input.shiftUp = true;
+      lastShift = ss.t;
+    }
+    if (t100 < 0 && t.speed * 3.6 >= 100) t100 = ss.t - t0;
+  });
+  return { s, t100, vmax: s.speed() * 3.6 };
+}
+
+describe('performance', () => {
+  test('0-100 km/h with auto-clutch is 8–11 s', () => {
+    const { t100 } = accelRun('manual-autoclutch', 14);
+    log('0-100 km/h manual-autoclutch (s)', t100.toFixed(2));
+    expect(t100).toBeGreaterThan(8);
+    expect(t100).toBeLessThan(11);
+  });
+
+  test('0-100 km/h with automatic is 8–11.5 s and it upshifts by itself', () => {
+    const { s, t100 } = accelRun('automatic', 14);
+    log('0-100 km/h automatic (s)', t100.toFixed(2), 'gear at 14 s', s.tel.gear);
+    expect(t100).toBeGreaterThan(8);
+    expect(t100).toBeLessThan(11.5);
+    expect(s.tel.gear).toBeGreaterThanOrEqual(3);
+  });
+
+  test('top speed is plausible (~200 km/h)', () => {
+    const { s, vmax } = accelRun('automatic', 90);
+    log('speed after 90 s full throttle (km/h)', vmax.toFixed(1), 'gear', s.tel.gear, 'rpm', s.tel.rpm.toFixed(0));
+    expect(vmax).toBeGreaterThan(185);
+    expect(vmax).toBeLessThan(225);
+  });
+
+  test('coast-down from 100 km/h in neutral loses a plausible amount of speed', () => {
+    const s = new Sim(R, flat(), { mode: 'manual' });
+    const v0 = 100 / 3.6;
+    s.car.body.setLinvel({ x: 0, y: 0, z: -v0 }, true);
+    for (let i = 0; i < 4; i++) s.car.extra.wheelOmega[i] = v0 / DEFAULT_CAR.wheelRadius;
+    runChecked(s, 10);
+    const v = s.speed() * 3.6;
+    log('coast-down 100 km/h → after 10 s (km/h)', v.toFixed(1));
+    expect(v).toBeGreaterThan(70);
+    expect(v).toBeLessThan(90);
+  });
+});
+
+function brakeTest(surface: Surface): number {
+  const s = new Sim(R, new FnGround(() => 0, () => surface), { mode: 'manual' });
+  const v0 = 100 / 3.6;
+  s.run(0.3);
+  s.car.body.setLinvel({ x: 0, y: 0, z: -v0 }, true);
+  for (let i = 0; i < 4; i++) s.car.extra.wheelOmega[i] = v0 / DEFAULT_CAR.wheelRadius;
+  s.input.brake = 0.0001; // analog: full pressure immediately below
+  s.run(0.05);
+  const z0 = s.pos().z;
+  s.input.brake = 0.999;
+  runChecked(s, 20, (ss) => ss.car.body.linvel().z > -0.05);
+  return z0 - s.pos().z;
+}
+
+describe('brakes', () => {
+  test('100–0 km/h on asphalt in 36–45 m, longer on gravel / grass', () => {
+    const asphalt = brakeTest(Surface.Asphalt);
+    const gravel = brakeTest(Surface.Gravel);
+    const grass = brakeTest(Surface.Grass);
+    log('braking 100-0 (m): asphalt', asphalt.toFixed(1), 'gravel', gravel.toFixed(1), 'grass', grass.toFixed(1));
+    expect(asphalt).toBeGreaterThan(36);
+    expect(asphalt).toBeLessThan(45);
+    expect(gravel).toBeGreaterThan(asphalt * 1.3);
+    expect(grass).toBeGreaterThan(asphalt * 1.7);
+  });
+
+  test('handbrake locks the rear wheels', () => {
+    const s = new Sim(R, flat(), { mode: 'manual' });
+    const v0 = 50 / 3.6;
+    s.car.body.setLinvel({ x: 0, y: 0, z: -v0 }, true);
+    for (let i = 0; i < 4; i++) s.car.extra.wheelOmega[i] = v0 / DEFAULT_CAR.wheelRadius;
+    s.input.handbrake = 1;
+    runChecked(s, 0.5);
+    const w = s.car.extra.wheelOmega;
+    log('handbrake at 50 km/h: wheel omegas', Array.from(w).map((x) => x.toFixed(1)).join(', '), 'rear skid', s.tel.wheels[2].skid.toFixed(2));
+    expect(Math.abs(w[2])).toBeLessThan(0.5);
+    expect(Math.abs(w[0])).toBeGreaterThan(20);
+    expect(s.tel.wheels[2].skid).toBeGreaterThan(0.5);
+  });
+});
+
+describe('manual gearbox & clutch', () => {
+  test('idle creep in 1st and reverse with the clutch released (keyboard) is 6–8 km/h', () => {
+    for (const g of [1, -1]) {
+      const s = new Sim(R, flat(), { mode: 'manual' });
+      selectGearManual(s, g);
+      s.input.clutch = 0;
+      runChecked(s, 10);
+      const v = s.speed() * 3.6;
+      log(`idle creep gear ${g} (km/h)`, v.toFixed(2), 'rpm', s.tel.rpm.toFixed(0), 'stalls', s.car.extra.stallCount);
+      expect(s.tel.engineRunning).toBe(true);
+      expect(Math.abs(v)).toBeGreaterThan(6);
+      expect(Math.abs(v)).toBeLessThan(8.5);
+      expect(Math.sign(v)).toBe(g);
+    }
+  });
+
+  test('quick clutch release in 1st without throttle on a 10 % uphill stalls', () => {
+    const s = new Sim(R, new FnGround(slopeNorth(0.1)), { mode: 'manual' });
+    s.input.handbrake = 1;
+    selectGearManual(s, 1);
+    // analog pedal released within ~0.15 s
+    let stalledSeen = false;
+    runChecked(s, 3, (ss) => {
+      ss.input.clutch = Math.max(0, 1 - (ss.t - 0.4) / 0.15) || 0;
+      if (ss.input.clutch < 0.6) ss.input.handbrake = 0;
+      if (ss.tel.stalled) stalledSeen = true;
+    });
+    log('quick release uphill: stalled', !s.tel.engineRunning, 'stallCount', s.car.extra.stallCount);
+    expect(s.tel.engineRunning).toBe(false);
+    expect(stalledSeen).toBe(true);
+  });
+
+  test('keyboard clutch release without throttle on a 10 % uphill (handbrake on) still stalls', () => {
+    const s = new Sim(R, new FnGround(slopeNorth(0.1)), { mode: 'manual' });
+    s.input.handbrake = 1;
+    selectGearManual(s, 1);
+    s.input.clutch = 0;
+    runChecked(s, 5);
+    expect(s.tel.engineRunning).toBe(false);
+  });
+
+  test('hill start on 10 %: throttle + progressive clutch + handbrake release, rollback < 30 cm', () => {
+    const s = new Sim(R, new FnGround(slopeNorth(0.1)), { mode: 'manual' });
+    s.input.handbrake = 1;
+    selectGearManual(s, 1);
+    const z0 = s.pos().z;
+    let maxBack = 0;
+    const tStart = s.t;
+    runChecked(s, 8, (ss) => {
+      const t = ss.t - tStart;
+      ss.input.throttle = t > 0.2 ? 0.35 : 0;
+      // pedal: quickly to 0.68 (bite), then progressively to 0.4 over 1.5 s, then out
+      ss.input.clutch = t < 0.3 ? 1 : t < 0.6 ? 0.68 : t < 2.1 ? 0.68 - ((t - 0.6) / 1.5) * 0.28 : t < 2.6 ? 0.4 - (t - 2.1) * 0.8 : 0;
+      if (ss.input.clutch < 0.6 && ss.car.extra.clutchEngagement > 0.08) ss.input.handbrake = 0;
+      maxBack = Math.max(maxBack, ss.pos().z - z0); // +Z = downhill (south)
+    });
+    const climbed = z0 - s.pos().z;
+    log('hill start 10 %: rollback (m)', maxBack.toFixed(3), 'climbed in 8 s (m)', climbed.toFixed(1), 'running', s.tel.engineRunning, 'v', (s.speed() * 3.6).toFixed(1));
+    expect(s.tel.engineRunning).toBe(true);
+    expect(maxBack).toBeLessThan(0.3);
+    expect(climbed).toBeGreaterThan(5);
+  });
+
+  test('hill start fumble: releasing the handbrake with the clutch still pressed rolls back', () => {
+    const s = new Sim(R, new FnGround(slopeNorth(0.1)), { mode: 'manual' });
+    s.input.handbrake = 1;
+    selectGearManual(s, 1);
+    s.run(0.5);
+    const z0 = s.pos().z;
+    s.input.handbrake = 0;
+    runChecked(s, 2);
+    log('fumble: rolled back (m)', (s.pos().z - z0).toFixed(2));
+    expect(s.pos().z - z0).toBeGreaterThan(1);
+  });
+
+  test('shifting without the clutch is refused in manual; with the clutch it works', () => {
+    const s = new Sim(R, flat(), { mode: 'manual' });
+    s.run(0.2);
+    s.input.shiftUp = true;
+    s.run(0.1);
+    expect(s.tel.gear).toBe(0);
+    expect(s.car.extra.shiftRefused).toBe(true);
+    expect(s.car.extra.shiftRefusedReason).toBe('clutch');
+    s.input.clutch = 1;
+    s.run(0.3);
+    s.input.shiftUp = true;
+    s.run(0.1);
+    expect(s.tel.gear).toBe(1);
+    // pulling into neutral never needs the clutch
+    s.input.clutch = 0;
+    s.run(0.5);
+    s.input.gearSelect = 0;
+    s.run(0.1);
+    expect(s.tel.gear).toBe(0);
+  });
+
+  test('stall → restart needs clutch pressed (or neutral) in manual', () => {
+    const s = new Sim(R, flat(), { mode: 'manual' });
+    s.input.brake = 1;
+    selectGearManual(s, 1);
+    s.input.clutch = 0;
+    runChecked(s, 4);
+    expect(s.tel.engineRunning).toBe(false);
+    expect(s.car.extra.stallCount).toBe(1);
+    s.input.toggleEngine = true;
+    s.run(0.5);
+    expect(s.tel.engineRunning).toBe(false);
+    expect(s.car.extra.startRefused).toBe(true);
+    s.input.clutch = 1;
+    s.run(0.3);
+    s.input.toggleEngine = true;
+    runChecked(s, 1.5);
+    expect(s.tel.engineRunning).toBe(true);
+    expect(s.tel.rpm).toBeGreaterThan(650);
+    log('restart: rpm after 1.5 s', s.tel.rpm.toFixed(0));
+  });
+
+  test('engine braking and rev limiter', () => {
+    const s = new Sim(R, flat(), { mode: 'manual' });
+    s.input.throttle = 1;
+    runChecked(s, 2);
+    log('neutral full throttle rpm', s.tel.rpm.toFixed(0));
+    expect(s.tel.rpm).toBeLessThan(DEFAULT_CAR.redlineRpm + 400);
+    expect(s.tel.rpm).toBeGreaterThan(DEFAULT_CAR.redlineRpm - 400);
+  });
+});
+
+describe('automated modes', () => {
+  test('auto-clutch: pulls away smoothly from rest without stalling and does not creep after teleport', () => {
+    const s = new Sim(R, flat());
+    runChecked(s, 3);
+    expect(Math.abs(s.speed())).toBeLessThan(0.01);
+    s.input.throttle = 0.3;
+    let maxJerk = 0, prevA = 0;
+    runChecked(s, 4, (ss) => {
+      if (ss.steps % 2 === 0) {
+        const a = ss.tel.accelLong;
+        maxJerk = Math.max(maxJerk, Math.abs(a - prevA) / (2 * H));
+        prevA = a;
+      }
+    });
+    log('auto-clutch 30 % throttle launch: v after 4 s (km/h)', (s.speed() * 3.6).toFixed(1), 'max jerk (g/s)', maxJerk.toFixed(2));
+    expect(s.tel.engineRunning).toBe(true);
+    expect(s.speed() * 3.6).toBeGreaterThan(15);
+    expect(maxJerk).toBeLessThan(5);
+  });
+
+  test('auto-clutch: braking to a stop in 3rd does not stall', () => {
+    const s = new Sim(R, flat());
+    s.input.throttle = 1;
+    s.run(1);
+    s.input.shiftUp = true;
+    s.run(1.5);
+    s.input.shiftUp = true;
+    s.run(2);
+    expect(s.tel.gear).toBe(3);
+    s.input.throttle = 0;
+    s.input.brake = 1;
+    runChecked(s, 5);
+    log('auto-clutch stop in 3rd: running', s.tel.engineRunning, 'rpm', s.tel.rpm.toFixed(0));
+    expect(s.tel.engineRunning).toBe(true);
+    expect(Math.abs(s.speed())).toBeLessThan(0.05);
+  });
+
+  test('automatic: D creeps, brake holds, R reverses, N rolls', () => {
+    const s = new Sim(R, flat(), { mode: 'automatic' });
+    s.input.brake = 1;
+    s.run(1);
+    s.input.brake = 0;
+    runChecked(s, 6);
+    const vCreep = s.speed() * 3.6;
+    s.input.brake = 1;
+    runChecked(s, 2);
+    expect(Math.abs(s.speed())).toBeLessThan(0.05);
+    s.input.shiftDown = true; // D → N
+    s.run(0.1);
+    expect(s.car.extra.selector).toBe('N');
+    s.input.shiftDown = true; // N → R
+    s.run(0.1);
+    expect(s.car.extra.selector).toBe('R');
+    s.input.brake = 0;
+    s.input.throttle = 0.2;
+    runChecked(s, 3);
+    const vRev = s.speed() * 3.6;
+    log('automatic creep in D (km/h)', vCreep.toFixed(1), 'reverse with 20 % throttle (km/h)', vRev.toFixed(1));
+    expect(vCreep).toBeGreaterThan(4);
+    expect(vCreep).toBeLessThan(9);
+    expect(vRev).toBeLessThan(-3);
+  });
+
+  test('automatic: kick-down', () => {
+    const s = new Sim(R, flat(), { mode: 'automatic' });
+    s.input.throttle = 0.3;
+    runChecked(s, 15);
+    const gCruise = s.tel.gear;
+    s.input.throttle = 1;
+    runChecked(s, 1.2);
+    log('kick-down: gear', gCruise, '→', s.tel.gear, 'at', (s.speed() * 3.6).toFixed(0), 'km/h');
+    expect(s.tel.gear).toBeLessThan(gCruise);
+  });
+});
+
+/** fit circle radius: mean distance of points from their centroid */
+function circleRadius(pts: { x: number; z: number }[]): number {
+  let cx = 0, cz = 0;
+  for (const p of pts) { cx += p.x; cz += p.z; }
+  cx /= pts.length; cz /= pts.length;
+  let r = 0;
+  for (const p of pts) r += Math.hypot(p.x - cx, p.z - cz);
+  return r / pts.length;
+}
+
+describe('steering', () => {
+  test('full-lock low-speed circle matches Ackermann geometry within 5 %', () => {
+    const s = new Sim(R, flat(), { mode: 'automatic' });
+    const sp = DEFAULT_CAR;
+    s.input.brake = 1; // touching the brake releases the post-teleport hold
+    s.run(0.3);
+    s.input.brake = 0;
+    s.input.steer = 1;
+    s.input.steerAnalog = true;
+    runChecked(s, 8); // creep into steady state
+    const pts: { x: number; z: number }[] = [];
+    const q = { x: 0, y: 0, z: 0 };
+    runChecked(s, 14, (ss) => {
+      if (ss.steps % 6) return;
+      const t = ss.car.body.translation(), r = ss.car.body.rotation();
+      // rear axle midpoint = origin + R * (0,0,+wb/2)
+      const z = sp.wheelbase / 2;
+      q.x = 2 * (r.x * r.z + r.y * r.w) * z; q.z = (1 - 2 * (r.x * r.x + r.y * r.y)) * z;
+      pts.push({ x: t.x + q.x, z: t.z + q.z });
+    });
+    const rMeas = circleRadius(pts);
+    const rAck = sp.wheelbase / Math.tan(sp.maxSteer);
+    // kerb-to-kerb: outer front wheel path + half tyre width
+    const rOuterFront = Math.hypot(rAck + sp.track / 2, sp.wheelbase) + sp.wheelWidth / 2;
+    log('full-lock circle: rear-axle radius measured', rMeas.toFixed(2), 'Ackermann', rAck.toFixed(2), 'kerb-to-kerb turning circle (m)', (2 * rOuterFront).toFixed(2), 'speed', (s.speed() * 3.6).toFixed(1));
+    expect(Math.abs(rMeas - rAck) / rAck).toBeLessThan(0.05);
+  });
+
+  test('keyboard steering with assist: smooth, full lock at parking speed, limited at speed', () => {
+    const s = new Sim(R, flat(), { mode: 'automatic' });
+    s.input.steer = 1;
+    s.run(0.1);
+    const partial = s.tel.steer;
+    s.run(1);
+    expect(partial).toBeGreaterThan(0.1);
+    expect(partial).toBeLessThan(0.5);
+    expect(s.tel.steer).toBeCloseTo(1, 2);
+    s.input.steer = 0;
+    s.run(1);
+    expect(Math.abs(s.tel.steer)).toBeLessThan(1e-6);
+  });
+});
+
+function cornerRun(kmh: number, steer: number) {
+  const s = new Sim(R, flat(), { mode: 'automatic' });
+  s.input.steerAnalog = true;
+  let yawSum = 0, n = 0, vSum = 0;
+  runChecked(s, 35, (ss) => {
+    const v = ss.tel.speed * 3.6;
+    ss.input.throttle = Math.max(0, Math.min(1, (kmh - v) * 0.15 + 0.2));
+    if (v > kmh * 0.9) ss.input.steer = steer;
+    if (ss.t > 25) {
+      yawSum += ss.car.body.angvel().y;
+      vSum += ss.tel.speed;
+      n++;
+    }
+  });
+  return { radius: vSum / n / Math.abs(yawSum / n), latG: s.tel.accelLat };
+}
+
+describe('handling', () => {
+  test('heading convention: teleport heading π/2 drives east (+X)', () => {
+    const s = new Sim(R, flat(), { mode: 'automatic', heading: Math.PI / 2 });
+    s.input.throttle = 0.5;
+    runChecked(s, 3);
+    const p = s.pos();
+    expect(p.x).toBeGreaterThan(5);
+    expect(Math.abs(p.z)).toBeLessThan(0.5);
+  });
+
+  test('FWD default understeers: constant steer → radius grows with speed; lateral grip ~0.8–1 g', () => {
+    const slow = cornerRun(15, 0.15);
+    const fast = cornerRun(80, 0.15);
+    log('constant steer 0.15: radius at 15 km/h', slow.radius.toFixed(1), 'm, at 80 km/h', fast.radius.toFixed(1), 'm, lat', fast.latG.toFixed(2), 'g');
+    expect(fast.radius).toBeGreaterThan(slow.radius * 1.4);
+    expect(Math.abs(fast.latG)).toBeGreaterThan(0.75);
+    expect(Math.abs(fast.latG)).toBeLessThan(1.05);
+  });
+
+  test('lift-off mid-corner rotates the car mildly, no spin', () => {
+    const s = new Sim(R, flat(), { mode: 'manual-autoclutch' });
+    s.input.steerAnalog = true;
+    let yawBefore = 0, yawMax = 0;
+    runChecked(s, 16, (ss) => {
+      const v = ss.tel.speed * 3.6;
+      if (ss.tel.rpm > 5500 && ss.tel.gear < 3 && !ss.car.extra.shifting) ss.input.shiftUp = true;
+      ss.input.throttle = ss.t < 12 ? Math.max(0, Math.min(1, (80 - v) * 0.15 + 0.3)) : 0;
+      if (ss.t > 6) ss.input.steer = 0.12;
+      const yaw = Math.abs(ss.car.body.angvel().y);
+      if (ss.t > 11.9 && ss.t < 12) yawBefore = yaw;
+      if (ss.t > 12) yawMax = Math.max(yawMax, yaw);
+    });
+    log('lift-off at ~0.85 g: yaw rate before', yawBefore.toFixed(3), 'max after', yawMax.toFixed(3), 'rad/s');
+    expect(yawMax).toBeGreaterThan(yawBefore * 1.05);
+    expect(yawMax).toBeLessThan(yawBefore * 1.6);
+  });
+
+  test('handbrake turn: rears lock and the car rotates', () => {
+    const s = new Sim(R, flat(), { mode: 'automatic' });
+    s.input.throttle = 1;
+    s.input.steerAnalog = true;
+    s.run(8, (ss) => ss.tel.speed > 40 / 3.6);
+    const r0 = s.car.body.rotation();
+    const h0 = Math.atan2(2 * (r0.w * r0.y + r0.x * r0.z), 1 - 2 * (r0.y * r0.y + r0.z * r0.z));
+    s.input.throttle = 0;
+    s.input.steer = -1;
+    s.input.handbrake = 1;
+    let maxSkid = 0;
+    runChecked(s, 1.5, (ss) => {
+      maxSkid = Math.max(maxSkid, ss.tel.wheels[2].skid);
+    });
+    const r1 = s.car.body.rotation();
+    const h1 = Math.atan2(2 * (r1.w * r1.y + r1.x * r1.z), 1 - 2 * (r1.y * r1.y + r1.z * r1.z));
+    const dh = Math.abs(((h1 - h0 + 3 * Math.PI) % (2 * Math.PI)) - Math.PI);
+    log('handbrake turn from 40 km/h: heading change in 1.5 s (deg)', ((dh * 180) / Math.PI).toFixed(0), 'max rear skid', maxSkid.toFixed(2));
+    expect(dh).toBeGreaterThan((70 * Math.PI) / 180);
+    expect(maxSkid).toBeGreaterThan(0.8);
+  });
+});
+
+describe('robustness', () => {
+  test('50 km/h straight over a bumpy road stays stable', () => {
+    const bumps = (x: number, z: number) => 0.04 * Math.sin(z * 1.7) + 0.03 * Math.sin(z * 0.43 + x * 0.9) + 0.02 * Math.sin(z * 3.1 + 1);
+    const s = new Sim(R, new FnGround(bumps), { mode: 'automatic' });
+    s.input.throttle = 1;
+    s.run(6, (ss) => ss.tel.speed > 50 / 3.6);
+    let maxRoll = 0, maxW = 0, minLoad = 1e9;
+    const x0 = s.pos().x;
+    runChecked(s, 20, (ss) => {
+      const v = ss.tel.speed * 3.6;
+      ss.input.throttle = Math.max(0, Math.min(1, (50 - v) * 0.2 + 0.25));
+      const r = ss.car.body.rotation();
+      const upY = 1 - 2 * (r.x * r.x + r.z * r.z);
+      maxRoll = Math.max(maxRoll, Math.acos(Math.min(1, upY)));
+      const w = ss.car.body.angvel();
+      maxW = Math.max(maxW, Math.hypot(w.x, w.y, w.z));
+      for (const l of ss.car.extra.wheelLoad) minLoad = Math.min(minLoad, l);
+    });
+    const lat = Math.abs(s.pos().x - x0);
+    log('bumpy 50 km/h: max tilt (deg)', ((maxRoll * 180) / Math.PI).toFixed(2), 'max |w|', maxW.toFixed(2), 'lateral drift over ~280 m (m)', lat.toFixed(2), 'min wheel load (N)', minLoad.toFixed(0));
+    expect(maxRoll).toBeLessThan((6 * Math.PI) / 180);
+    expect(maxW).toBeLessThan(1);
+    expect(lat).toBeLessThan(1.5);
+  });
+
+  test('1 m drop and a steep ramp do not explode', () => {
+    // flat until z=-20, then a 1 m drop, then a 35 % ramp up 2 m with a sharp crest
+    const g = (_x: number, z: number) => {
+      if (z > -20) return 0;
+      if (z > -40) return -1;
+      if (z > -45.7) return -1 + (-40 - z) * 0.35;
+      return 1;
+    };
+    const s = new Sim(R, new FnGround(g), { mode: 'automatic' });
+    s.input.throttle = 1;
+    let maxV = 0, maxW = 0;
+    runChecked(s, 8, (ss) => {
+      const v = ss.car.body.linvel(), w = ss.car.body.angvel();
+      maxV = Math.max(maxV, Math.hypot(v.x, v.y, v.z));
+      maxW = Math.max(maxW, Math.hypot(w.x, w.y, w.z));
+    });
+    const r = s.car.body.rotation();
+    const upY = 1 - 2 * (r.x * r.x + r.z * r.z);
+    log('drop + ramp: max |v|', maxV.toFixed(1), 'max |w|', maxW.toFixed(2), 'final up.y', upY.toFixed(3), 'z', s.pos().z.toFixed(1));
+    expect(maxV).toBeLessThan(40);
+    expect(maxW).toBeLessThan(6);
+    expect(upY).toBeGreaterThan(0.9);
+    expect(s.pos().z).toBeLessThan(-50);
+  });
+
+  test('hitting a static box at 30 km/h stops the car and reports the impact', () => {
+    const s = new Sim(R, flat(), { mode: 'automatic' });
+    s.world.createCollider(R.ColliderDesc.cuboid(3, 1.5, 0.5).setTranslation(0, 1.5, -40));
+    s.input.throttle = 1;
+    s.run(8, (ss) => ss.tel.speed > 30 / 3.6);
+    const v0 = s.speed();
+    s.input.throttle = 0;
+    let maxImpact = 0;
+    runChecked(s, 4, (ss) => {
+      if (ss.steps % 2 === 0) maxImpact = Math.max(maxImpact, ss.tel.impact);
+    });
+    log('box impact at', (v0 * 3.6).toFixed(1), 'km/h: max telemetry.impact (m/s)', maxImpact.toFixed(2), 'final speed', s.speed().toFixed(2), 'front z', (s.pos().z - DEFAULT_CAR.length / 2).toFixed(2));
+    expect(maxImpact).toBeGreaterThan(4);
+    expect(Math.abs(s.speed())).toBeLessThan(1);
+    expect(s.pos().z - DEFAULT_CAR.length / 2).toBeGreaterThan(-39.6);
+  });
+
+  test('ground sampler returning false freezes the car (no NaNs) and it resumes when data arrives', () => {
+    const ground = flat();
+    let loaded = false;
+    ground.available = () => loaded;
+    const s = new Sim(R, ground, { mode: 'automatic' });
+    const p0 = s.pos();
+    s.input.throttle = 1;
+    runChecked(s, 3);
+    expect(s.car.extra.frozen).toBe(true);
+    expect(dist3(s.pos(), p0)).toBeLessThan(0.05);
+    loaded = true;
+    s.car.teleport(0, 0, 0);
+    runChecked(s, 3);
+    expect(s.car.extra.frozen).toBe(false);
+    expect(s.speed()).toBeGreaterThan(5);
+    // driving into an unloaded area stops (holds) the car
+    ground.available = (_x, z) => z > -60;
+    runChecked(s, 8);
+    expect(s.car.extra.frozen).toBe(true);
+    expect(finiteState(s.car)).toBe(true);
+    log('freeze: held at z', s.pos().z.toFixed(1));
+  });
+
+  test('rollover is recoverable with teleport', () => {
+    const s = new Sim(R, flat(), { mode: 'automatic' });
+    // flip it onto its roof
+    s.car.body.setRotation({ x: 0, y: 0, z: 1, w: 0 }, true);
+    s.car.body.setTranslation({ x: 0, y: 2, z: 0 }, true);
+    runChecked(s, 4);
+    const y = s.pos().y;
+    log('upside down resting height (m)', y.toFixed(2));
+    expect(y).toBeGreaterThan(0.3); // roof on the ground, not sunk
+    s.car.teleport(5, 5, 1);
+    runChecked(s, 2);
+    const r = s.car.body.rotation();
+    expect(1 - 2 * (r.x * r.x + r.z * r.z)).toBeGreaterThan(0.99);
+  });
+});
+
+function scriptedDrive(): number[] {
+  const ground = new FnGround((x, z) => 2 * Math.sin(x * 0.02) + 1.5 * Math.cos(z * 0.015) + 0.03 * Math.sin(x * 1.3 + z * 0.7));
+  const s = new Sim(R, ground, { mode: 'manual-autoclutch' });
+  s.run(60, (ss) => {
+    const t = ss.t;
+    ss.input.throttle = 0.5 + 0.5 * Math.sin(t * 0.3);
+    ss.input.brake = t % 15 > 12 ? 0.6 : 0;
+    ss.input.steer = 0.6 * Math.sin(t * 0.4);
+    ss.input.steerAnalog = true;
+    if (ss.steps % 60 === 0) {
+      if (ss.tel.rpm > 4500 && ss.tel.gear < 5) ss.input.shiftUp = true;
+      else if (ss.tel.rpm < 1400 && ss.tel.gear > 1) ss.input.shiftDown = true;
+    }
+  });
+  const p = s.car.body.translation(), q = s.car.body.rotation();
+  const out = [p.x, p.y, p.z, q.x, q.y, q.z, q.w, s.tel.rpm, s.tel.odometer];
+  s.dispose();
+  return out;
+}
+
+describe('determinism & cost', () => {
+  test('a 60 s scripted drive is deterministic', () => {
+    const a = scriptedDrive();
+    const b = scriptedDrive();
+    log('60 s drive end state', a.map((v) => v.toFixed(3)).join(', '));
+    expect(a.every(Number.isFinite)).toBe(true);
+    expect(b).toEqual(a);
+    expect(a[8]).toBeGreaterThan(300); // actually drove somewhere
+  });
+
+  test('CPU cost per physics step', () => {
+    const s = new Sim(R, new FnGround((x, z) => 0.05 * Math.sin(x) * Math.cos(z * 0.7)), { mode: 'automatic' });
+    s.input.throttle = 0.6;
+    s.input.steer = 0.3;
+    s.input.steerAnalog = true;
+    s.car.setInput(s.input);
+    s.run(1);
+    const N = 6000;
+    let tVeh = 0, tAll = 0;
+    for (let k = 0; k < N; k++) {
+      const a = performance.now();
+      s.car.prePhysics(H);
+      const b = performance.now();
+      s.world.step();
+      const c = performance.now();
+      s.car.postPhysics(H);
+      const d = performance.now();
+      tVeh += b - a + (d - c);
+      tAll += d - a;
+    }
+    log('per step: vehicle code (ms)', (tVeh / N).toFixed(4), 'incl. world.step (ms)', (tAll / N).toFixed(4));
+    expect(tVeh / N).toBeLessThan(0.1);
+  });
+});

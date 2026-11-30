@@ -117,11 +117,16 @@ export class Uploader {
     this.run(mine);
   }
 
-  /** Execute up to `budget` queued copies (call once per frame). */
-  flush(budget: number): void {
-    const n = Math.min(budget, this.q.length);
-    if (!n) return;
-    this.run(this.q.splice(0, n));
+  /** Execute up to `budget` queued copies (call once per frame), stopping early after `maxMs`. */
+  flush(budget: number, maxMs = 4): void {
+    const t0 = performance.now();
+    while (budget > 0 && this.q.length) {
+      // copies into the same texture are batched (one mip regeneration)
+      const n = Math.min(budget, this.q.length, 4);
+      this.run(this.q.splice(0, n));
+      budget -= n;
+      if (performance.now() - t0 > maxMs) break;
+    }
   }
 
   private run(batch: Upload[]): void {

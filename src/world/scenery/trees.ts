@@ -69,7 +69,7 @@ function jitter(g: THREE.BufferGeometry, amount: number, seed: number): THREE.Bu
   return g;
 }
 
-const TRUNK: [number, number, number] = [0.3, 0.2, 0.13];
+const TRUNK: [number, number, number] = [0.075, 0.055, 0.04];
 
 function makeSpecies(): THREE.BufferGeometry[] {
   const lin = (hex: number) => new THREE.Color(hex);
@@ -80,7 +80,7 @@ function makeSpecies(): THREE.BufferGeometry[] {
     new THREE.ConeGeometry(0.175, 0.42, 6, 1, true).translate(0, 0.38 + 0.21, 0).rotateY(0.45),
     new THREE.ConeGeometry(0.115, 0.36, 5, 1, true).translate(0, 0.64 + 0.18, 0).rotateY(0.9),
   ];
-  const needle = lin(0x2a4a24);
+  const needle = lin(0x26422a);
   const conifer = mergeGeometries([
     colorize(cTrunk, () => TRUNK),
     ...cones.map((g) =>
@@ -93,7 +93,7 @@ function makeSpecies(): THREE.BufferGeometry[] {
 
   // broadleaf: unit height, two jittered blobs
   const bTrunk = new THREE.CylinderGeometry(0.025, 0.04, 0.5, 4, 1, true).translate(0, 0.25, 0);
-  const leaf = lin(0x4a6e2c);
+  const leaf = lin(0x3f5f28);
   const blob = (r: number, x: number, y: number, z: number, sy: number, seed: number) => {
     const g = new THREE.IcosahedronGeometry(r, 0);
     jitter(g, r * 0.35, seed);
@@ -111,7 +111,7 @@ function makeSpecies(): THREE.BufferGeometry[] {
 
   // poplar: narrow
   const pTrunk = new THREE.CylinderGeometry(0.018, 0.028, 0.3, 4, 1, true).translate(0, 0.15, 0);
-  const pleaf = lin(0x4f7330);
+  const pleaf = lin(0x46672c);
   const pg = new THREE.IcosahedronGeometry(0.5, 0);
   jitter(pg, 0.12, 41);
   pg.scale(0.2, 0.78, 0.2).translate(0, 0.6, 0);
@@ -183,12 +183,12 @@ export async function buildTrees(
   for (const a of vc.landcover) {
     if (a.cls === 'wood') for (const p of a.polygons) rasterizePolygon(vg, veg, p, 1);
   }
-  if (slicer.due()) await slicer.yield();
+  if (slicer.due()) await slicer.yield('veg-raster');
 
   const bg = new GridSpec(b.minX - M, b.minZ - M, b.maxX + M, b.maxZ + M, 2);
   const bmask = new Uint8Array(bg.nx * bg.nz);
   for (const f of vc.buildings) rasterizePolygon(bg, bmask, f.rings, 1);
-  if (slicer.due()) await slicer.yield();
+  if (slicer.due()) await slicer.yield('bld-raster');
 
   const roadMask = new Uint8Array(vg.nx * vg.nz);
   for (const r of vc.roads) {
@@ -196,7 +196,7 @@ export async function buildTrees(
     rasterizePolyline(vg, roadMask, r.points, Math.max(2.5, ROAD_HW[r.cls] ?? 3), 1);
   }
   const roadDist = distanceField(vg, { mask: roadMask, value: 1 }, 400);
-  if (slicer.due()) await slicer.yield();
+  if (slicer.due()) await slicer.yield('road-dist');
 
   const roadDistAt = (x: number, z: number): number => {
     const k = vg.index(x, z);
@@ -236,9 +236,9 @@ export async function buildTrees(
   };
   const deep = q === 'high' ? 0.22 : q === 'medium' ? 0.15 : 0.1;
   addGrid(S, 1000, (c) => c === 1, (_c, d) => (d < 60 ? 1 : d > 180 ? deep : 1 - ((1 - deep) * (d - 60)) / 120));
-  if (slicer.due()) await slicer.yield();
+  if (slicer.due()) await slicer.yield('grid-wood');
   addGrid(20, 2000, (c) => c === 2 || c === 3, (c) => (c === 2 ? 0.45 : 0.22));
-  if (slicer.due()) await slicer.yield();
+  if (slicer.due()) await slicer.yield('grid-sparse');
 
   const nC = cand.length / 6;
   let wsum = 0;
@@ -288,7 +288,7 @@ export async function buildTrees(
       const trunkR = Math.max(0.18, W * (sp === Species.Broadleaf ? 0.035 : 0.06));
       colliders.push({ d, c: { x, y: y - 0.25, z, radius: Math.min(trunkR, 0.6), height: Math.min(H, 6) } });
     }
-    if ((c & 255) === 255 && slicer.due()) await slicer.yield();
+    if ((c & 255) === 255 && slicer.due()) await slicer.yield('accept');
   }
   colliders.sort((a, bb) => a.d - bb.d);
   const cylinders = colliders.slice(0, MAX_COLLIDERS).map((c) => c.c);

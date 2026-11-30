@@ -47,11 +47,15 @@ class DemCache {
         if (e === undefined || (typeof e === 'number' && now >= e)) {
           ok = false;
           const p = fetchDemTile(this.zoom, tx, ty)
-            .then((t) => void this.tiles.set(key, t))
+            .then((t) => {
+              this.tiles.set(key, t);
+              this.lastTx = NaN;
+            })
             .catch((err: Error) => {
               // 404 = no land data (open ocean)
               if (/HTTP 404/.test(err.message)) this.tiles.set(key, 'sea');
               else this.tiles.set(key, performance.now() + 8000);
+              this.lastTx = NaN;
             });
           this.tiles.set(key, p);
         } else if (typeof e === 'number' || e instanceof Promise) ok = false;
@@ -59,12 +63,23 @@ class DemCache {
     return ok;
   }
 
+  private lastTx = NaN;
+  private lastTy = NaN;
+  private lastData: Float32Array | null = null;
+
   private px(gi: number, gj: number): number {
     const ts = this.ts;
     const tx = Math.floor(gi / ts), ty = Math.floor(gj / ts);
-    const e = this.tiles.get(tileKey(this.zoom, tx, ty));
-    if (!e || e === 'sea' || typeof e === 'number' || e instanceof Promise) return 0;
-    return e.data[(gj - ty * ts) * ts + (gi - tx * ts)];
+    let data: Float32Array | null;
+    if (tx === this.lastTx && ty === this.lastTy) data = this.lastData;
+    else {
+      const e = this.tiles.get(tileKey(this.zoom, tx, ty));
+      data = !e || e === 'sea' || typeof e === 'number' || e instanceof Promise ? null : e.data;
+      this.lastTx = tx;
+      this.lastTy = ty;
+      this.lastData = data;
+    }
+    return data ? data[(gj - ty * ts) * ts + (gi - tx * ts)] : 0;
   }
 
   sample(x: number, z: number): number {
@@ -82,6 +97,7 @@ class DemCache {
       const [, xs, ys] = key.split('/');
       if (!keep(+xs, +ys)) this.tiles.delete(key);
     }
+    this.lastTx = NaN;
   }
 }
 
@@ -214,11 +230,12 @@ export class FarTerrain {
     }
 
     // 2) build geometry / start imagery
+    const tBuild = performance.now();
     let builds = 0;
     for (const t of this.tiles.values()) {
       if (!t.imgStarted) this.startImagery(t);
       else if (t.failed.length && now > t.imgRetryAt) this.retryImagery(t);
-      if (t.mesh || builds >= 6) continue;
+      if (t.mesh || (builds > 0 && performance.now() - tBuild > 3)) continue;
       const C = this.cfg.cells[t.level];
       const cell = (t.bounds.maxX - t.bounds.minX) / C;
       const b = t.bounds;

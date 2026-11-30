@@ -28,7 +28,7 @@ const WALL_PALETTE = [
   '#e6d3c5', '#dfe2d3', '#d4d8da', '#e9e0d0', // pastels
   '#bfae96', '#a9a08f', '#9b968e', '#c9c3b8', // darker / concrete
 ];
-const CHALET_PALETTE = ['#8a5a35', '#7a4c2c', '#6b4426', '#9a6a40'];
+const CHALET_PALETTE = ['#6e4a30', '#5e3f28', '#7a5536', '#664630'];
 const ROOF_PITCHED = ['#a5543a', '#b4613f', '#94492f', '#ad5b3c', '#7a4a38', '#6a4232', '#5f6063', '#47494d', '#9b5a40'];
 const ROOF_FLAT = ['#8d8a84', '#9a958c', '#7f7d79', '#a19c92', '#6f7a58', '#86837d'];
 
@@ -515,7 +515,7 @@ export async function buildBuildings(
     } catch (e) {
       console.warn('[scenery] building failed', f.id, e);
     }
-    if ((i & 7) === 7 && slicer.due()) await slicer.yield();
+    if ((i & 7) === 7 && slicer.due()) await slicer.yield('buildings');
   }
   const { walls, roofs } = bb.build();
   const meshes = [walls, roofs].filter((m): m is THREE.Mesh => !!m);
@@ -583,7 +583,7 @@ float facadeGlass = fTx.r * (1.0 - fBelow);
 float fSeed = vFacade.w;
 vec3 fWall = vColor.rgb * mix(1.0, 0.72, fBelow);
 float fs = fract(fSeed * 7.31);
-vec3 fAccent = fs < 0.35 ? vec3(0.07, 0.16, 0.07) : fs < 0.6 ? vec3(0.22, 0.11, 0.05) : fs < 0.8 ? vec3(0.42, 0.42, 0.4) : vec3(0.55, 0.12, 0.08);
+vec3 fAccent = fs < 0.38 ? vec3(0.06, 0.13, 0.06) : fs < 0.62 ? vec3(0.16, 0.08, 0.035) : fs < 0.9 ? vec3(0.4, 0.4, 0.38) : vec3(0.4, 0.09, 0.06);
 vec3 fAlb = fWall * fTx.g;
 fAlb = mix(fAlb, fAccent * (0.6 + 0.5 * fTx.g), fTx.b);
 vec3 fGlassCol = vec3(0.035, 0.045, 0.06) + vec3(0.10, 0.12, 0.14) * fTx.g;
@@ -599,7 +599,7 @@ float fLitTint = wdHash(fWin + 31.7);
       .replace(
         '#include <emissivemap_fragment>',
         `#include <emissivemap_fragment>
-totalEmissiveRadiance += mix(vec3(1.0, 0.62, 0.3), vec3(0.9, 0.85, 0.75), fLitTint) * (facadeGlass * fLit * uNight * 1.5);`,
+totalEmissiveRadiance += mix(vec3(1.0, 0.55, 0.22), vec3(0.95, 0.78, 0.55), fLitTint) * (facadeGlass * fLit * uNight * 0.9);`,
       );
   };
   m.customProgramCacheKey = () => 'wd-building-walls-v1';

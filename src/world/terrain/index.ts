@@ -169,20 +169,34 @@ export class Terrain {
     this.focus.copy(focus);
     this.queue.focusX = focus.x;
     this.queue.focusZ = focus.z;
+    const T = this.debugTimings;
+    let t = now;
+    const lap = (k: string) => {
+      const n = performance.now();
+      if (n - t > T[k]) T[k] = n - t;
+      t = n;
+    };
     this.updateMask(focus);
     this.far.update(focus.x, focus.z, now);
+    lap('far');
     this.detail?.update(focus.x, focus.z, now);
+    lap('detail');
     for (const c of this.chunks.values()) if (c.mesh) c.tick(this.ctx, now);
     if (now - this.lastManage > 500) {
       this.lastManage = now;
       this.manageUpgrades(now);
     }
+    lap('near');
     this.uploader.flush(this.q.uploadBudget);
+    lap('upload');
     if (this.maskDirty) {
       this.mask.needsUpdate = true;
       this.maskDirty = false;
     }
   }
+
+  /** max ms spent per update() section since creation (diagnostics) */
+  readonly debugTimings: Record<string, number> = { far: 0, detail: 0, near: 0, upload: 0 };
 
   private manageUpgrades(now: number): void {
     const { hiZoom, maxHi, hiRadius } = this.q;
@@ -289,6 +303,7 @@ export class Terrain {
       provider: this.imagery.primary,
       imageryStats: { ...this.imagery.stats },
       detailZoom: this.detail?.zoom ?? 0,
+      timings: Object.fromEntries(Object.entries(this.debugTimings).map(([k, v]) => [k, +v.toFixed(2)])),
       chunkZooms: [...this.chunks.values()].map((c) => `${c.tx},${c.ty}:z${c.texZoom}`).join(' '),
     };
   }

@@ -12,6 +12,7 @@ import type { Bounds2 } from '../../core/geo';
 import type { Brunnel, Quality, RoadFeature, VectorChunk } from '../../core/types';
 import type { ElevationSource } from '../../data/elevation';
 import { styleFor, type RoadStyle } from './classes';
+import { Grid } from './grid';
 import type { HeightField } from './heightField';
 
 export type ChainType = 'bridge' | 'tunnel' | 'pier' | null;
@@ -56,6 +57,8 @@ export interface Edge {
   trim1: number;
   /** colour multiplier (slight per-street variation) */
   tint: number;
+  /** per-sample flag: ribbon overlaps a higher-priority ribbon here */
+  sink: Uint8Array | null;
 }
 
 export interface NetNode {
@@ -157,10 +160,22 @@ export class RoadNet {
       }
       return id;
     };
-    for (const f of roads) {
+    for (const f0 of roads) {
+      let f = f0;
+      const p = f.points;
+      const np = p.length;
+      // roundabouts come as closed two-way rings: make them counter-clockwise one-way loops
+      let ring = false;
+      if (np >= 16 && p[0] === p[np - 2] && p[1] === p[np - 1] && f.oneway === 0 && f.brunnel === 'none' &&
+        f.cls !== 'path' && f.cls !== 'rail' && f.cls !== 'transit' && f.cls !== 'pier' && f.cls !== 'track') {
+        let area = 0; // map orientation: x east, n = -z north
+        for (let i = 0; i + 2 < np; i += 2) area += p[i] * -p[i + 3] - p[i + 2] * -p[i + 1];
+        ring = true;
+        f = { ...f, oneway: area >= 0 ? 1 : -1 };
+      }
       const style = styleFor(f);
       if (!style) continue;
-      const p = f.points;
+      void ring;
       const pts: number[] = [];
       for (let i = 0; i < p.length; i += 2) {
         const x = p[i], z = p[i + 1];
@@ -292,6 +307,7 @@ export class RoadNet {
         trim0: 0,
         trim1: 0,
         tint: 1,
+        sink: null,
       });
     }
     // rebuild node ends for edges
@@ -615,17 +631,82 @@ export class RoadNet {
     return { end: endRef, dx, dz, ang: Math.atan2(dz, dx) };
   }
 
+  private segGrid(): Grid {
+    const b = this.bounds;
+    const M = 60;
+    const g = new Grid(b.minX - M, b.minZ - M, b.maxX + M, b.maxZ + M, 16);
+    const n = this.nSeg;
+    const boxes = new Float64Array(n * 4);
+    for (let k = 0; k < n; k++) {
+      const hw = this.edges[this.sEdge[k]].style.hw;
+      boxes[k * 4] = Math.min(this.sx0[k], this.sx1[k]) - hw;
+      boxes[k * 4 + 1] = Math.min(this.sz0[k], this.sz1[k]) - hw;
+      boxes[k * 4 + 2] = Math.max(this.sx0[k], this.sx1[k]) + hw;
+      boxes[k * 4 + 3] = Math.max(this.sz0[k], this.sz1[k]) + hw;
+    }
+    g.build(boxes, n);
+    return g;
+  }
+
+  /** Segments of edge `e` within `r` of (x,z). */
+  private segsNear(e: Edge, x: number, z: number, r: number, out: number[]): void {
+    for (let i = 0; i < e.n - 1; i++) {
+      const k = e.seg0 + i;
+      if (distSeg(x, z, this.sx0[k], this.sz0[k], this.sx1[k], this.sz1[k]) < r) out.push(k);
+    }
+  }
+
+  /** Make branch `b` (non-master) adapt to the master road surface near its end. */
+  private addBlend(b: Branch, mseg: Int32Array, mdx: number, mdz: number, hwM: number): void {
+    const e = this.edges[b.end >> 1];
+    const atEnd = (b.end & 1) === 1;
+    const sinp = Math.max(0.3, Math.abs(b.dx * mdz - b.dz * mdx));
+    const cosp = Math.abs(b.dx * mdx + b.dz * mdz);
+    let dExit = (hwM + e.style.hw * cosp) / sinp + 0.5;
+    dExit = Math.min(dExit, 12, e.len * 0.8);
+    const tmp = { x: 0, z: 0, h: 0, i: 0 };
+    this.pointAt(e, atEnd ? e.len - dExit : dExit, tmp);
+    const hm = this.masterH(mseg, tmp.x, tmp.z);
+    const delta = hm === hm ? hm - tmp.h : 0;
+    const fade = Math.min(14, Math.max(6, Math.abs(delta) * 30));
+    const bl: Blend = { dExit, delta, fade, reach: dExit + Math.max(fade, 4), master: mseg };
+    if (atEnd) { e.b1 = bl; e.trim1 = Math.max(e.trim1, dExit + 0.3); }
+    else { e.b0 = bl; e.trim0 = Math.max(e.trim0, dExit + 0.3); }
+  }
+
   private junctions(): void {
     const nodes = this.nodes, edges = this.edges;
-    const tmp = { x: 0, z: 0, h: 0, i: 0 };
+    const grid = this.segGrid();
+    const rank = (e: Edge) => e.style.prio * 100 + e.style.hw;
     for (let nid = 0; nid < nodes.length; nid++) {
       const nd = nodes[nid];
-      if (nd.clip || nd.ends.length < 2) continue;
+      if (nd.clip || nd.ends.length < 1) continue;
       const br: Branch[] = [];
       for (const r of nd.ends) {
         const e = edges[r >> 1];
         if (e.chain || e.len < 0.5) continue;
         br.push(this.branchDir(r));
+      }
+      if (br.length === 1) {
+        // dead end lying on another at-grade road (contact without a shared vertex): treat as a T junction
+        const b = br[0];
+        const e = edges[b.end >> 1];
+        const c = grid.cellOf(nd.x, nd.z);
+        if (c < 0) continue;
+        let best = -1, bd = Infinity;
+        for (let q = grid.start[c]; q < grid.start[c + 1]; q++) {
+          const k = grid.items[q];
+          const f = edges[this.sEdge[k]];
+          if (f === e || f.chain || rank(f) < rank(e) - 1.01 || (f.style.kind === 'rail') !== (e.style.kind === 'rail')) continue;
+          const d = distSeg(nd.x, nd.z, this.sx0[k], this.sz0[k], this.sx1[k], this.sz1[k]);
+          if (d < f.style.hw + 0.3 && d < bd) { bd = d; best = k; }
+        }
+        if (best < 0) continue;
+        const f = edges[this.sEdge[best]];
+        const segs: number[] = [];
+        this.segsNear(f, nd.x, nd.z, 32, segs);
+        this.addBlend(b, Int32Array.from(segs), this.sdx[best], this.sdz[best], f.style.hw);
+        continue;
       }
       if (br.length < 2) continue;
       // fillets between consecutive branches (sorted by angle)
@@ -635,7 +716,6 @@ export class RoadNet {
         if (a.end >> 1 === b.end >> 1 && br.length === 2) continue;
         let gap = b.ang - a.ang;
         if (gap <= 0) gap += Math.PI * 2;
-        if (br.length === 1) continue;
         const sa = edges[a.end >> 1].style, sb = edges[b.end >> 1].style;
         if (gap < 0.25 || gap > 2.97) continue;
         const roadA = sa.kind === 'road', roadB = sb.kind === 'road';
@@ -650,8 +730,8 @@ export class RoadNet {
       }
       // master: highest priority, most collinear pair, deterministic tie-breaks
       let maxP = 0;
-      for (const b of br) maxP = Math.max(maxP, edges[b.end >> 1].style.prio * 100 + edges[b.end >> 1].style.hw);
-      const cand = br.filter((b) => edges[b.end >> 1].style.prio * 100 + edges[b.end >> 1].style.hw >= maxP - 1.01);
+      for (const b of br) maxP = Math.max(maxP, rank(edges[b.end >> 1]));
+      const cand = br.filter((b) => rank(edges[b.end >> 1]) >= maxP - 1.01);
       let pa = -1, pb = -1, bestDot = -0.5;
       for (let i = 0; i < cand.length; i++)
         for (let j = i + 1; j < cand.length; j++) {
@@ -668,41 +748,49 @@ export class RoadNet {
         mdx /= l; mdz /= l;
       } else {
         let m = cand[0];
-        for (const c of cand) if (edges[c.end >> 1].style.prio * 100 + edges[c.end >> 1].style.hw > edges[m.end >> 1].style.prio * 100 + edges[m.end >> 1].style.hw + 1e-9) m = c;
+        for (const c of cand) if (rank(edges[c.end >> 1]) > rank(edges[m.end >> 1]) + 1e-9) m = c;
         master.push(m);
         mdx = m.dx; mdz = m.dz;
       }
       let hwM = 0;
-      for (const m of master) hwM = Math.max(hwM, edges[m.end >> 1].style.hw);
-      // master segments near the node
       const segs: number[] = [];
       for (const m of master) {
         const e = edges[m.end >> 1];
-        for (let i = 0; i < e.n - 1; i++) {
-          const k = e.seg0 + i;
-          if (distSeg(nd.x, nd.z, this.sx0[k], this.sz0[k], this.sx1[k], this.sz1[k]) < 32) segs.push(k);
-        }
+        hwM = Math.max(hwM, e.style.hw);
+        this.segsNear(e, nd.x, nd.z, 32, segs);
       }
       const mseg = Int32Array.from(segs);
-      for (const b of br) {
-        if (master.includes(b)) continue;
-        const e = edges[b.end >> 1];
-        const atEnd = (b.end & 1) === 1;
-        const sinp = Math.max(0.3, Math.abs(b.dx * mdz - b.dz * mdx));
-        const cosp = Math.abs(b.dx * mdx + b.dz * mdz);
-        let dExit = (hwM + e.style.hw * cosp) / sinp + 0.5;
-        dExit = Math.min(dExit, 12, e.len * 0.8);
-        // height of the master surface where the branch centreline leaves it
-        this.pointAt(e, atEnd ? e.len - dExit : dExit, tmp);
-        const hm = this.masterH(mseg, tmp.x, tmp.z);
-        const delta = hm === hm ? hm - tmp.h : 0;
-        const fade = Math.min(14, Math.max(6, Math.abs(delta) * 30));
-        const bl: Blend = { dExit, delta, fade, reach: dExit + Math.max(fade, 4), master: mseg };
-        if (atEnd) { e.b1 = bl; e.trim1 = Math.max(e.trim1, dExit + 0.3); }
-        else { e.b0 = bl; e.trim0 = Math.max(e.trim0, dExit + 0.3); }
-      }
-      if (master.length === 1) {
-        // single master road ending at a junction (e.g. Y): no special treatment
+      for (const b of br) if (!master.includes(b)) this.addBlend(b, mseg, mdx, mdz, hwM);
+    }
+    this.markSinks(grid);
+  }
+
+  /**
+   * Flag samples of lower-priority at-grade ribbons that overlap a higher-priority
+   * ribbon (crossings without a shared vertex, junction mouths). The mesh builder
+   * pushes those vertices just below the dominant surface so they never poke through.
+   */
+  private markSinks(grid: Grid): void {
+    const edges = this.edges;
+    for (const e of edges) {
+      if (e.chain === 'bridge' || e.chain === 'pier' || e.style.prio >= 5) continue;
+      for (let i = 0; i < e.n - 1; i++) {
+        const k = e.seg0 + i;
+        const x0 = this.sx0[k], z0 = this.sz0[k], x1 = this.sx1[k], z1 = this.sz1[k];
+        const mx = (x0 + x1) / 2, mz = (z0 + z1) / 2;
+        const c = grid.cellOf(mx, mz);
+        if (c < 0) continue;
+        const half = this.slen[k] / 2 + e.style.hw;
+        for (let q = grid.start[c]; q < grid.start[c + 1]; q++) {
+          const k2 = grid.items[q];
+          const f = edges[this.sEdge[k2]];
+          if (f.style.prio <= e.style.prio || f.chain === 'bridge' || f.chain === 'pier') continue;
+          if (distSeg(mx, mz, this.sx0[k2], this.sz0[k2], this.sx1[k2], this.sz1[k2]) > half + f.style.hw) continue;
+          if (!e.sink) e.sink = new Uint8Array(e.n);
+          e.sink[i] = 1;
+          e.sink[i + 1] = 1;
+          break;
+        }
       }
     }
   }

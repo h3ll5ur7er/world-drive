@@ -95,28 +95,24 @@ export function buildWater(vc: VectorChunk, elevation: ElevationSource, opts: { 
   const lnz = Math.ceil((b.maxZ + MARGIN - lz0) / LEVEL_CELL) + 1;
   const ln = lnx * lnz;
   let lv = new Float32Array(ln).fill(Infinity);
-  // a node is "wet" if any mask cell within half a level cell is water
-  const isWetNear = (x: number, z: number): boolean => {
-    const r = LEVEL_CELL / 2;
-    for (let dz = -r; dz <= r; dz += MASK_CELL)
-      for (let dx = -r; dx <= r; dx += MASK_CELL) {
-        const k = grid.index(x + dx, z + dz);
-        if (k >= 0 && mask[k]) return true;
-      }
-    return false;
-  };
-  for (let j = 0; j < lnz; j++)
-    for (let i = 0; i < lnx; i++) {
-      const x = lx0 + i * LEVEL_CELL;
-      const z = lz0 + j * LEVEL_CELL;
-      const k = grid.index(x, z);
-      if (k < 0) continue;
-      if (mask[k] || isWetNear(x, z)) {
-        const h = elevation.sampleRaw(x, z);
-        if (h === h) lv[j * lnx + i] = h;
-      }
+  // a node is "wet" if any water mask cell lies within half a level cell of it
+  const wet = new Uint8Array(ln);
+  for (let j = 0; j < grid.nz; j++) {
+    const zc = grid.z0 + (j + 0.5) * MASK_CELL;
+    const nj = Math.round((zc - lz0) / LEVEL_CELL);
+    if (nj < 0 || nj >= lnz) continue;
+    const row = j * grid.nx;
+    for (let i = 0; i < grid.nx; i++) {
+      if (!mask[row + i]) continue;
+      const ni = Math.round((grid.x0 + (i + 0.5) * MASK_CELL - lx0) / LEVEL_CELL);
+      if (ni >= 0 && ni < lnx) wet[nj * lnx + ni] = 1;
     }
-  lap('levelSample');
+  }
+  for (let k = 0; k < ln; k++) {
+    if (!wet[k]) continue;
+    const h = elevation.sampleRaw(lx0 + (k % lnx) * LEVEL_CELL, lz0 + Math.floor(k / lnx) * LEVEL_CELL);
+    if (h === h) lv[k] = h;
+  }
   // erosion (min filter, radius R nodes) over wet nodes: removes the bank rise of rivers
   const R = 2;
   const tmp = new Float32Array(ln);
@@ -457,9 +453,11 @@ void main() {
   vec3 n2 = rippleN(p * 0.057 - t * vec2(0.0094, -0.0128));
   vec3 n3 = rippleN(p * 0.173 + t * vec2(-0.021, 0.017));
   // fade the high frequencies with distance (anti-shimmer)
-  float fade = clamp(1.0 - dist / 1500.0, 0.0, 1.0);
-  float f3 = clamp(1.0 - dist / 250.0, 0.0, 1.0);
-  vec3 n = vec3(0.0, 1.0, 0.0) + (vec3(n1.x, 0.0, n1.z) * 0.55 + vec3(n2.x, 0.0, n2.z) * 0.35 * fade + vec3(n3.x, 0.0, n3.z) * 0.25 * f3) * 0.55;
+  float fade = clamp(1.0 - dist / 900.0, 0.0, 1.0);
+  float f3 = clamp(1.0 - dist / 160.0, 0.0, 1.0);
+  // flatten the ripples at grazing angles and far away (avoids white streaks / shimmer)
+  float strength = 0.32 * mix(0.35, 1.0, clamp(V.y * 3.0, 0.0, 1.0)) * mix(0.4, 1.0, fade);
+  vec3 n = vec3(0.0, 1.0, 0.0) + (vec3(n1.x, 0.0, n1.z) * 0.6 + vec3(n2.x, 0.0, n2.z) * 0.4 * fade + vec3(n3.x, 0.0, n3.z) * 0.3 * f3) * strength;
   n = normalize(n);
 
   float ndv = max(dot(n, V), 0.0);
@@ -475,7 +473,7 @@ void main() {
   // body colour lit by sky ambient + sun
   float sunUp = clamp(uSunDir.y * 3.0 + 0.2, 0.0, 1.0);
   vec3 amb = uSkyHorizon * 0.55 + uSkyZenith * 0.45;
-  vec3 body = mix(uDeep, uShallow, 0.25 + 0.25 * n1.x) * (amb * 0.9 + uSunColor * max(uSunDir.y, 0.0) * 0.12);
+  vec3 body = mix(uDeep, uShallow, 0.35 + 0.2 * n1.x) * (amb * 1.1 + uSunColor * max(uSunDir.y, 0.0) * 0.16);
 
   vec3 col = mix(body, sky, fres);
   // sun glitter
@@ -505,8 +503,8 @@ export function getWaterMaterial(): THREE.ShaderMaterial {
       uSkyHorizon: SKY_UNIFORMS.uSkyHorizon,
       uTime: SKY_UNIFORMS.uTime,
       uNight: SKY_UNIFORMS.uNight,
-      uDeep: { value: new THREE.Color(0x0e3a40) },
-      uShallow: { value: new THREE.Color(0x2c7a78) },
+      uDeep: { value: new THREE.Color(0x0f3f4a) },
+      uShallow: { value: new THREE.Color(0x2f8a88) },
     },
     vertexShader: WATER_VS,
     fragmentShader: WATER_FS,

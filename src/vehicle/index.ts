@@ -281,6 +281,10 @@ export class Vehicle {
     this.yTop = yRest + t.bumpTravel;
     this.travel = t.bumpTravel + t.droopTravel;
     this.comLocal = { x: 0, y: t.comY, z: -wb / 2 + (1 - t.frontWeight) * wb };
+    for (let i = 0; i < 4; i++) {
+      const axleLoad = spec.mass * G * (i < 2 ? t.frontWeight : 1 - t.frontWeight);
+      this.tyreStatic[i] = axleLoad / 2 / t.tyreStiffness;
+    }
 
     const R = rapier;
     const bd = R.RigidBodyDesc.dynamic()
@@ -465,6 +469,8 @@ export class Vehicle {
     this.body.resetTorques(true);
     for (let i = 0; i < 4; i++) {
       this.susS[i] = this.susSPrev[i] = this.susSRend[i] = this.tuning.bumpTravel;
+      this.comp[i] = this.tuning.droopTravel;
+      this.compRate[i] = 0;
       this.omega[i] = 0;
       this.defX[i] = this.defY[i] = 0;
       this.absScale[i] = 1;
@@ -861,6 +867,7 @@ export class Vehicle {
 
     // auto-hold after teleport until the driver takes over
     if (this.autoHold) {
+      if (Math.abs(this.forwardSpeed()) > 2) this.autoHold = false;
       const manualBite = this.mode === 'manual' && this.gear !== 0 && this.pedalToEngagement(this.clutchPedal) > 0.01;
       if (inp.throttle > 0.05 || inp.brake > 0.1 || inp.handbrake > 0.1 || manualBite) this.autoHold = false;
     }
@@ -881,9 +888,9 @@ export class Vehicle {
       const p = this.clutchPedal;
       const inBite = p <= t.clutchDisengaged + 0.02 && p > t.clutchEngaged;
       let rate = t.clutchReleaseFast;
-      if (inBite && this.running && this.gear !== 0 && Math.abs(this.extra.clutchSlipRpm) > 120) {
-        const rpm = this.omegaE * RAD_TO_RPM;
-        const health = clamp((rpm - 620) / (this.spec.idleRpm * 0.96 - 620), 0, 1);
+      const rpm = this.omegaE * RAD_TO_RPM;
+      const health = clamp((rpm - 620) / (this.spec.idleRpm * 0.96 - 620), 0, 1);
+      if (inBite && this.running && this.gear !== 0 && (Math.abs(this.extra.clutchSlipRpm) > 120 || health < 0.9)) {
         if (health < 0.35) this.biteHoldT += h;
         rate = this.biteHoldT > 1.6 ? t.clutchReleaseBite : t.clutchReleaseBite * (0.45 + 1.2 * thr) * health;
       }
@@ -929,6 +936,12 @@ export class Vehicle {
     if (!auto) {
       this.engagement = this.pedalToEngagement(this.clutchPedal);
     } else {
+      // Automated clutch (robotised manual / DCT style launch control): the clutch
+      // capacity tracks the engine's net torque, scaled up when the engine is above
+      // the launch target rpm and down when it is below. So the engine settles at
+      // the target (idle-ish when creeping, ~1.2–3.5k rpm with throttle) while the
+      // clutch slips, it never gets pulled into a stall, and once the gearbox side
+      // has caught up the clutch locks.
       let target: number;
       const wE = this.omegaE;
       const idle = this.spec.idleRpm * RPM_TO_RAD;
@@ -936,15 +949,16 @@ export class Vehicle {
       if (this.gear === 0) target = 0;
       else if (!this.running) target = this.crankT > 0 ? 0 : 1; // parked in gear holds the car
       else {
-        const wFull = idle + (250 + 2300 * thr) * RPM_TO_RAD;
-        let e = clamp((wE - wLow) / (wFull - wLow), 0, 1);
-        e = e * e * (3 - 2 * e) * 0.85 + e * 0.15;
+        const rT = thr < 0.02 ? idle * 0.97 : idle + (150 + 2500 * Math.pow(thr, 0.9)) * RPM_TO_RAD;
+        const tn = Math.max(this.engineT, 3);
+        let e = (tn * clamp(1 + (wE - rT) / (350 * RPM_TO_RAD), 0, 4)) / t.clutchMaxTorque;
         const gin = Math.abs(this.ratio(this.gear) * this.drivenOmegaMean());
-        if (gin > wLow * 1.2 && wE > wLow * 1.05) e = 1;
+        if (gin > wLow * 1.1 && Math.abs(wE - gin) < 40 * RPM_TO_RAD) e = 1;
+        if (wE < wLow) e = 0;
         const v = Math.abs(this.forwardSpeed());
         if (thr < 0.02 && this.brkApplied > 0.1 && v < 1.5) e = 0; // no creep against the brake
         if (this.autoHold) e = 0;
-        target = e;
+        target = clamp(e, 0, 1);
       }
       this.autoEng = approach(this.autoEng, target, (target > this.autoEng ? 3 : 14) * h);
       this.engagement = Math.min(this.autoEng, eShift);
@@ -961,8 +975,8 @@ export class Vehicle {
     if (this.time - this.lastAutoShift < 0.9) return;
     const rpmIn = (g: number) => Math.abs(this.ratio(g) * wm) * RAD_TO_RPM;
     const red = this.spec.redlineRpm;
-    const up = 1900 + (red - 350 - 1900) * clamp(thr * 1.15, 0, 1);
-    const down = 1150 + 1700 * clamp(thr, 0, 1);
+    const up = 1750 + (red - 350 - 1750) * Math.pow(clamp(thr * 1.1, 0, 1), 1.3);
+    const down = 1100 + 1500 * clamp(thr, 0, 1);
     if (v < 1 && this.gear !== 1 && thr < 0.5) {
       this.startAutoShift(1);
       return;
@@ -1021,11 +1035,21 @@ export class Vehicle {
 
   // ── suspension ──
 
-  /** returns false if the ground is not available under a wheel */
+  /**
+   * Suspension: spring ∥ (digressive) damper in series with a tyre spring, with a
+   * massless node between them. The node (suspension compression x) is solved
+   * implicitly each step, so the stiff tyre and the damper never go unstable and
+   * sharp bumps are filtered the way a real tyre does. Returns false if the
+   * ground is not available under a wheel.
+   */
   private suspension(h: number): boolean {
     const t = this.tuning, sp = this.spec, hit = this.hit;
     const r = sp.wheelRadius;
     const dX = -this.ux, dY = -this.uy, dZ = -this.uz; // suspension axis (down)
+    const T = this.travel;
+    const kt = t.tyreStiffness;
+    const xPrev = this.xPrevTmp;
+    for (let i = 0; i < 4; i++) xPrev[i] = this.comp[i];
     for (let i = 0; i < 4; i++) {
       const lx = this.mountX[i], lz = this.mountZ[i], ly = this.yTop;
       const mx = this.px + this.rx * lx + this.ux * ly + this.bx * lz;
@@ -1038,76 +1062,68 @@ export class Vehicle {
       this.nX[i] = nx; this.nY[i] = ny; this.nZ[i] = nz;
       const dn = dX * nx + dY * ny + dZ * nz;
       const dist = (mx - qx) * nx + (my - hit.height) * ny + (mz - qz) * nz;
-      let s = dn < -0.25 ? (dist - r) / -dn : 1e9;
-      const prevComp = this.comp[i];
-      if (s >= this.travel) {
-        this.contact[i] = false;
-        this.susS[i] = this.travel;
-        this.comp[i] = 0;
-        this.compRate[i] = 0;
-        this.load[i] = 0;
-      } else {
-        this.contact[i] = true;
-        const x = this.travel - s; // compression from full droop (> travel → beyond bump stop)
-        this.susS[i] = Math.max(s, 0);
-        this.comp[i] = x;
-        // compression rate from the mount velocity relative to the ground plane
-        const rxm = mx - this.cx, rym = my - this.cy, rzm = mz - this.cz;
-        const vmx = this.vX + this.wY * rzm - this.wZ * rym;
-        const vmy = this.vY + this.wZ * rxm - this.wX * rzm;
-        const vmz = this.vZ + this.wX * rym - this.wY * rxm;
-        this.compRate[i] = (vmx * nx + vmy * ny + vmz * nz) / dn; // ds/dt = -(v·n)/(-dn) ; dx/dt = -ds/dt
+      const front = i < 2;
+      // effective radius includes the static tyre deflection so the spec ride height holds
+      const rr = r + this.tyreStatic[i];
+      const sGeom = dn < -0.25 ? (dist - rr) / -dn : 1e9;
+      const xGeom = T - sGeom; // suspension compression if the tyre were rigid
+      const ks = front ? t.springFront : t.springRear;
+      const ka = front ? t.arbFront : t.arbRear;
+      const xo = xPrev[i ^ 1];
+      const x = xPrev[i];
+      // progressive bump stop, linearised about the previous compression
+      let fbs = 0, kbs = 0;
+      const z0 = T - t.bumpStopZone;
+      if (x > z0) {
+        const p = x - z0;
+        fbs = t.bumpStopRate * p * p;
+        kbs = 2 * t.bumpStopRate * p;
+      }
+      // digressive damper: full rate below the knee, ~35 % slope above
+      const vr = Math.abs(this.compRate[i]);
+      const dg = vr > t.damperKnee ? (t.damperKnee + t.damperDigressive * (vr - t.damperKnee)) / vr : 1;
+      const cb = (front ? t.damperBumpFront : t.damperBumpRear) * dg;
+      const cr = (front ? t.damperReboundFront : t.damperReboundRear) * dg;
+      let xNew = 0, inContact = false;
+      for (let pass = 0; pass < 2; pass++) {
+        const c = pass === 0 ? cb : cr;
+        const ch = c / h;
+        const num = ch * x + ka * xo - fbs + kbs * x;
+        const den = ch + ks + ka + kbs;
+        xNew = (num + kt * xGeom) / (den + kt);
+        inContact = xNew < xGeom;
+        if (!inContact) xNew = num / den;
+        if (pass === 0 ? xNew >= x : xNew < x) break;
+      }
+      if (xNew < 0) xNew = 0;
+      if (xNew > T + 0.04) xNew = T + 0.04;
+      this.compRate[i] = (xNew - x) / h;
+      this.comp[i] = xNew;
+      this.susS[i] = T - xNew;
+      let N = inContact ? kt * (xGeom - xNew) : 0;
+      if (N > 80000) N = 80000;
+      this.load[i] = N;
+      this.contact[i] = N > 0;
+      if (this.contact[i]) {
         this.surf[i] = hit.surface;
         const sprops = surfaceProps(hit.surface);
         this.mu[i] = sprops.mu;
         this.rollC[i] = sprops.rolling;
         this.surfDrag[i] = sprops.drag;
-        // contact point
-        this.cpx[i] = mx + dX * s - nx * r;
-        this.cpy[i] = my + dY * s - ny * r;
-        this.cpz[i] = mz + dZ * s - nz * r;
+        // contact point on the ground plane under the (rigid-tyre) wheel centre
+        this.cpx[i] = mx + dX * sGeom - nx * rr;
+        this.cpy[i] = my + dY * sGeom - ny * rr;
+        this.cpz[i] = mz + dZ * sGeom - nz * rr;
+        const j = N * h;
+        this.impulse(this.ux * j, this.uy * j, this.uz * j, this.cpx[i], this.cpy[i], this.cpz[i]);
       }
-      void prevComp;
       // wheel centre height for the next sample's yHint
       this.wheelYHint[i] = my + dY * this.susS[i];
     }
-    // spring + damper + bump stop
-    for (let i = 0; i < 4; i++) {
-      if (!this.contact[i]) continue;
-      const front = i < 2;
-      const k = front ? t.springFront : t.springRear;
-      const x = this.comp[i], xr = this.compRate[i];
-      let f = k * x;
-      const cb = front ? t.damperBumpFront : t.damperBumpRear;
-      const cr = front ? t.damperReboundFront : t.damperReboundRear;
-      f += xr > 0 ? cb * xr : cr * xr;
-      const toTop = this.travel - x; // = s
-      if (toTop < t.bumpStopZone) {
-        const p = t.bumpStopZone - toTop;
-        f += t.bumpStopRate * p * p + 4000 * Math.max(0, xr) * Math.min(1, p / t.bumpStopZone);
-      }
-      this.load[i] = f;
-    }
-    // anti-roll bars
-    for (let a = 0; a < 2; a++) {
-      const l = a * 2, rr = l + 1;
-      const k = a === 0 ? t.arbFront : t.arbRear;
-      const df = k * (this.comp[l] - this.comp[rr]);
-      if (this.contact[l]) this.load[l] += df;
-      if (this.contact[rr]) this.load[rr] -= df;
-    }
-    // apply suspension forces along the body up axis at the contact points
-    for (let i = 0; i < 4; i++) {
-      if (!this.contact[i]) continue;
-      let N = this.load[i];
-      if (N < 0) N = 0;
-      if (N > 60000) N = 60000;
-      this.load[i] = N;
-      const j = N * h;
-      this.impulse(this.ux * j, this.uy * j, this.uz * j, this.cpx[i], this.cpy[i], this.cpz[i]);
-    }
     return true;
   }
+  private readonly xPrevTmp = new Float64Array(4);
+  private readonly tyreStatic = new Float64Array(4);
 
   // ── tyres + drivetrain ──
 
@@ -1213,7 +1229,9 @@ export class Vehicle {
       const ff = (t.engineDragA + t.engineDragB * sp.idleRpm) / (this.curve.at(sp.idleRpm) + t.engineDragA + t.engineDragB * sp.idleRpm);
       this.idleInteg = clamp(this.idleInteg + t.idleKi * err * h, -0.1, t.idleMaxThrottle);
       const thIdle = clamp(ff + t.idleKp * err + this.idleInteg, 0, t.idleMaxThrottle);
-      let thr = this.thrApplied;
+      // progressive drive-by-wire pedal map (15 % pedal ≈ 28 % torque)
+      const pd = this.thrApplied;
+      let thr = 1 - (1 - pd) * (1 - pd);
       // traction control: trim driver throttle while a driven wheel spins up
       if (t.tractionControl) {
         let kap = 0;

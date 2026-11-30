@@ -65,6 +65,11 @@ export interface VehicleTuning {
   /** bump stop: engages this far before the top of travel, progressive N/m² */
   bumpStopZone: number;
   bumpStopRate: number;
+  /** damper knee speed (m/s) and the relative slope above it (digressive valving) */
+  damperKnee: number;
+  damperDigressive: number;
+  /** vertical tyre stiffness (N/m), in series with the suspension */
+  tyreStiffness: number;
   /** height above the contact patch where tyre friction forces act on the chassis (roll-centre-ish) */
   forceHeight: number;
 
@@ -186,6 +191,9 @@ export function makeTuning(spec: CarSpec, o: Partial<VehicleTuning> = {}): Vehic
     arbRear: 0.6 * kR,
     bumpStopZone: 0.025,
     bumpStopRate: 3.0e7,
+    damperKnee: 0.25,
+    damperDigressive: 0.35,
+    tyreStiffness: 220000,
     forceHeight: 0.12,
     wheelInertia: 1.0,
     longStiffness: 24,

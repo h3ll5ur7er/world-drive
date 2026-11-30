@@ -201,7 +201,7 @@ async function main() {
   scene.add(water.group);
 
   // ── scenery ──
-  // simulate a busy main thread: measure the longest frame gap during the build
+  // longest gap between animation frames during the build (main-thread blocking)
   let maxGap = 0;
   let last = performance.now();
   let watching = true;
@@ -209,9 +209,9 @@ async function main() {
     const now = performance.now();
     maxGap = Math.max(maxGap, now - last);
     last = now;
-    if (watching) setTimeout(tick, 0);
+    if (watching) requestAnimationFrame(tick);
   };
-  setTimeout(tick, 0);
+  requestAnimationFrame(tick);
   if (params.get('bench') === '1') {
     const s0 = await buildScenery(vc, ground, { quality: q, isBlocked });
     log(`scenery (cold): busy ${s0.stats.busyMs.toFixed(1)} ms, buildings ${s0.stats.buildings.ms.toFixed(1)} trees ${s0.stats.trees.ms.toFixed(1)}`);
@@ -223,7 +223,7 @@ async function main() {
   scene.add(sc.group);
   const s = sc.stats;
   log(
-    `scenery: busy ${s.busyMs.toFixed(1)} ms (wall ${s.wallMs.toFixed(0)} ms) in ${s.slices} slices, max slice ${s.maxSliceMs.toFixed(1)} ms, max main-thread gap ${maxGap.toFixed(1)} ms`,
+    `scenery: busy ${s.busyMs.toFixed(1)} ms (wall ${s.wallMs.toFixed(0)} ms) in ${s.slices} slices, max slice ${s.maxSliceMs.toFixed(1)} ms (${s.maxSliceStep}), max rAF gap ${maxGap.toFixed(1)} ms`,
   );
   log(
     `buildings: ${s.buildings.buildings} (${s.buildings.pitched} pitched) walls ${s.buildings.wallTris} tris, roofs ${s.buildings.roofTris} tris, ${s.buildings.ms.toFixed(1)} ms`,
@@ -232,6 +232,37 @@ async function main() {
     `trees: ${s.trees.instances} [${s.trees.perSpecies.join('/')}] of ${s.trees.candidates} cand, ${s.trees.meshes} meshes, ${s.trees.trisPerFrame} tris, colliders ${s.trees.colliders}, ${s.trees.ms.toFixed(1)} ms; isBlocked calls ${blockedCalls}`,
   );
   log(`prisms ${sc.prisms.length} cylinders ${sc.cylinders.length}`);
+  // geometry sanity: NaNs, roof triangle facing, degenerate prisms
+  {
+    let nan = 0;
+    let down = 0;
+    let tris = 0;
+    let badArea = 0;
+    sc.group.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (!m.isMesh || (m as THREE.InstancedMesh).isInstancedMesh) return;
+      const p = m.geometry.getAttribute('position');
+      for (let i = 0; i < p.array.length; i++) if (!Number.isFinite(p.array[i])) nan++;
+      if (m.name !== 'building-roofs') return;
+      const idx = m.geometry.index!;
+      const n = m.geometry.getAttribute('normal');
+      const A = new THREE.Vector3(), B = new THREE.Vector3(), C = new THREE.Vector3();
+      for (let t = 0; t < idx.count; t += 3) {
+        A.fromBufferAttribute(p, idx.getX(t));
+        B.fromBufferAttribute(p, idx.getX(t + 1));
+        C.fromBufferAttribute(p, idx.getX(t + 2));
+        const fn = B.sub(A).cross(C.sub(A));
+        if (fn.lengthSq() < 1e-10) continue;
+        tris++;
+        if (fn.dot(new THREE.Vector3().fromBufferAttribute(n, idx.getX(t))) <= 0) {
+          down++;
+          badArea = Math.max(badArea, fn.length() / 2);
+        }
+      }
+    });
+    const badPrism = sc.prisms.filter((p) => !(p.y1 > p.y0) || p.ring.length < 6).length;
+    log(`check: NaN coords ${nan}, roof tris with winding against normal ${down}/${tris} (max area ${badArea.toExponential(1)} m²), bad prisms ${badPrism}`);
+  }
 
   // ── camera ──
   const name = params.get('view') ?? 'overview';
@@ -254,9 +285,11 @@ async function main() {
 
   const info = renderer.info;
   const frames = num('frames', 3);
-  const clock = new THREE.Clock();
+  let tPrev = performance.now();
   for (let f = 0; f < frames; f++) {
-    env.update(focus, camera, f === 0 ? 0.6 : clock.getDelta());
+    const now = performance.now();
+    env.update(focus, camera, f === 0 ? 0.6 : (now - tPrev) / 1000);
+    tPrev = now;
     renderer.render(scene, camera);
     await new Promise((r) => requestAnimationFrame(r));
   }
@@ -266,6 +299,31 @@ async function main() {
   renderer.getContext().finish();
   log(`frame: ${(performance.now() - t1).toFixed(0)} ms (software GL), calls ${info.render.calls}, tris ${info.render.triangles}`);
   log(`sun ${env.sunDirection.toArray().map((x) => x.toFixed(2)).join(',')} night ${env.isNight}`);
+  if (params.get('stab') === '1') {
+    // shadow stability: moving the focus must not change static shadows (texel snapping)
+    const gl = renderer.getContext();
+    const W = gl.drawingBufferWidth, Hh = gl.drawingBufferHeight;
+    const grab = () => {
+      renderer.render(scene, camera);
+      const px = new Uint8Array(W * Hh * 4);
+      gl.readPixels(0, 0, W, Hh, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      return px;
+    };
+    const scene2 = scene;
+    scene2.traverse((o) => {
+      if ((o as THREE.Mesh).geometry instanceof THREE.BoxGeometry) o.visible = false;
+    });
+    env.update(focus, camera, 0);
+    const a0 = grab();
+    for (const [dx, dz] of [[0.011, 0.007], [0.37, -0.23], [1.913, 2.71], [40, 30]]) {
+      const f2 = focus.clone().add(new THREE.Vector3(dx, 0, dz));
+      env.update(f2, camera, 0);
+      const a1 = grab();
+      let diff = 0;
+      for (let i = 0; i < a0.length; i += 4) if (Math.abs(a0[i] - a1[i]) + Math.abs(a0[i + 1] - a1[i + 1]) + Math.abs(a0[i + 2] - a1[i + 2]) > 6) diff++;
+      log(`shadow stability: focus moved ${dx},${dz} m → ${diff} of ${W * Hh} pixels changed`);
+    }
+  }
   (window as unknown as { __stats: unknown }).__stats = { ...s, water: water.stats, calls: info.render.calls, tris: info.render.triangles };
   (window as unknown as { __ready: boolean }).__ready = true;
 }

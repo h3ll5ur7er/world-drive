@@ -1,0 +1,403 @@
+// Roads module harness: real Thun chunks + stand-in terrain (deformed by the road module),
+// auto-picked camera views and numeric checks.
+//   ?view=top|junction|roundabout|bridge|tunnel|hill|border|driver   &n=<k-th candidate>
+//   &cam=x,y,z&look=x,y,z (override)   &checks=1   &q=low|medium|high   &one=1 (single chunk)
+import * as THREE from 'three';
+import { DEFAULT_START } from '../src/core/config';
+import { CHUNK_ZOOM, GeoFrame } from '../src/core/geo';
+import { makeGroundHit, type VectorChunk, type Quality } from '../src/core/types';
+import { ElevationSource } from '../src/data/elevation';
+import { VectorTileSource } from '../src/data/vectorTiles';
+import { buildRoadChunk, type RoadChunk } from '../src/world/roads';
+import type { RoadNet } from '../src/world/roads/network';
+
+const P = new URLSearchParams(location.search);
+const logEl = document.getElementById('log')!;
+const log = (s: string) => ((logEl.textContent += s + '\n'), console.log(s));
+const TERRAIN_RES: Record<Quality, number> = { low: 128, medium: 256, high: 384 };
+
+interface Built { vc: VectorChunk; rc: RoadChunk; net: RoadNet; N: number; size: number; hb: Float32Array; mesh: THREE.Mesh }
+
+async function main() {
+  const frame = new GeoFrame(DEFAULT_START.lat, DEFAULT_START.lon);
+  const elev = new ElevationSource(frame);
+  const vec = new VectorTileSource(frame);
+  const quality = (P.get('q') as Quality) ?? 'medium';
+  const t = frame.tileAt(0, 0, CHUNK_ZOOM);
+  const tiles: [number, number][] = P.get('one') ? [[t.x, t.y]] : [[t.x, t.y], [t.x, t.y - 1]];
+  const b0 = frame.tileBounds(CHUNK_ZOOM, t.x, t.y);
+  const size = b0.maxX - b0.minX;
+  const cell = size / TERRAIN_RES[quality];
+  const jobs: Promise<unknown>[] = [];
+  for (const [tx, ty] of tiles) {
+    const b = frame.tileBounds(CHUNK_ZOOM, tx, ty);
+    jobs.push(elev.ensureArea(b.minX - 300, b.minZ - 300, b.maxX + 300, b.maxZ + 300));
+  }
+  const vcs = await Promise.all(tiles.map(([tx, ty]) => vec.load(tx, ty)));
+  await Promise.all(jobs);
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(1);
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  document.body.appendChild(renderer.domElement);
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x9fc4e8);
+  scene.fog = new THREE.Fog(0x9fc4e8, 400, 2600);
+  scene.add(new THREE.HemisphereLight(0xcfe6ff, 0x5a5040, 1.1));
+  const sun = new THREE.DirectionalLight(0xfff2dd, 2.4);
+  sun.position.set(-300, 500, 250);
+  scene.add(sun);
+
+  if (P.get('dump')) {
+    const [dx, dz, dr] = P.get('dump')!.split(',').map(Number);
+    for (const vc of vcs) for (const f of vc!.roads) {
+      const p = f.points;
+      let near = false;
+      for (let i = 0; i < p.length; i += 2) if (Math.hypot(p[i] - dx, p[i + 1] - dz) < dr) near = true;
+      if (!near) continue;
+      const n = p.length / 2;
+      const closed = p[0] === p[p.length - 2] && p[1] === p[p.length - 1];
+      log(`f${f.id} ${f.cls}/${f.subclass} ow=${f.oneway} br=${f.brunnel} ramp=${f.ramp} layer=${f.layer} surf=${f.surface} "${f.name}" n=${n} closed=${closed} ${p[0].toFixed(1)},${p[1].toFixed(1)} → ${p[p.length - 2].toFixed(1)},${p[p.length - 1].toFixed(1)}`);
+    }
+  }
+  const built: Built[] = [];
+  for (const vc of vcs) {
+    if (!vc) throw new Error('vector chunk failed');
+    // warm-up build (JIT), then measured builds
+    let rc = buildRoadChunk(vc, elev, { terrainCellSize: cell, quality });
+    const times: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      rc.dispose();
+      rc = buildRoadChunk(vc, elev, { terrainCellSize: cell, quality });
+      times.push((rc as any).stats.ms);
+    }
+    const st = (rc as any).stats;
+    times.sort((a, b) => a - b);
+    log(`chunk ${vc.tx}/${vc.ty}: ${st.features} features → ${st.edges} edges, ${st.segments} segs, ${st.vertices} verts, ${st.triangles} tris; build median ${times[1].toFixed(1)} ms (hf ${st.msHeightField.toFixed(1)}, net ${st.msNetwork.toFixed(1)}, index ${st.msIndex.toFixed(1)}, mesh ${st.msMesh.toFixed(1)})`);
+    scene.add(rc.group);
+    const td0 = performance.now();
+    const terr = buildTerrain(vc, rc, elev, cell);
+    log(`  terrain ${terr.N}² cells, deform pass ${(performance.now() - td0).toFixed(1)} ms (incl. sampleRaw)`);
+    scene.add(terr.mesh);
+    built.push({ vc, rc, net: (rc as any).net, ...terr });
+  }
+  if (P.get('wire')) for (const bt of built) bt.rc.group.traverse((o) => { if ((o as THREE.Mesh).isMesh) ((o as THREE.Mesh).material as THREE.MeshStandardMaterial).wireframe = true; });
+
+  const camera = new THREE.PerspectiveCamera(Number(P.get('fov') ?? 60), innerWidth / innerHeight, 0.3, 5000);
+  const view = P.get('view') ?? 'top';
+  const nth = Number(P.get('n') ?? 0);
+  placeCamera(view, nth, built, camera, elev);
+  renderer.render(scene, camera);
+
+  if (P.get('checks')) runChecks(built, elev);
+  renderer.render(scene, camera);
+  (window as any).__ready = true;
+}
+
+// ───────────────────────────── stand-in terrain ─────────────────────────────
+
+function buildTerrain(vc: VectorChunk, rc: RoadChunk, elev: ElevationSource, cellReq: number) {
+  const b = vc.bounds;
+  const size = b.maxX - b.minX;
+  const N = Math.round(size / cellReq);
+  const cell = size / N;
+  const V = N + 1;
+  // water mask
+  const M = 1024;
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = M;
+  const ctx = cv.getContext('2d')!;
+  ctx.fillStyle = '#fff';
+  for (const a of vc.water) for (const pg of a.polygons) {
+    ctx.beginPath();
+    for (const r of pg) for (let i = 0; i < r.length; i += 2) {
+      const X = ((r[i] - b.minX) / size) * M, Z = ((r[i + 1] - b.minZ) / size) * M;
+      i ? ctx.lineTo(X, Z) : ctx.moveTo(X, Z);
+    }
+    ctx.fill('evenodd');
+  }
+  const mask = ctx.getImageData(0, 0, M, M).data;
+  const hb = new Float32Array(V * V);
+  const raw = new Float32Array(V * V);
+  for (let j = 0; j <= N; j++)
+    for (let i = 0; i <= N; i++) {
+      const x = b.minX + i * cell, z = b.minZ + j * cell;
+      const r = elev.sampleRaw(x, z);
+      raw[j * V + i] = r;
+      hb[j * V + i] = rc.deform(x, z, r);
+    }
+  const pos = new Float32Array(V * V * 3);
+  const col = new Float32Array(V * V * 3);
+  const ox = (b.minX + b.maxX) / 2, oz = (b.minZ + b.maxZ) / 2;
+  const c = new THREE.Color();
+  for (let j = 0; j <= N; j++)
+    for (let i = 0; i <= N; i++) {
+      const k = j * V + i;
+      const x = b.minX + i * cell, z = b.minZ + j * cell;
+      pos[k * 3] = x - ox; pos[k * 3 + 1] = hb[k]; pos[k * 3 + 2] = z - oz;
+      const gx = (hb[Math.min(k + 1, j * V + N)] - hb[Math.max(k - 1, j * V)]) / (2 * cell);
+      const gz = (hb[Math.min(k + V, N * V + i)] - hb[Math.max(k - V, i)]) / (2 * cell);
+      const slope = Math.hypot(gx, gz);
+      const mi = Math.min(M - 1, Math.floor((i / N) * M)), mj = Math.min(M - 1, Math.floor((j / N) * M));
+      const water = mask[(mj * M + mi) * 4] > 128;
+      const e = Math.max(0, Math.min(1, (raw[k] - 560) / 300));
+      if (water) c.setRGB(0.12, 0.28, 0.42, THREE.SRGBColorSpace);
+      else if (slope > 0.75) c.setRGB(0.45, 0.42, 0.38, THREE.SRGBColorSpace);
+      else c.setRGB(0.30 + e * 0.1 + slope * 0.15, 0.45 - slope * 0.1, 0.20 + slope * 0.1, THREE.SRGBColorSpace);
+      if (hb[k] < raw[k] - 0.5) c.lerp(new THREE.Color(0.5, 0.36, 0.22), Math.min(1, (raw[k] - hb[k]) / 4)); // cuts: brown
+      col[k * 3] = c.r; col[k * 3 + 1] = c.g; col[k * 3 + 2] = c.b;
+    }
+  const idx = new Uint32Array(N * N * 6);
+  let p = 0;
+  for (let j = 0; j < N; j++)
+    for (let i = 0; i < N; i++) {
+      const a = j * V + i, bb = a + 1, cc = a + V, d = cc + 1;
+      idx[p++] = a; idx[p++] = d; idx[p++] = bb;
+      idx[p++] = a; idx[p++] = cc; idx[p++] = d;
+    }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  g.computeVertexNormals();
+  const mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1 }));
+  mesh.position.set(ox, 0, oz);
+  return { N, size, hb, mesh };
+}
+
+/** terrain height using the same triangle split as src/world/terrain/grid.ts */
+function terrainAt(bt: Built, x: number, z: number): number {
+  const b = bt.vc.bounds;
+  const cell = bt.size / bt.N;
+  const fu = (x - b.minX) / cell, fv = (z - b.minZ) / cell;
+  const i = Math.min(bt.N - 1, Math.max(0, Math.floor(fu))), j = Math.min(bt.N - 1, Math.max(0, Math.floor(fv)));
+  const u = fu - i, v = fv - j;
+  const V = bt.N + 1, h = bt.hb;
+  const a = h[j * V + i], bb = h[j * V + i + 1], c = h[(j + 1) * V + i], d = h[(j + 1) * V + i + 1];
+  // triangles (a,d,b) for u ≥ v, (a,c,d) for u < v
+  return u >= v ? a + (bb - a) * u + (d - bb) * v : a + (d - c) * u + (c - a) * v;
+}
+
+// ───────────────────────────── views ─────────────────────────────
+
+function placeCamera(view: string, nth: number, built: Built[], cam: THREE.PerspectiveCamera, elev: ElevationSource) {
+  const A = built[0];
+  const net = A.net;
+  const hit = makeGroundHit();
+  const ground = (x: number, z: number) => {
+    for (const bt of built) if (bt.rc.sample(x, z, hit)) return hit.height;
+    for (const bt of built) {
+      const b = bt.vc.bounds;
+      if (x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ) return terrainAt(bt, x, z);
+    }
+    return elev.sampleRaw(x, z);
+  };
+  const inCore = (bt: Built, x: number, z: number) => { const b = bt.vc.bounds; return x > b.minX + 30 && x < b.maxX - 30 && z > b.minZ + 30 && z < b.maxZ - 30; };
+  let target = new THREE.Vector3(0, ground(0, 0), 0);
+  let pos = new THREE.Vector3(0, target.y + 900, 600);
+  const orbit = (tx: number, tz: number, dist: number, elevDeg: number, azDeg: number, ty?: number) => {
+    target = new THREE.Vector3(tx, ty ?? ground(tx, tz), tz);
+    const az = (azDeg * Math.PI) / 180, el = (elevDeg * Math.PI) / 180;
+    pos = new THREE.Vector3(tx + Math.sin(az) * Math.cos(el) * dist, target.y + Math.sin(el) * dist, tz + Math.cos(az) * Math.cos(el) * dist);
+  };
+  const az = Number(P.get('az') ?? 30), el = Number(P.get('el') ?? 35), dist = Number(P.get('dist') ?? 60);
+  if (view === 'junction') {
+    const cands: { x: number; z: number; score: number }[] = [];
+    net.nodes.forEach((nd) => {
+      if (nd.clip || nd.ends.length < 3 || !inCore(A, nd.x, nd.z)) return;
+      let s = 0;
+      for (const r of nd.ends) s += net.edges[r >> 1].style.kind === 'road' ? net.edges[r >> 1].style.prio : 0;
+      cands.push({ x: nd.x, z: nd.z, score: s });
+    });
+    cands.sort((a, b) => b.score - a.score);
+    const c = cands[nth % cands.length];
+    log(`junction #${nth} at ${c.x.toFixed(1)},${c.z.toFixed(1)} score ${c.score}`);
+    orbit(c.x, c.z, dist, el, az);
+  } else if (view === 'roundabout') {
+    const cands: { x: number; z: number }[] = [];
+    for (const e of net.edges) {
+      if (!e.oneway || e.style.kind !== 'road' || e.len > 160 || e.n < 4) continue;
+      let turn = 0;
+      for (let i = 1; i < e.n - 1; i++) {
+        const a1 = Math.atan2(e.z[i] - e.z[i - 1], e.x[i] - e.x[i - 1]), a2 = Math.atan2(e.z[i + 1] - e.z[i], e.x[i + 1] - e.x[i]);
+        let d = a2 - a1; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI;
+        turn += d;
+      }
+      if (Math.abs(turn) / e.len < 1 / 30 || Math.abs(turn) < 0.5) continue;
+      // circle centre: centroid + inward normal estimate
+      let cx = 0, cz = 0; for (let i = 0; i < e.n; i++) { cx += e.x[i]; cz += e.z[i]; }
+      cx /= e.n; cz /= e.n;
+      if (!inCore(A, cx, cz) || cands.some((c) => Math.hypot(c.x - cx, c.z - cz) < 60)) continue;
+      cands.push({ x: cx, z: cz });
+    }
+    const c = cands[nth % cands.length];
+    log(`roundabout #${nth}/${cands.length} near ${c.x.toFixed(1)},${c.z.toFixed(1)}`);
+    orbit(c.x, c.z, dist, el, az);
+  } else if (view === 'bridge' || view === 'tunnel') {
+    const cands = built.flatMap((bt) => bt.net.edges.filter((e) => e.chain === view && (view === 'tunnel' || e.style.kind === 'road') && e.inside[e.n >> 1]));
+    cands.sort((a, b) => b.len - a.len);
+    const e = cands[nth % cands.length];
+    const m = e.n >> 1;
+    log(`${view} #${nth}/${cands.length}: ${e.style.key} "${e.name}" len ${e.len.toFixed(0)} m at ${e.x[m].toFixed(1)},${e.z[m].toFixed(1)} h ${e.h[0].toFixed(1)}..${e.h[e.n - 1].toFixed(1)}`);
+    orbit(e.x[m], e.z[m], dist, el, az, e.h[m]);
+  } else if (view === 'hill' || view === 'driver' || view === 'border') {
+    // pick a drivable segment: steepest (hill), crossing the shared border (border), or nearest to &at=x,z (driver)
+    let best: { e: any; i: number; score: number; bt: Built } | null = null;
+    const at = (P.get('at') ?? '').split(',').map(Number);
+    for (const bt of view === 'border' ? built.slice(0, 1) : built)
+      for (const e of bt.net.edges) {
+        if (!e.style.drivable || e.chain) continue;
+        for (let i = 0; i + 1 < e.n; i++) {
+          if (!e.inside[i] || !e.inside[i + 1]) continue;
+          let score = 0;
+          if (view === 'hill') {
+            if (e.x[i] < 300) continue;
+            score = Math.abs(e.h[Math.min(e.n - 1, i + 4)] - e.h[i]) / Math.max(1, e.s[Math.min(e.n - 1, i + 4)] - e.s[i]) + e.style.prio * 0.01;
+          } else if (view === 'border') {
+            if (!e.border[i] || Math.abs(e.z[i] - bt.vc.bounds.minZ) > 0.01) continue;
+            score = e.style.prio + Math.min(e.len, 300) / 1000;
+          } else {
+            score = -Math.hypot(e.x[i] - (at[0] || 0), e.z[i] - (at[1] || 0));
+          }
+          if (!best || score > best.score) best = { e, i, score, bt };
+        }
+      }
+    if (!best) throw new Error('no candidate for view ' + view);
+    const { e, i } = best;
+    // walk to a nth variant: offset along road
+    const dx = e.x[i + 1] - e.x[i], dz = e.z[i + 1] - e.z[i];
+    const l = Math.hypot(dx, dz);
+    const fx = dx / l, fz = dz / l;
+    const back = Number(P.get('back') ?? (view === 'border' ? 25 : view === 'hill' ? 12 : 0));
+    const sx = e.x[i] - fx * back * (view === 'border' ? -1 : 1), sz = e.z[i] - fz * back * (view === 'border' ? -1 : 1);
+    const dir = view === 'border' ? -1 : 1;
+    log(`${view}: ${e.style.key} "${e.name}" at ${sx.toFixed(1)},${sz.toFixed(1)} heading ${(Math.atan2(fx * dir, -fz * dir) * 180 / Math.PI).toFixed(0)}° score ${best.score.toFixed(3)}`);
+    if (view === 'driver' || view === 'border' || P.get('eye')) {
+      const sp = built[0].rc.nearestRoad(sx, sz, 30) ?? built[built.length - 1].rc.nearestRoad(sx, sz, 30);
+      let px = sx, pz = sz, hd = Math.atan2(fx * dir, -fz * dir);
+      if (sp && view === 'driver') { px = sp.x; pz = sp.z; hd = sp.heading; log(`  nearestRoad: ${sp.cls} "${sp.name}" y ${sp.y.toFixed(2)} heading ${(sp.heading * 180 / Math.PI).toFixed(0)}° dist ${sp.dist.toFixed(2)}`); }
+      const gy = ground(px, pz);
+      pos = new THREE.Vector3(px, gy + Number(P.get('eyeh') ?? 1.2), pz);
+      target = new THREE.Vector3(px + Math.sin(hd) * 40, gy + 1.2 + Number(P.get('pitch') ?? -2), pz - Math.cos(hd) * 40);
+    } else {
+      orbit(e.x[i], e.z[i], dist, el, az);
+    }
+  } else {
+    orbit(Number(P.get('x') ?? 0), Number(P.get('z') ?? 300), Number(P.get('dist') ?? 1400), Number(P.get('el') ?? 60), Number(P.get('az') ?? 0));
+  }
+  const cs = P.get('cam'), ls = P.get('look');
+  if (cs) { const [x, y, z] = cs.split(',').map(Number); pos.set(x, y, z); }
+  if (ls) { const [x, y, z] = ls.split(',').map(Number); target.set(x, y, z); }
+  cam.position.copy(pos);
+  cam.lookAt(target);
+  cam.updateMatrixWorld();
+}
+
+// ───────────────────────────── checks ─────────────────────────────
+
+function runChecks(built: Built[], elev: ElevationSource) {
+  const hit = makeGroundHit(), hit2 = makeGroundHit();
+  // 1) chunk border consistency
+  if (built.length > 1) {
+    const [A, B] = built;
+    const zb = A.vc.bounds.minZ;
+    let maxStep = 0, n = 0, worst = '';
+    let maxDef = 0;
+    for (let x = A.vc.bounds.minX; x <= A.vc.bounds.maxX; x += 0.2) {
+      for (const dz of [-1.5, 0, 1.5]) {
+        const z = zb + dz;
+        const a = A.rc.sample(x, z, hit), b = B.rc.sample(x, z, hit2);
+        if (a && b) {
+          const d = Math.abs(hit.height - hit2.height);
+          n++;
+          if (d > maxStep) { maxStep = d; worst = `${x.toFixed(1)},${z.toFixed(1)}`; }
+        } else if (a !== b && dz === 0) {
+          // ribbon present in one chunk only at the border line
+          worst += ` [missing@${x.toFixed(1)}]`;
+        }
+      }
+    }
+    const cellA = A.size / A.N;
+    for (let x = A.vc.bounds.minX; x <= A.vc.bounds.maxX; x += cellA) {
+      const r = elev.sampleRaw(x, zb);
+      maxDef = Math.max(maxDef, Math.abs(A.rc.deform(x, zb, r) - B.rc.deform(x, zb, r)));
+    }
+    log(`CHECK border: ${n} shared road samples, max height step ${(maxStep * 100).toFixed(2)} cm at ${worst.slice(0, 200)}; max deform mismatch at border vertices ${(maxDef * 100).toFixed(2)} cm`);
+  }
+  // 2) terrain above road
+  for (const bt of built) {
+    const b = bt.vc.bounds;
+    let rnd = 12345;
+    const R = () => ((rnd = (Math.imul(rnd, 1664525) + 1013904223) >>> 0) / 4294967296);
+    let onRoad = 0, maxV = -Infinity, cnt = 0, at = '';
+    const vs: number[] = [];
+    for (let i = 0; i < 1500000; i++) {
+      const x = b.minX + R() * (b.maxX - b.minX), z = b.minZ + R() * (b.maxZ - b.minZ);
+      const th = terrainAt(bt, x, z);
+      // highest surface not more than 1.5 m above the terrain: catches roads buried by terrain, incl. under bridges
+      if (!bt.rc.sample(x, z, hit, th)) continue;
+      onRoad++;
+      const v = th - hit.height;
+      if (v > 0) { cnt++; vs.push(v); }
+      if (v > maxV) { maxV = v; at = `${x.toFixed(1)},${z.toFixed(1)} road ${hit.height.toFixed(2)} terrain ${th.toFixed(2)}`; }
+    }
+    vs.sort((a, b) => b - a);
+    log(`CHECK terrain-above-road ${bt.vc.tx}/${bt.vc.ty}: ${onRoad} on-road samples, max (terrain - road) ${maxV.toFixed(3)} m at ${at}; ${cnt} samples > 0 (top: ${vs.slice(0, 5).map((v) => v.toFixed(2)).join(',')})`);
+  }
+  // 3) sample cost
+  {
+    const A = built[0];
+    const b = A.vc.bounds;
+    const pts = new Float64Array(200000);
+    let rnd = 777;
+    const R = () => ((rnd = (Math.imul(rnd, 1664525) + 1013904223) >>> 0) / 4294967296);
+    for (let i = 0; i < pts.length; i++) pts[i] = i & 1 ? b.minZ + R() * (b.maxZ - b.minZ) : b.minX + R() * (b.maxX - b.minX);
+    const onPts: number[] = [];
+    for (let i = 0; i < pts.length && onPts.length < 200000; i += 2) if (A.rc.sample(pts[i], pts[i + 1], hit)) onPts.push(pts[i], pts[i + 1]);
+    // pad on-road set by jittering
+    while (onPts.length < 200000) {
+      const k = (Math.floor(R() * (onPts.length / 2))) * 2;
+      onPts.push(onPts[k] + (R() - 0.5) * 0.5, onPts[k + 1] + (R() - 0.5) * 0.5);
+    }
+    for (const [label, arr] of [['random', pts], ['on-road', Float64Array.from(onPts)]] as const) {
+      let acc = 0;
+      const t0 = performance.now();
+      for (let rep = 0; rep < 2; rep++) for (let i = 0; i < arr.length; i += 2) if (A.rc.sample(arr[i], arr[i + 1], hit, 600)) acc += hit.height;
+      const us = ((performance.now() - t0) * 1000) / arr.length;
+      log(`CHECK sample() ${label}: ${us.toFixed(3)} µs/call (${acc > 0 ? 'ok' : '-'})`);
+    }
+  }
+  // 4) bumpiness along drivable roads (via sample(), 1 m steps along centrelines)
+  {
+    const A = built[0];
+    const net = A.net;
+    const d2: number[] = [];
+    let maxG = 0, worst = '';
+    let maxC = 0;
+    for (const e of net.edges) {
+      if (!e.style.drivable) continue;
+      const hs: number[] = [];
+      const tmp = { x: 0, z: 0, h: 0, i: 0 };
+      for (let s = 0; s <= e.len; s += 1) {
+        net.pointAt(e, s, tmp);
+        if (!e.inside[tmp.i]) { hs.length = 0; continue; }
+        if (!A.rc.sample(tmp.x, tmp.z, hit, tmp.h + 0.5)) { hs.length = 0; continue; }
+        hs.push(hit.height);
+        const k = hs.length;
+        if (k >= 3) {
+          const c = Math.abs(hs[k - 1] - 2 * hs[k - 2] + hs[k - 3]);
+          d2.push(c);
+          if (c > maxC) { maxC = c; worst = `${e.style.key} "${e.name}" at ${tmp.x.toFixed(1)},${tmp.z.toFixed(1)}`; }
+        }
+        if (k >= 2) maxG = Math.max(maxG, Math.abs(hs[k - 1] - hs[k - 2]));
+      }
+    }
+    d2.sort((a, b) => a - b);
+    const pc = (p: number) => d2[Math.min(d2.length - 1, Math.floor(d2.length * p))];
+    log(`CHECK bumpiness: ${d2.length} samples; |Δ²h| per 1 m: p50 ${(pc(0.5) * 1000).toFixed(1)} mm, p99 ${(pc(0.99) * 1000).toFixed(1)} mm, p99.9 ${(pc(0.999) * 1000).toFixed(1)} mm, max ${(maxC * 1000).toFixed(0)} mm at ${worst}; max grade ${(maxG * 100).toFixed(1)}%`);
+  }
+}
+
+main().catch((e) => { log('ERROR ' + (e.stack ?? e)); (window as any).__ready = true; });

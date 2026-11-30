@@ -58,7 +58,7 @@ export class Wheels {
       [rimR + 0.005, hw * 0.86],
     ];
     for (const [r, a] of pts) prof.push(new THREE.Vector2(r, a));
-    const tyre = new THREE.LatheGeometry(prof, 48);
+    const tyre = new THREE.LatheGeometry(prof, 40);
     tyre.rotateZ(-Math.PI / 2); // lathe axis Y → X ( +Y → +X? rotateZ(-90°): (0,1,0) → (1,0,0) )
     tyre.computeVertexNormals();
 
@@ -96,7 +96,7 @@ export class Wheels {
       h.closePath();
       face.holes.push(h);
     }
-    const faceG = new THREE.ExtrudeGeometry(face, { depth: 0.018, bevelEnabled: true, bevelThickness: 0.008, bevelSize: 0.006, bevelSegments: 2, curveSegments: 40 });
+    const faceG = new THREE.ExtrudeGeometry(face, { depth: 0.018, bevelEnabled: true, bevelThickness: 0.008, bevelSize: 0.006, bevelSegments: 1, curveSegments: 28 });
     faceG.rotateY(Math.PI / 2); // extrude +Z → +X
     faceG.translate(hw * 0.35, 0, 0);
     rimParts.push(faceG);

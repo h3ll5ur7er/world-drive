@@ -40,12 +40,12 @@ interface SkyKey {
 const SKY_KEYS: SkyKey[] = [
   { alt: -18, zenith: 0x02040a, horizon: 0x070b14, glow: 0x000000, k: 1 },
   { alt: -10, zenith: 0x050a1a, horizon: 0x111a2c, glow: 0x0a0a14, k: 1 },
-  { alt: -4, zenith: 0x0f1d3c, horizon: 0x4a4256, glow: 0x6a3a30, k: 1 },
-  { alt: 0, zenith: 0x24406e, horizon: 0xb0907c, glow: 0xff7a3a, k: 1 },
-  { alt: 5, zenith: 0x3a62a0, horizon: 0xd8b49a, glow: 0xffa060, k: 1 },
-  { alt: 12, zenith: 0x4a7bc0, horizon: 0xc4d0dc, glow: 0xffd0a0, k: 1 },
-  { alt: 30, zenith: 0x3f78c8, horizon: 0xc2d4e6, glow: 0xfff0d8, k: 1 },
-  { alt: 90, zenith: 0x3570c8, horizon: 0xbfd2e8, glow: 0xffffff, k: 1 },
+  { alt: -4, zenith: 0x0f1d3c, horizon: 0x3e3e58, glow: 0x7a3a28, k: 1 },
+  { alt: 0, zenith: 0x203c70, horizon: 0x7c7c94, glow: 0xff5a10, k: 1 },
+  { alt: 5, zenith: 0x3060a8, horizon: 0xb0acb0, glow: 0xff8a30, k: 1 },
+  { alt: 12, zenith: 0x3a6cbc, horizon: 0xc2cedc, glow: 0xffc890, k: 1 },
+  { alt: 30, zenith: 0x2f66c0, horizon: 0xc4d6ea, glow: 0xfff0d8, k: 1 },
+  { alt: 90, zenith: 0x285fbe, horizon: 0xbfd3ea, glow: 0xffffff, k: 1 },
 ];
 
 const SKY_VS = /* glsl */ `
@@ -67,6 +67,7 @@ uniform vec3 uDiscColor;
 uniform float uNight;
 uniform float uDisc;
 uniform float uTime;
+uniform float uDesat;
 varying vec3 vDir;
 
 float h13(vec3 p) {
@@ -86,11 +87,11 @@ void main() {
   float csp = max(cs, 0.0);
   // broad warm glow near the horizon toward the sun + mie halo
   float hz = exp(-yc * 5.0);
-  col += uGlow * (pow(csp, 5.0) * 0.55 * hz + pow(csp, 48.0) * 0.35);
+  col += uGlow * (pow(csp, 3.0) * 0.9 * hz + pow(csp, 10.0) * 1.2 * hz + pow(csp, 64.0) * 0.6);
   // below the horizon: blend to the ground/fog colour
   col = mix(col, uGround, smoothstep(0.0, -0.06, y));
   // sun disc
-  float disc = smoothstep(0.99955, 0.99975, cs) * uDisc * step(-0.01, y);
+  float disc = smoothstep(0.99984, 0.99992, cs) * uDisc * step(-0.01, y);
   col += uDiscColor * disc;
   // stars
   if (uNight > 0.01 && y > 0.0) {
@@ -105,6 +106,7 @@ void main() {
       col += vec3(0.9, 0.92, 1.0) * b * 1.6 * uNight * smoothstep(0.0, 0.15, y);
     }
   }
+  col = mix(col, vec3(dot(col, vec3(0.2126, 0.7152, 0.0722))), uDesat);
   gl_FragColor = vec4(col, 1.0);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
@@ -145,6 +147,7 @@ export class Environment {
   private envRT: THREE.WebGLRenderTarget | null = null;
   private envDirty = true;
   private envAge = 1e9;
+  private envHours = -100;
 
   /** direction the direct light comes from (sun, or moon at night) */
   private lightDir = new THREE.Vector3(0, 1, 0);
@@ -180,6 +183,7 @@ export class Environment {
       uNight: SKY_UNIFORMS.uNight,
       uDisc: { value: 1 },
       uTime: SKY_UNIFORMS.uTime,
+      uDesat: { value: 0 },
     };
     this.skyMat = new THREE.ShaderMaterial({
       name: 'sky',
@@ -223,7 +227,8 @@ export class Environment {
     this.pmrem = new THREE.PMREMGenerator(renderer);
     this.envMat = new THREE.ShaderMaterial({
       name: 'sky-env',
-      uniforms: { ...this.skyUniforms, uDisc: { value: 0 } },
+      // ambient/reflection version: no sun disc, half-desaturated (real sky irradiance is far less saturated than the displayed sky colour)
+      uniforms: { ...this.skyUniforms, uDisc: { value: 0 }, uDesat: { value: 0.65 } },
       vertexShader: SKY_VS,
       fragmentShader: SKY_FS.replace('#include <tonemapping_fragment>', '').replace('#include <colorspace_fragment>', ''),
       side: THREE.BackSide,
@@ -235,6 +240,18 @@ export class Environment {
     this.envScene.add(envSky);
 
     this.setTimeOfDay(this.hours);
+    this.refreshEnvMap();
+  }
+
+  /** Re-render the sky into the PMREM environment map (scene.environment). */
+  private refreshEnvMap() {
+    this.envDirty = false;
+    this.envAge = 0;
+    this.envHours = this.hours;
+    const rt = this.pmrem.fromScene(this.envScene, 0, 0.1, 100);
+    this.scene.environment = rt.texture;
+    this.envRT?.dispose();
+    this.envRT = rt;
   }
 
   private applyShadowQuality() {
@@ -277,7 +294,8 @@ export class Environment {
 
   setTimeOfDay(hours: number): void {
     hours = ((hours % 24) + 24) % 24;
-    if (Math.abs(hours - this.hours) > 0.05) this.envDirty = true;
+    const dh = Math.abs(hours - this.envHours);
+    if (Math.min(dh, 24 - dh) > 0.08) this.envDirty = true;
     this.hours = hours;
     const alt = this.computeSun(hours);
     SKY_UNIFORMS.uSunDir.value.copy(this.sunDirection);
@@ -297,7 +315,7 @@ export class Environment {
     // HDR-ish brightness: sky radiance in linear units suitable for ACES @ exposure 1
     zen.multiplyScalar(1.1);
     hor.multiplyScalar(1.15);
-    glow.multiplyScalar(alt > -6 ? 0.9 : 0.3);
+    glow.multiplyScalar(alt > -6 ? 1.4 : 0.3);
 
     // ── direct light: sun by day, moon by night ──
     const night = THREE.MathUtils.smoothstep(-alt, 2, 10); // 0 above 2° below horizon … 1 at −10°
@@ -331,17 +349,20 @@ export class Environment {
     this.sun.color.copy(sunCol);
     const li = Math.max(sunCol.r, sunCol.g, sunCol.b);
     this.sun.intensity = li > 0 ? 1 : 0; // colour already carries the intensity
-    this.sun.castShadow = li > 0.02;
+    // castShadow stays on (toggling it would recompile every material at dusk)
 
     // sun disc colour
     (this.skyUniforms.uDiscColor.value as THREE.Color).copy(sunCol).multiplyScalar(alt > -1 ? 6 : 0);
 
     // ── ambient ──
     const dayAmb = THREE.MathUtils.smoothstep(alt, -8, 20);
-    this.hemi.color.copy(zen).lerp(hor, 0.4);
+    // fill light: horizon tint, desaturated toward its own luminance (keeps shadows from going pure blue)
+    this.hemi.color.copy(zen).lerp(hor, 0.6);
+    const lum = this.hemi.color.r * 0.2126 + this.hemi.color.g * 0.7152 + this.hemi.color.b * 0.0722;
+    this.hemi.color.lerp(this.c2.setRGB(lum, lum, lum), 0.7);
     this.hemi.groundColor.setRGB(0.32, 0.29, 0.22).multiplyScalar(0.25 + 0.75 * dayAmb);
-    this.hemi.intensity = 0.25 + 0.15 * dayAmb + 1.2 * night;
-    this.scene.environmentIntensity = 0.55 + 0.25 * dayAmb;
+    this.hemi.intensity = 0.45 + 0.15 * dayAmb + 1.0 * night;
+    this.scene.environmentIntensity = 0.28 + 0.07 * dayAmb;
 
     // ground colour below the horizon (also seen in the env map)
     const ground = this.skyUniforms.uGround.value as THREE.Color;
@@ -393,14 +414,7 @@ export class Environment {
 
     // refresh the image-based lighting when the time of day changed (throttled)
     this.envAge += dt;
-    if (this.envDirty && this.envAge > 0.5) {
-      this.envDirty = false;
-      this.envAge = 0;
-      const rt = this.pmrem.fromScene(this.envScene, 0, 0.1, 100);
-      this.scene.environment = rt.texture;
-      this.envRT?.dispose();
-      this.envRT = rt;
-    }
+    if (this.envDirty && this.envAge > 0.5) this.refreshEnvMap();
   }
 
   /** Hours currently set (0..24). */
