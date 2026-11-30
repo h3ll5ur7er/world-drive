@@ -262,9 +262,8 @@ export function drawFace(g: G, face: string, style: SignStyle, S: number): void 
     case 'yield': {
       const pts = regular(3, c, c - S * 0.12, R * 1.0, Math.PI / 2);
       fillRounded(g, pts, RED, S * 0.05);
-      fillRounded(g, inset(pts, S * 0.11), WHITE, S * 0.01);
-      fillRounded(g, inset(pts, S * 0.17), RED, 0);
-      text(g, 'YIELD', c, c - S * 0.2, S * 0.13, S * 0.42, WHITE);
+      fillRounded(g, inset(pts, S * 0.1), WHITE, S * 0.01);
+      text(g, 'YIELD', c, c - S * 0.17, S * 0.13, S * 0.4, RED);
       break;
     }
     case 'stop': {

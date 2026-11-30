@@ -26,7 +26,9 @@ export interface DeformParams {
 /** terrain vertices near a ribbon sit this far below the road surface extended to them */
 const EDGE_EPS = 0.03;
 /** stride of the packed deform segment array */
-const DP = 15;
+const DP = 17;
+/** share of the analytic sag / bend slack kept on the terrain lattice (the exact check catches the rest) */
+const LATTICE_SLACK = 0;
 
 export class RoadQueries {
   readonly net: RoadNet;
@@ -48,6 +50,10 @@ export class RoadQueries {
   private readonly dKind = new Float64Array(48);
   private readonly dFan = new Float64Array(48);
   private readonly dPrio = new Float64Array(48);
+  private readonly dSegK = new Int32Array(48);
+  private lastOwnSeg = -1;
+  /** per segment: plain linear surface (no sag / bend slack, no junction blend) */
+  private plainSeg = new Uint8Array(0);
   private dp!: Float64Array;
   private dEdgeOf!: Int32Array;
   private readonly gEdge = new Int32Array(32);
@@ -56,9 +62,13 @@ export class RoadQueries {
   private readonly gItem = new Int32Array(32);
   private readonly dS0 = new Float64Array(48);
   /** tolerance on caps from ribbons other than the vertex owner (trade-off poke ↔ edge step) */
-  capTol = 0;
-  /** scale of the sag slack (diagnostics) */
-  slackK = (globalThis as any).__roadSlackK ?? 1;
+  private lat: Float32Array | null = null;
+  private latX0 = 0;
+  private latZ0 = 0;
+  private latW = 0;
+  /** diagnostics of the lattice pass */
+  latStats = { vertices: 0, msValues: 0, msCheck: 0, tests: 0 };
+  private latD: Float32Array = new Float32Array(0);
   /** diagnostics: when set, deform() appends its candidates here */
   debug: [string, number, number, number][] | null = null;
 
@@ -113,6 +123,7 @@ export class RoadQueries {
     this.dg.build(db, nS);
     // packed per-segment data for deform(): x0 z0 dx dz L lim hw T0 T1 s0 kind ends (T = blended centreline height − depth)
     const dp = (this.dp = new Float64Array(nS * DP));
+    const plain = (this.plainSeg = new Uint8Array(nS));
     this.dEdgeOf = net.sEdge;
     for (const e of net.edges) {
       if (e.n < 2) continue;
@@ -132,7 +143,7 @@ export class RoadQueries {
           if (l0 < 1e-6 || l1 < 1e-6) continue;
           const kap = ((hb[i + 1] - hb[i]) / l1 - (hb[i] - hb[i - 1]) / l0) / ((l0 + l1) / 2);
           if (kap <= 0) continue;
-          const sl = Math.min(0.3, (kap * chord * chord) / 8) * this.slackK;
+          const sl = Math.min(0.3, (kap * chord * chord) / 8);
           for (let j = i; j >= 0 && e.s[i] - e.s[j] <= chord; j--) if (sl > slack[j]) slack[j] = sl;
           for (let j = i + 1; j < n && e.s[j] - e.s[i] <= chord; j++) if (sl > slack[j]) slack[j] = sl;
         }
@@ -159,13 +170,18 @@ export class RoadQueries {
         const hPrev = hb[i], hNext = hb[i + 1];
         dp[o] = net.sx0[k]; dp[o + 1] = net.sz0[k]; dp[o + 2] = net.sdx[k]; dp[o + 3] = net.sdz[k]; dp[o + 4] = net.slen[k];
         dp[o + 5] = e.style.hw + this.eInf[e.id]; dp[o + 6] = e.style.hw;
-        dp[o + 7] = hPrev - depth - slack[i]; dp[o + 8] = hNext - depth - slack[i + 1]; dp[o + 9] = net.ss0[k]; dp[o + 10] = kind;
+        dp[o + 7] = hPrev - depth; dp[o + 8] = hNext - depth; dp[o + 9] = net.ss0[k]; dp[o + 10] = kind;
+        dp[o + 15] = slack[i]; dp[o + 16] = slack[i + 1];
+        const sm = net.ss0[k], se = sm + net.slen[k];
+        const inBlend = (e.b0 !== null && sm < e.b0.reach + 1) || (e.b1 !== null && e.len - se < e.b1.reach + 1);
+        plain[k] = slack[i] < 0.004 && slack[i + 1] < 0.004 && !inBlend && kind !== 2 ? 1 : 0;
         dp[o + 11] = (i === 0 ? 1 : 0) + (i === n - 2 ? 2 : 0);
         dp[o + 12] = e.g0;
         dp[o + 13] = e.g1;
         dp[o + 14] = e.style.prio;
       }
     }
+    this.buildLattice();
   }
 
   /** Height of road item `it` (segment or fill triangle) at (x,z); NaN if (x,z) is not on it. */
@@ -208,10 +224,11 @@ export class RoadQueries {
     return a * v[o + 2] + b * v[o + 5] + (1 - a - b) * v[o + 8];
   }
 
-  sample(x: number, z: number, out: GroundHit, yHint?: number): boolean {
+  /** Surface selection of sample() without the normal: sets coreH / coreItem, returns the item or -1. */
+  private core(x: number, z: number, lim: number): number {
     const g = this.sg;
     const c = g.cellOf(x, z);
-    if (c < 0) return false;
+    if (c < 0) return -1;
     const net = this.net;
     const edges = net.edges;
     const sx0 = net.sx0, sz0 = net.sz0, sdx = net.sdx, sdz = net.sdz, slen = net.slen, sEdge = net.sEdge, ss0 = net.ss0;
@@ -244,7 +261,6 @@ export class RoadQueries {
       }
     }
     // 2) pick: highest surface not above the hint; near-ties go to the more important road
-    const lim = yHint === undefined ? Infinity : yHint + 1.5;
     let bestH = -Infinity, bestP = -1, best = -1;
     for (let j = 0; j < m; j++) {
       const it = gI[j];
@@ -257,6 +273,14 @@ export class RoadQueries {
         best = it;
       }
     }
+    this.coreH = bestH;
+    return best;
+  }
+
+  sample(x: number, z: number, out: GroundHit, yHint?: number): boolean {
+    const best = this.core(x, z, yHint === undefined ? Infinity : yHint + 1.5);
+    const bestH = this.coreH;
+    const edges = this.net.edges;
     if (best < 0) return false;
     const e = 0.25;
     const hx = this.itemHeightLoose(best, x + e, z) - this.itemHeightLoose(best, x - e, z);
@@ -324,11 +348,38 @@ export class RoadQueries {
    * Bridge decks and piers only cap the terrain below them.
    */
   deform(x: number, z: number, raw: number): number {
+    const lat = this.lat;
+    if (lat) {
+      const fi = (x - this.latX0) / this.cell, fj = (z - this.latZ0) / this.cell;
+      const i = Math.round(fi), j = Math.round(fj);
+      if (Math.abs(fi - i) < 1e-3 && Math.abs(fj - j) < 1e-3 && i >= 0 && j >= 0 && i < this.latW && j < this.latW) {
+        const k = j * this.latW + i;
+        const v = lat[k];
+        if (v === v) {
+          // deep fill (embankment / river bank): let the ground fall away from the ribbon edge at
+          // up to 60 % instead of building an apron more than 1 m above the DEM (only lowers)
+          const d = this.latD[k];
+          if (d > 0.3 && raw < v - 1) return Math.min(v, Math.max(raw + 1, v - 0.6 * d));
+          return v;
+        }
+      }
+    }
+    return this.deformAt(x, z, raw, 1);
+  }
+
+  /** set by deformAt: the vertex is owned by a ribbon touching its triangle fan */
+  private coreH = 0;
+  private lastOwned = false;
+  private lastOwnD = 0;
+
+  /** Analytic deform; `sk` scales the sag / bend slack (1 off the known terrain lattice, 0 on it). */
+  private deformAt(x: number, z: number, raw: number, sk: number): number {
+    this.lastOwned = false;
     const g = this.dg;
     const c = g.cellOf(x, z);
     if (c < 0) return raw;
     const P = this.dp;
-    const dE = this.dEdge, dD = this.dDist, dT = this.dT, dS0 = this.dS0, dK = this.dKind, dF = this.dFan, dP = this.dPrio;
+    const dE = this.dEdge, dD = this.dDist, dT = this.dT, dS0 = this.dS0, dK = this.dKind, dF = this.dFan, dP = this.dPrio, dKs = this.dSegK;
     const R0 = this.cell + 0.05;
     const cell = this.cell;
     let m = 0;
@@ -345,7 +396,7 @@ export class RoadQueries {
       const lim = P[o + 5];
       if (d2 > lim * lim) continue;
       const hw = P[o + 6];
-      const T0 = P[o + 7], dTdt = L > 0 ? (P[o + 8] - T0) / L : 0;
+      const T0 = P[o + 7] - sk * P[o + 15], dTdt = L > 0 ? (P[o + 8] - sk * P[o + 16] - T0) / L : 0;
       const kind = P[o + 10];
       // part of this segment whose ribbon may touch the fan: clip to the square ±(cell + hw)
       let fanMin = Infinity;
@@ -389,13 +440,13 @@ export class RoadQueries {
       let j = 0;
       while (j < m && !(dE[j] === ei && Math.abs(dS0[j] - sa) < 25)) j++;
       if (j < m) {
-        if (d < dD[j]) { dD[j] = d; dT[j] = Tn; dS0[j] = sa; }
+        if (d < dD[j]) { dD[j] = d; dT[j] = Tn; dS0[j] = sa; dKs[j] = k; }
         if (fanMin < Infinity) {
           if (steep && fanMin < dF[j]) dF[j] = fanMin;
           dK[j] = kind + 4;
         }
       } else if (m < dE.length) {
-        dE[m] = ei; dD[m] = d; dT[m] = Tn; dS0[m] = sa; dP[m] = P[o + 14];
+        dE[m] = ei; dD[m] = d; dT[m] = Tn; dS0[m] = sa; dP[m] = P[o + 14]; dKs[m] = k;
         dF[m] = fanMin < Infinity && steep ? fanMin : Infinity;
         dK[m] = kind + (fanMin < Infinity ? 4 : 0);
         m++;
@@ -410,12 +461,16 @@ export class RoadQueries {
       if (own < 0 || dD[j] < dD[own] - 0.5 || (dD[j] < dD[own] + 0.5 && dP[j] > dP[own])) own = j;
     }
     if (own >= 0) {
+      this.lastOwned = true;
+      this.lastOwnD = dD[own];
+      // a single plain owner whose plane is not undercut by another ribbon's cap
       h = dT[own];
       for (let j = 0; j < m; j++) {
         if (dK[j] < 4) continue;
-        const cj = Math.min(dT[j] + (j === own ? 0 : this.capTol), dF[j]);
+        const cj = Math.min(dT[j], dF[j]);
         if (cj < h) h = cj;
       }
+      this.lastOwnSeg = h < dT[own] - 1e-6 ? -1 : dKs[own];
     } else if (m > 0) {
       let sw = 0, swt = 0;
       for (let j = 0; j < m; j++) {
@@ -428,6 +483,124 @@ export class RoadQueries {
       h = raw + (sw > 1 ? swt / sw : swt);
     }
     return h > deckCap ? deckCap : h;
+  }
+
+  /**
+   * Exact terrain values on the terrain lattice (vertices at bounds.min + i·cell, triangles split
+   * along +x+z as in terrain/grid.ts; the analysis holds for either split): owned vertices take the
+   * exact road surface − EDGE_EPS (no slack), then every lattice triangle touching a ribbon is
+   * checked at 10 points with sample(); where it would poke through a ribbon, its vertices are
+   * lowered just enough (+2 cm). Two vertices beyond the chunk border are included, so both
+   * chunks get the same values on shared border vertices.
+   */
+  private buildLattice(): void {
+    const b = this.net.bounds;
+    const size = b.maxX - b.minX;
+    const N = Math.round(size / this.cell);
+    if (N < 2 || Math.abs(size / N - this.cell) > 1e-3 * this.cell) return;
+    const lo = 2, W = N + 1 + 2 * lo;
+    const cell = this.cell;
+    this.latX0 = b.minX - lo * cell;
+    this.latZ0 = b.minZ - lo * cell;
+    this.latW = W;
+    const tl0 = performance.now();
+    const u = new Float32Array(W * W).fill(NaN);
+    const dd = (this.latD = new Float32Array(W * W));
+    const os = new Int32Array(W * W).fill(-1);
+    for (let j = 0; j < W; j++)
+      for (let i = 0; i < W; i++) {
+        const v = this.deformAt(this.latX0 + i * cell, this.latZ0 + j * cell, 0, LATTICE_SLACK);
+        if (this.lastOwned) {
+          u[j * W + i] = v;
+          dd[j * W + i] = this.lastOwnD;
+          os[j * W + i] = this.lastOwnSeg;
+        }
+      }
+    const tl1 = performance.now();
+    let nTests = 0;
+    const low = new Float32Array(W * W);
+    const X0 = this.latX0, Z0 = this.latZ0;
+    const plain = this.plainSeg;
+    const sEdge = this.net.sEdge;
+    // test a point on a ribbon: terrain of the lattice triangle under it (split as terrain/grid.ts)
+    const test = (x: number, z: number) => {
+      const fi = (x - X0) / cell, fj = (z - Z0) / cell;
+      const i = Math.floor(fi), j = Math.floor(fj);
+      if (i < 0 || j < 0 || i + 1 >= W || j + 1 >= W) return;
+      const uu = fi - i, vv = fj - j;
+      const a = j * W + i, b = a + 1, c = a + W, d = c + 1;
+      let ht: number, v1: number, v2: number;
+      if (uu >= vv) {
+        v1 = b; v2 = d;
+        ht = u[a] * (1 - uu) + u[b] * (uu - vv) + u[d] * vv;
+      } else {
+        v1 = c; v2 = d;
+        ht = u[a] * (1 - vv) + u[c] * (vv - uu) + u[d] * uu;
+      }
+      if (ht !== ht) return; // a vertex not owned: the triangle does not reach a ribbon
+      // all three vertices on the same plain stretch of one road: exactly its plane − ε, no poke
+      const sa = os[a], sb = os[v1], sc = os[v2];
+      if (sa >= 0 && sb >= 0 && sc >= 0 && sEdge[sa] === sEdge[sb] && sEdge[sa] === sEdge[sc]) {
+        const k0 = Math.min(sa, sb, sc), k1 = Math.max(sa, sb, sc);
+        let ok = k1 - k0 < 12;
+        for (let k = k0; ok && k <= k1; k++) if (!plain[k]) ok = false;
+        if (ok) return;
+      }
+      nTests++;
+      if (this.core(x, z, ht + 1.5) < 0) return;
+      const top = this.coreH;
+      if (ht <= top - 0.02) return;
+      const need = ht - top + 0.02;
+      if (need > low[a]) low[a] = need;
+      if (need > low[v1]) low[v1] = need;
+      if (need > low[v2]) low[v2] = need;
+    };
+    const net = this.net;
+    for (const e of net.edges) {
+      if (e.hidden || e.n < 2) continue;
+      const hw = Math.max(0, e.style.hw - 0.02);
+      for (let k = e.seg0; k < e.seg0 + e.n - 1; k++) {
+        const L = net.slen[k];
+        const nx = -net.sdz[k], nz = net.sdx[k];
+        // denser where the terrain can change quickly (grades, junction blends)
+        const grade = Math.abs(net.sh1[k] - net.sh0[k]) / (L || 1);
+        const blended = e.b0 !== null || e.b1 !== null;
+        const sp = 2 / (1 + 12 * grade + (blended ? 0.5 : 0));
+        const steps = Math.max(1, Math.ceil(L / sp));
+        const dense = grade > 0.06 || blended;
+        for (let q = 0; q < steps; q++) {
+          const t = (q / steps) * L;
+          const x = net.sx0[k] + net.sdx[k] * t, z = net.sz0[k] + net.sdz[k] * t;
+          test(x + nx * hw, z + nz * hw);
+          test(x - nx * hw, z - nz * hw);
+          if (dense) {
+            test(x + nx * hw * 0.5, z + nz * hw * 0.5);
+            test(x - nx * hw * 0.5, z - nz * hw * 0.5);
+          }
+          if (dense) test(x, z);
+        }
+      }
+      // round caps beyond the ends
+      for (const [k, sgn] of [[e.seg0, -1], [e.seg0 + e.n - 2, 1]] as const) {
+        const ex = sgn < 0 ? net.sx0[k] : net.sx1[k], ez = sgn < 0 ? net.sz0[k] : net.sz1[k];
+        for (let a = 0; a < 8; a++) {
+          const ang = (a / 8) * Math.PI * 2;
+          test(ex + Math.cos(ang) * hw, ez + Math.sin(ang) * hw);
+        }
+      }
+    }
+    const fv = this.fills.v;
+    for (let t = 0; t < this.fills.n * 3; t++) {
+      // fillet vertices, pulled 2 cm towards the triangle centroid so they lie inside
+      const o = Math.floor(t / 3) * 9;
+      const cx = (fv[o] + fv[o + 3] + fv[o + 6]) / 3, cz = (fv[o + 1] + fv[o + 4] + fv[o + 7]) / 3;
+      const x = fv[t * 3], z = fv[t * 3 + 1];
+      const l = Math.hypot(cx - x, cz - z) || 1;
+      test(x + ((cx - x) / l) * 0.02, z + ((cz - z) / l) * 0.02);
+    }
+    for (let k = 0; k < u.length; k++) if (u[k] === u[k]) u[k] -= low[k];
+    this.latStats = { vertices: W * W, msValues: tl1 - tl0, msCheck: performance.now() - tl1, tests: nTests };
+    this.lat = u;
   }
 
   nearestRoad(

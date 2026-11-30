@@ -19,7 +19,6 @@ const TERRAIN_RES: Record<Quality, number> = { low: 128, medium: 256, high: 384 
 interface Built { vc: VectorChunk; rc: RoadChunk; net: RoadNet; N: number; size: number; hb: Float32Array; mesh: THREE.Mesh }
 
 async function main() {
-  if (P.get('slack')) (globalThis as any).__roadSlackK = Number(P.get('slack'));
   const frame = new GeoFrame(DEFAULT_START.lat, DEFAULT_START.lon);
   const elev = new ElevationSource(frame);
   const vec = new VectorTileSource(frame);
@@ -68,15 +67,13 @@ async function main() {
     if (!vc) throw new Error('vector chunk failed');
     // warm-up build (JIT), then measured builds
     let rc = buildRoadChunk(vc, elev, { terrainCellSize: cell, quality });
-    (rc as any).queries.capTol = Number(P.get('captol') ?? 0);
     const times: number[] = [];
     const nb = Number(P.get('builds') ?? 6);
     let best: any = null;
     for (let i = 0; i < nb; i++) {
       rc.dispose();
       rc = buildRoadChunk(vc, elev, { terrainCellSize: cell, quality });
-      (rc as any).queries.capTol = Number(P.get('captol') ?? 0);
-      const s = (rc as any).stats;
+        const s = (rc as any).stats;
       times.push(s.ms);
       if (!best || s.ms < best.ms) best = { ...s };
     }
@@ -85,6 +82,7 @@ async function main() {
     log(`chunk ${vc.tx}/${vc.ty}: ${st.features} features → ${st.edges} edges, ${st.segments} segs, ${st.vertices} verts, ${st.triangles} tris; build min ${times[0].toFixed(1)} / median ${times[times.length >> 1].toFixed(1)} ms (best run: hf ${st.msHeightField.toFixed(1)}, net ${st.msNetwork.toFixed(1)}, index ${st.msIndex.toFixed(1)}, mesh ${st.msMesh.toFixed(1)})`);
     scene.add(rc.group);
     log('  net timing [graph, geometry, segs+grid, chains, junctions]: ' + JSON.stringify((rc as any).net.timing));
+    log('  lattice: ' + JSON.stringify((rc as any).queries.latStats));
     log('  meshes: ' + rc.group.children.map((m: any) => `${m.name}:${m.geometry.attributes.position.count}`).join(' '));
     const td0 = performance.now();
     const terr = buildTerrain(vc, rc, elev, cell);
@@ -112,8 +110,9 @@ async function main() {
           const qq = (bt.rc as any).queries;
           qq.debug = [];
           const r = elev.sampleRaw(x, z);
-          const dv = bt.rc.deform(x, z, r);
-          log(`   deform here raw ${r.toFixed(2)} → ${dv.toFixed(2)} [${qq.debug.map((d: any) => d[0] + '#' + d[1] + ' d=' + d[2].toFixed(1) + ' H=' + d[3].toFixed(2)).join('; ')}]`);
+          const dv = qq.deformAt(x, z, r, 0);
+          const owned = qq.lastOwned;
+          log(`   deform here (analytic, owned=${owned}) raw ${r.toFixed(2)} → ${dv.toFixed(2)} [${qq.debug.map((d: any) => d[0] + '#' + d[1] + ' d=' + d[2].toFixed(1) + ' H=' + d[3].toFixed(2)).join('; ')}]`);
           qq.debug = null;
         }
         const b = bt.vc.bounds, cell = bt.size / bt.N;
@@ -397,19 +396,35 @@ function reliefChecks(built: Built[], elev: ElevationSource) {
         else if (worst.length < 8) worst.push(`${ge.cls} "${ge.name}" ${mx.toFixed(2)}@${x.toFixed(0)},${z.toFixed(0)}`);
       }
     }
+    {
+      let n = 0, bad = 0, mx = 0, at = '';
+      for (const ge of (bt.rc as any).graphEdges()) {
+        const p = ge.points as Float32Array;
+        for (let i = 0; i < p.length; i += 3) {
+          if (!bt.rc.sample(p[i], p[i + 2], hit, p[i + 1] + 0.3)) continue;
+          n++;
+          const d = Math.abs(hit.height - p[i + 1]);
+          if (d > 0.02) bad++;
+          if (d > mx) { mx = d; at = `${ge.cls} "${ge.name}" @${p[i].toFixed(1)},${p[i + 2].toFixed(1)}`; }
+        }
+      }
+      log(`CHECK graph-y ${bt.vc.ty}: ${n} exported points, ${bad} differ from sample() by > 2 cm, max ${(mx * 100).toFixed(1)} cm at ${at}`);
+    }
     log(`CHECK dem-deviation ${bt.vc.ty}: ${JSON.stringify(by)} (plain edges within 10 m of a bridge/tunnel end: ${plainNear}); plain worst: ${worst.join('; ')}`);
     // (b) terrain vs raw DEM on a 10 m grid
     const b = bt.vc.bounds;
     let n = 0, deep = 0, high = 0;
+    const clD = new Map<string, number>(), clH = new Map<string, number>();
     for (let z = b.minZ + 5; z < b.maxZ; z += 10)
       for (let x = b.minX + 5; x < b.maxX; x += 10) {
         const r = elev.sampleRaw(x, z);
         const d = terrainAt(bt, x, z) - r;
         n++;
-        if (d < -1.5) deep++;
-        if (d > 0.5) high++;
+        if (d < -1.5) { deep++; const k = `${Math.round(x / 100) * 100},${Math.round(z / 100) * 100}`; clD.set(k, (clD.get(k) ?? 0) + 1); }
+        if (d > 0.5) { high++; const k = `${Math.round(x / 100) * 100},${Math.round(z / 100) * 100}`; clH.set(k, (clH.get(k) ?? 0) + 1); }
       }
-    log(`CHECK terrain-vs-raw ${bt.vc.ty}: ${n} samples, ${deep} > 1.5 m below raw, ${high} > 0.5 m above raw`);
+    const top = (m: Map<string, number>) => [...m].sort((a, c) => c[1] - a[1]).slice(0, 8).map(([k, v]) => `${k}:${v}`).join(' ');
+    log(`CHECK terrain-vs-raw ${bt.vc.ty}: ${n} samples, ${deep} > 1.5 m below raw, ${high} > 0.5 m above raw; deep clusters (100 m) ${top(clD)}; high clusters ${top(clH)}`);
     // (c) road edge step: road surface 5 cm inside the ribbon edge vs terrain 5 cm outside
     const steps: number[] = [];
     const slopes: number[] = [];

@@ -879,7 +879,7 @@ export class Vehicle {
     const digitalT = inp.throttle === 0 || inp.throttle === 1;
     const digitalB = inp.brake === 0 || inp.brake === 1;
     let thr = digitalT ? approach(this.thrApplied, inp.throttle, (inp.throttle > this.thrApplied ? 5 : 10) * h) : inp.throttle;
-    this.brkApplied = digitalB ? approach(this.brkApplied, inp.brake, (inp.brake > this.brkApplied ? 10 : 12) * h) : inp.brake;
+    this.brkApplied = digitalB ? approach(this.brkApplied, inp.brake, (inp.brake > this.brkApplied ? 14 : 12) * h) : inp.brake;
     this.hbApplied = inp.handbrake === 0 || inp.handbrake === 1 ? approach(this.hbApplied, inp.handbrake, 10 * h) : inp.handbrake;
 
     // auto-hold after teleport until the driver takes over
@@ -977,13 +977,15 @@ export class Vehicle {
         const tn = Math.max(this.engineT, 3);
         let e = (tn * clamp(1 + (wE - rT) / (350 * RPM_TO_RAD), 0, 1.6)) / t.clutchMaxTorque;
         // traction: while slipping, the clutch never passes more than the tyres can take
-        let grip = 0, spin = 0;
+        let gmin = 1e9, spin = 0;
         for (let i = 0; i < 4; i++) {
-          if (!this.driven[i] || !this.contact[i]) continue;
-          grip += this.muEff(i) * this.load[i];
+          if (!this.driven[i]) continue;
+          gmin = Math.min(gmin, this.longGrip(i));
+          if (!this.contact[i]) continue;
           const vx = Math.abs(this.vxC[i]);
           spin = Math.max(spin, (Math.abs(this.omega[i]) * this.spec.wheelRadius - vx) / Math.max(vx, 3));
         }
+        const grip = gmin * this.nDriven;
         if (t.tractionControl && grip > 0 && gin < idle * 1.5) e = Math.min(e, (1.07 * t.tcsGripMargin * grip * this.spec.wheelRadius) / Math.abs(this.ratio(this.gear)) / t.clutchMaxTorque);
         if (gin > wLow * 1.1 && Math.abs(wE - gin) < 40 * RPM_TO_RAD && spin < 0.1) e = 1;
         if (wE < wLow) e = 0;
@@ -1045,7 +1047,7 @@ export class Vehicle {
         const aLat = t.steerAssistGrip * muF * G;
         const lim = clamp(((aLat * sp.wheelbase) / (v * v + EPS) + t.steerAssistSlip) / sp.maxSteer, 0.08, 1);
         target *= lim;
-        rate = t.steerRateLow + (t.steerRateHigh - t.steerRateLow) * clamp(v / 30, 0, 1);
+        rate = t.steerRateLow + (t.steerRateHigh - t.steerRateLow) * clamp(v / 20, 0, 1);
       }
       const returning = target === 0 || target * this.steerN < 0 || Math.abs(target) < Math.abs(this.steerN);
       if (returning) rate = Math.max(rate, t.steerReturnRate * (this.assist ? 1 - 0.4 * clamp(v / 30, 0, 1) : 1));
@@ -1062,8 +1064,13 @@ export class Vehicle {
       const outer = Math.atan(sp.wheelbase / (R + sp.track / 2));
       const sgn = d > 0 ? 1 : -1;
       // right turn (d > 0): FR (1) is the inner wheel
-      this.wSteer[0] = sgn * (d > 0 ? outer : inner);
-      this.wSteer[1] = sgn * (d > 0 ? inner : outer);
+      // full Ackermann at parking speed (exact turning circle), towards parallel steer at
+      // speed so the unloaded inner tyre is not dragged beyond its peak slip angle
+      const p = 1 - (1 - t.ackermannAtSpeed) * smoothstep(3, 12, v);
+      const ad = Math.abs(d);
+      const ia = ad + p * (inner - ad), oa = ad + p * (outer - ad);
+      this.wSteer[0] = sgn * (d > 0 ? oa : ia);
+      this.wSteer[1] = sgn * (d > 0 ? ia : oa);
     }
     this.wSteer[2] = this.wSteer[3] = 0;
   }
@@ -1276,6 +1283,14 @@ export class Vehicle {
     return (muN * gg * sf) / L;
   }
 
+  /** longitudinal force the tyre can still take on top of its current lateral force */
+  private longGrip(i: number): number {
+    if (!this.contact[i]) return 0;
+    const m = this.muEff(i) * this.load[i];
+    const fy = this.fy[i];
+    return Math.sqrt(Math.max(m * m * 0.04, m * m - fy * fy));
+  }
+
   private muEff(i: number): number {
     const fz0 = (this.spec.mass * G) / 4;
     return this.mu[i] * clamp(1 - this.tuning.loadSensitivity * (this.load[i] / fz0 - 1), 0.6, 1.15);
@@ -1393,8 +1408,10 @@ export class Vehicle {
       // traction control, feed-forward part: never ask the driven tyres for (much) more
       // than they can transmit (engine torque limited like a real ESP/TCS intervention)
       if (t.tractionControl && Gr !== 0 && this.engagement > 0.05 && thr > thIdle) {
-        let grip = 0;
-        for (let i = 0; i < 4; i++) if (this.driven[i] && this.contact[i]) grip += this.muEff(i) * this.load[i];
+        // open differential: every driven wheel gets the same torque → the weakest one limits
+        let gmin = 1e9;
+        for (let i = 0; i < 4; i++) if (this.driven[i]) gmin = Math.min(gmin, this.longGrip(i));
+        const grip = gmin * this.nDriven;
         const maxNet = (t.tcsGripMargin * grip * r) / Math.abs(Gr);
         const idleComb = thIdle * (tm + drag);
         const cap = Math.max(maxNet + drag, idleComb);
@@ -1554,7 +1571,9 @@ export class Vehicle {
       const av = Math.max(Math.abs(vx), 1);
       this.slipR[i] = clamp((w * r - vx) / av, -1, 1);
       this.slipA[i] = Math.abs(vx) > 0.3 || Math.abs(vy) > 0.3 ? Math.atan2(vy, Math.abs(vx)) : 0;
-      this.skid[i] = smoothstep(0.8, 4, uMag) * clamp(this.load[i] / 1500, 0, 1);
+      // skid (sound / marks / smoke): how far beyond the tyre's peak slip, gated by slip speed
+      const srel = uMag / Math.max(this.vMag[i], 2) / (3 / t.latStiffness);
+      this.skid[i] = smoothstep(1.1, 2.6, srel) * smoothstep(0.3, 1.5, uMag) * clamp(this.load[i] / 1500, 0, 1);
     }
 
     // indicator self-cancel

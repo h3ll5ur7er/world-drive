@@ -116,6 +116,8 @@ export interface RuleStats {
   heads: number;
   marks: number;
   ms: number;
+  /** time per stage, ms: arms, limits, osm, controls, furniture */
+  stages: number[];
 }
 
 const tmpP = { x: 0, y: 0, z: 0, tx: 0, tz: 0 };
@@ -142,7 +144,15 @@ interface Walk {
 
 /** Build the rule set. */
 export function buildRules(inp: BuildInput): RuleSet {
-  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  const t0 = now();
+  const stages: number[] = [];
+  let tl = t0;
+  const lap = () => {
+    const t = now();
+    stages.push(Math.round((t - tl) * 10) / 10);
+    tl = t;
+  };
   const { graph, region } = inp;
   const R = new RuleSet();
   const side = inp.leftHand ? -1 : 1;
@@ -223,6 +233,7 @@ export function buildRules(inp: BuildInput): RuleSet {
     return sum > 1800;
   };
 
+  lap();
   // ── speed limits
   const guessLimit = (e: GraphEdge, urban: boolean): number => {
     const r = region;
@@ -244,76 +255,37 @@ export function buildRules(inp: BuildInput): RuleSet {
   };
 
   // way segment grid
-  const WC = 25;
   const wgrid = new Map<number, number[]>();
   const ways = inp.ways;
   for (let w = 0; w < ways.length; w++) {
     const xz = ways[w].xz;
     for (let i = 0; i + 1 < xz.length / 2; i++) {
-      const x0 = Math.min(xz[i * 2], xz[i * 2 + 2]), x1 = Math.max(xz[i * 2], xz[i * 2 + 2]);
-      const z0 = Math.min(xz[i * 2 + 1], xz[i * 2 + 3]), z1 = Math.max(xz[i * 2 + 1], xz[i * 2 + 3]);
-      for (let cj = Math.floor(z0 / WC); cj <= Math.floor(z1 / WC); cj++)
-        for (let ci = Math.floor(x0 / WC); ci <= Math.floor(x1 / WC); ci++) {
-          const k = ck(ci, cj);
-          let l = wgrid.get(k);
-          if (!l) wgrid.set(k, (l = []));
-          l.push(w, i);
-        }
+      // register the segment in the cells of points every ~10 m along it (queries look one cell around)
+      const ax = xz[i * 2], az = xz[i * 2 + 1], bx = xz[i * 2 + 2], bz = xz[i * 2 + 3];
+      const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, bz - az) / 10));
+      let last = -1;
+      for (let k = 0; k <= n; k++) {
+        const c = ck(Math.floor((ax + ((bx - ax) * k) / n) / WC), Math.floor((az + ((bz - az) * k) / n) / WC));
+        if (c === last) continue;
+        last = c;
+        let l = wgrid.get(c);
+        if (!l) wgrid.set(c, (l = []));
+        if (l[l.length - 2] === w && l[l.length - 1] === i) continue;
+        l.push(w, i);
+      }
     }
   }
   let edgesOsm = 0, edgesGuess = 0;
-  const votes = new Map<string, number>();
+  const votes = new Map<number, number>();
   for (const e of graph.edges.values()) {
     if (!e.alive || e.kind !== 'road') continue;
-    votes.clear();
-    let voted = 0;
-    const tol = e.halfWidth + 4;
-    for (let i = 0; i + 1 < e.n; i++) {
-      const ds = e.s[i + 1] - e.s[i];
-      if (ds <= 0) continue;
-      const mx = (e.x[i] + e.x[i + 1]) / 2, mz = (e.z[i] + e.z[i + 1]) / 2;
-      const tx = (e.x[i + 1] - e.x[i]) / ds, tz = (e.z[i + 1] - e.z[i]) / ds;
-      let best = tol, bw = -1, bcos = 0;
-      for (let cj = Math.floor((mz - tol) / WC); cj <= Math.floor((mz + tol) / WC); cj++)
-        for (let ci = Math.floor((mx - tol) / WC); ci <= Math.floor((mx + tol) / WC); ci++) {
-          const l = wgrid.get(ck(ci, cj));
-          if (!l) continue;
-          for (let q = 0; q < l.length; q += 2) {
-            const w = ways[l[q]];
-            const k = l[q + 1];
-            const ax = w.xz[k * 2], az = w.xz[k * 2 + 1];
-            const dx = w.xz[k * 2 + 2] - ax, dz = w.xz[k * 2 + 3] - az;
-            const L2 = dx * dx + dz * dz;
-            if (L2 < 1e-6) continue;
-            const L = Math.sqrt(L2);
-            const cos = (dx * tx + dz * tz) / L;
-            if (Math.abs(cos) < 0.75) continue;
-            let t = ((mx - ax) * dx + (mz - az) * dz) / L2;
-            t = t < 0 ? 0 : t > 1 ? 1 : t;
-            let d = Math.hypot(ax + dx * t - mx, az + dz * t - mz);
-            if (e.name && w.name) d += e.name === w.name ? -1 : 3;
-            if (d < best) {
-              best = d;
-              bw = l[q];
-              bcos = cos;
-            }
-          }
-        }
-      if (bw < 0) continue;
-      const w = ways[bw];
-      const f = bcos > 0 ? w.fwd : w.back;
-      const b = bcos > 0 ? w.back : w.fwd;
-      const vk = `${Math.round(f * 100)}|${Math.round(b * 100)}`;
-      votes.set(vk, (votes.get(vk) ?? 0) + ds);
-      voted += ds;
-    }
+    const voted = voteLimits(e, ways, wgrid, votes);
     let fwd = 0, back = 0, osm = false;
     if (voted >= Math.min(10, e.length * 0.5) && voted >= e.length * 0.3) {
-      let bv = 0, bk = '';
+      let bv = 0, bk = 0;
       for (const [k, v] of votes) if (v > bv) { bv = v; bk = k; }
-      const [f, b] = bk.split('|').map((x) => Number(x) / 100);
-      fwd = f;
-      back = b;
+      fwd = Math.floor(bk / 100000) / 100;
+      back = (bk % 100000) / 100;
       osm = true;
     }
     const mid = Math.floor(e.n / 2);
@@ -329,6 +301,7 @@ export function buildRules(inp: BuildInput): RuleSet {
     return r ? (dir === 1 ? r.fwd : r.back) : 0;
   };
 
+  lap();
   // ── OSM nodes
   const st: RuleStats['osm'] = { signals: 0, signalsMatched: 0, stop: 0, stopMatched: 0, giveway: 0, givewayMatched: 0, crossings: 0, crossingsMatched: 0, mini: 0, miniMatched: 0, ways: ways.length };
   // node id → (way, index) for direction tags
@@ -422,6 +395,7 @@ export function buildRules(inp: BuildInput): RuleSet {
     }
   }
 
+  lap();
   // ── fallback junction controls where there is no OSM data
   const junctions: number[] = [];
   for (const [n, l] of arms) if (l.length >= 3) junctions.push(n);
@@ -710,6 +684,7 @@ export function buildRules(inp: BuildInput): RuleSet {
     }
   }
 
+  lap();
   // ───────────────────────────── furniture ─────────────────────────────
   const hit = { height: 0, nx: 0, ny: 1, nz: 0, surface: 0, onRoad: false };
   void hit;
@@ -941,6 +916,7 @@ export function buildRules(inp: BuildInput): RuleSet {
   if (posts.length > maxPosts) posts.length = maxPosts;
   for (const p of posts) R.posts.push({ x: p.x, y: p.y, z: p.z, h: p.h, yaw: p.yaw, faces: p.faces });
 
+  lap();
   // ── stats
   const ac: Record<Control, number> = { none: 0, giveway: 0, stop: 0, priority: 0, signal: 0 };
   for (const a of R.approaches.values()) ac[a.control]++;
@@ -961,7 +937,60 @@ export function buildRules(inp: BuildInput): RuleSet {
     heads: R.heads.length,
     marks: R.marks.length / MARK_STRIDE,
     ms: 0,
+    stages,
   };
-  R.stats.ms = Math.round(((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0) * 10) / 10;
+  R.stats.ms = Math.round((now() - t0) * 10) / 10;
   return R;
+}
+
+const WC = 25;
+const cellKey = (i: number, j: number) => (i + 32768) * 65536 + (j + 32768);
+
+/** Length-weighted votes of maxspeed ways along edge e (keys: fwd*1e5+back in cm/s); returns the voted length. */
+function voteLimits(e: GraphEdge, ways: readonly OsmWay[], wgrid: Map<number, number[]>, votes: Map<number, number>): number {
+  votes.clear();
+  let voted = 0;
+    const tol = e.halfWidth + 4;
+    for (let i = 0; i + 1 < e.n; i++) {
+      const ds = e.s[i + 1] - e.s[i];
+      if (ds <= 0) continue;
+      const mx = (e.x[i] + e.x[i + 1]) / 2, mz = (e.z[i] + e.z[i + 1]) / 2;
+      const tx = (e.x[i + 1] - e.x[i]) / ds, tz = (e.z[i + 1] - e.z[i]) / ds;
+      let best = tol, bw = -1, bcos = 0;
+      for (let cj = Math.floor((mz - tol - 5) / WC); cj <= Math.floor((mz + tol + 5) / WC); cj++)
+        for (let ci = Math.floor((mx - tol - 5) / WC); ci <= Math.floor((mx + tol + 5) / WC); ci++) {
+          const l = wgrid.get(cellKey(ci, cj));
+          if (!l) continue;
+          for (let q = 0; q < l.length; q += 2) {
+            const w = ways[l[q]];
+            const k = l[q + 1];
+            const ax = w.xz[k * 2], az = w.xz[k * 2 + 1];
+            const dx = w.xz[k * 2 + 2] - ax, dz = w.xz[k * 2 + 3] - az;
+            const L2 = dx * dx + dz * dz;
+            if (L2 < 1e-6) continue;
+            const L = Math.sqrt(L2);
+            const cos = (dx * tx + dz * tz) / L;
+            if (Math.abs(cos) < 0.75) continue;
+            let t = ((mx - ax) * dx + (mz - az) * dz) / L2;
+            t = t < 0 ? 0 : t > 1 ? 1 : t;
+            const qx = ax + dx * t - mx, qz = az + dz * t - mz;
+            let d = Math.sqrt(qx * qx + qz * qz);
+            if (d - 1 >= best) continue;
+            if (e.name && w.name) d += e.name === w.name ? -1 : 3;
+            if (d < best) {
+              best = d;
+              bw = l[q];
+              bcos = cos;
+            }
+          }
+        }
+      if (bw < 0) continue;
+      const w = ways[bw];
+      const f = bcos > 0 ? w.fwd : w.back;
+      const b = bcos > 0 ? w.back : w.fwd;
+      const vk = Math.round(f * 100) * 100000 + Math.round(b * 100);
+      votes.set(vk, (votes.get(vk) ?? 0) + ds);
+      voted += ds;
+    }
+  return voted;
 }

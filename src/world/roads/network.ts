@@ -693,9 +693,9 @@ export class RoadNet {
     const bridge = e.chain === 'bridge';
     if (!bridge && e.style.kind !== 'road') return;
     const CLEAR_MIN = 2.2, CLEAR_SET = 2.4;
-    const gMax = e.style.kind === 'road' ? 0.12 : 0.25;
+    const gMax = bridge ? (e.style.kind === 'road' ? 0.12 : 0.25) : 0.25;
     const tmp = { x: 0, z: 0, h: 0, i: 0 };
-    let best = 0, bestS = 0; // largest required |offset| and where
+    let best = 0, sA = Infinity, sB = -Infinity; // largest required |offset|, span of deficient crossings
     for (let i = 0; i < e.n - 1; i++) {
       const k = e.seg0 + i;
       const ax = this.sx0[k], az = this.sz0[k], bx = this.sx1[k], bz = this.sz1[k];
@@ -725,16 +725,23 @@ export class RoadNet {
         const gap = bridge ? tmp.h - hc : hc - tmp.h;
         if (gap >= CLEAR_MIN || gap < -1) return; // clear, or not really stacked (data noise)
         const need = CLEAR_SET - gap;
-        if (need > best) { best = need; bestS = sc; }
+        if (need > best) best = need;
+        if (sc < sA) sA = sc;
+        if (sc > sB) sB = sc;
       });
     }
     if (best <= 0) return;
-    const a = bestS, b = e.len - bestS;
-    if (Math.min(a, b) < 1 || (1.5 * best) / Math.min(a, b) > gMax) return; // cannot work: leave it
+    // plateau over all deficient crossings, smooth ramps to the span ends
+    const a = sA, b = e.len - sB;
+    if (Math.min(a, b) < 1) return;
+    if ((1.5 * best) / Math.min(a, b) > gMax) {
+      if (bridge) return; // a deck that cannot crest gently is left as it is
+      best = (gMax * Math.min(a, b)) / 1.5; // tunnels: as much as the ramps allow (drivability)
+    }
     const sign = bridge ? 1 : -1;
     for (let i = 0; i < e.n; i++) {
       const s = e.s[i];
-      const t = s <= a ? s / a : (e.len - s) / b;
+      const t = s < sA ? s / a : s > sB ? (e.len - s) / b : 1;
       e.h[i] += sign * best * t * t * (3 - 2 * t);
     }
   }

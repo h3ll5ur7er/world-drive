@@ -70,7 +70,7 @@
   // B. launch 0-50 (digital throttle), then digital brake 50-0
   place(0, 0, hd, 0);
   {
-    let t50 = -1, skid = 0, n = 0, maxSkid = 0;
+    let t50 = -1, skid = 0, n = 0, maxSkid = 0, lastShift = -9;
     const lat0 = () => { const p = tel.position; return (p.x - lane.x) * rx + (p.z - lane.z) * rz; };
     run(10, (t) => {
       v.updateTelemetry(0);
@@ -78,7 +78,7 @@
       const q = tel.quaternion, hx = -2 * (q.x * q.z + q.w * q.y), hz = -(1 - 2 * (q.x * q.x + q.y * q.y));
       const err = Math.atan2(hx * fz - hz * fx, hx * fx + hz * fz);
       inp.steer = Math.max(-0.3, Math.min(0.3, -2 * err - 0.1 * lat0())); inp.steerAnalog = true;
-      if (tel.rpm > 5500 && tel.gear < 6 && !ex.shifting) inp.shiftUp = true;
+      if (tel.rpm > 5800 && tel.gear < 6 && t - lastShift > 0.8) { inp.shiftUp = true; lastShift = t; }
       for (const wh of tel.wheels) { skid += wh.skid; n++; if (wh.skid > maxSkid) maxSkid = wh.skid; }
       if (tel.speed * 3.6 >= 50) { t50 = t; return true; }
     });

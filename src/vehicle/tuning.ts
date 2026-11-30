@@ -162,6 +162,8 @@ export interface VehicleTuning {
   steerRateLow: number;
   steerRateHigh: number;
   steerReturnRate: number;
+  /** fraction of full Ackermann kept at speed (> 12 m/s); 1 at parking speed */
+  ackermannAtSpeed: number;
   /** assisted keyboard steering: max angle = kinematic angle for (grip × μ × g) + slip */
   steerAssistGrip: number;
   steerAssistSlip: number;
@@ -275,10 +277,11 @@ export function makeTuning(spec: CarSpec, o: Partial<VehicleTuning> = {}): Vehic
     dragArea: 0.32 * 2.2,
     airDensity: 1.225,
     steerRateLow: 2.6,
-    steerRateHigh: 1.1,
+    steerRateHigh: 0.9,
     steerReturnRate: 3.2,
-    steerAssistGrip: 0.85,
-    steerAssistSlip: 0.07,
+    ackermannAtSpeed: 0.3,
+    steerAssistGrip: 0.8,
+    steerAssistSlip: 0.04,
     groundPenaltyK: 1.5e5,
     groundPenaltyC: 9000,
     groundFriction: 0.5,

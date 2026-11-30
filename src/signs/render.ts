@@ -43,7 +43,7 @@ function headGeometry(): THREE.BufferGeometry {
     lens.translate(0, ys[i], 0.121);
     tag(lens, i + 1);
     // visor: half cylinder shell above the lens
-    const vis = new THREE.CylinderGeometry(0.15, 0.15, 0.18, 12, 1, true, -Math.PI / 2, Math.PI);
+    const vis = new THREE.CylinderGeometry(0.15, 0.15, 0.18, 12, 1, true, Math.PI / 2, Math.PI);
     vis.rotateX(Math.PI / 2);
     vis.translate(0, ys[i], 0.21);
     tag(vis, 0);
@@ -137,7 +137,7 @@ if (gl_FrontFacing) totalEmissiveRadiance += diffuseColor.rgb * uNight * 0.28;`,
     pm.customProgramCacheKey = () => 'signs-panel-v1';
     this.panelMat = pm;
 
-    const hm = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.6, metalness: 0.1 });
+    const hm = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.6, metalness: 0.1, side: THREE.DoubleSide });
     hm.onBeforeCompile = (sh) => {
       sh.uniforms.uNight = u.uNight;
       sh.vertexShader = sh.vertexShader
@@ -156,7 +156,7 @@ vec3 lampCol = vec3(0.0);
   if (p < 0.5) {
     diffuseColor.rgb = vec3(0.035, 0.036, 0.04);
   } else {
-    lampCol = p < 1.5 ? vec3(1.0, 0.06, 0.03) : p < 2.5 ? vec3(1.0, 0.5, 0.02) : vec3(0.1, 1.0, 0.45);
+    lampCol = p < 1.5 ? vec3(1.0, 0.04, 0.02) : p < 2.5 ? vec3(1.0, 0.42, 0.0) : vec3(0.0, 0.95, 0.38);
     // states: 1 red, 2 amber, 3 red+amber, 4 green (pedestrian heads: 5 flashing green)
     if (p < 1.5) lampLit = (s == 1.0 || s == 3.0) ? 1.0 : 0.0;
     else if (p < 2.5) lampLit = (s == 2.0 || s == 3.0) ? 1.0 : 0.0;
@@ -168,7 +168,7 @@ vec3 lampCol = vec3(0.0);
         .replace(
           '#include <emissivemap_fragment>',
           `#include <emissivemap_fragment>
-totalEmissiveRadiance += lampCol * lampLit * (3.0 + uNight * 3.0);`,
+totalEmissiveRadiance += lampCol * lampLit * (0.9 + uNight * 0.6);`,
         );
     };
     hm.customProgramCacheKey = () => 'signs-head-v1';

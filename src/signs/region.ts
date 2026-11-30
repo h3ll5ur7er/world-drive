@@ -41,6 +41,8 @@ const IE: Box = [-10.7, 51.4, -6.0, 55.4];
 const US: Box = [-125, 24.4, -66.9, 49.0];
 const AK: Box = [-170, 51, -141, 71.5];
 const CA: Box = [-141, 41.7, -52.6, 70];
+/** the populous parts of Canada south of the 49th parallel (Québec, Ontario) */
+const CA_S: Box[] = [[-74.5, 45.0, -71.5, 49], [-80.5, 43.4, -74.5, 49], [-82.9, 42.2, -80.5, 46], [-71.5, 47.4, -52.6, 49]];
 
 function make(code: string, style: SignStyle, mph: boolean, o: Partial<Region> = {}): Region {
   return {
@@ -68,6 +70,7 @@ export function regionAt(lat: number, lon: number): Region {
   if (inBox(DE, lat, lon)) return make('DE', 'eu', false, { rural: 100, motorway: 130 });
   if (inBox(IT, lat, lon) && lat < 46.5) return make('IT', 'eu', false, { rural: 90, motorway: 130, trunk: 110 });
   if (inBox(FR, lat, lon)) return make('FR', 'eu', false, { rural: 80, motorway: 130, trunk: 110 });
+  if (CA_S.some((b) => inBox(b, lat, lon))) return make('CA', 'us', false, { urban: 50, rural: 80, motorway: 100, trunk: 90, residential: 40, living: 20 });
   if (inBox(US, lat, lon) || inBox(AK, lat, lon) || (lon < -154 && lon > -161 && lat > 18 && lat < 23))
     return make('US', 'us', true, { urban: 35, rural: 55, motorway: 65, trunk: 55, residential: 25, living: 15 });
   if (inBox(CA, lat, lon)) return make('CA', 'us', false, { urban: 50, rural: 80, motorway: 100, trunk: 90, residential: 40, living: 20 });

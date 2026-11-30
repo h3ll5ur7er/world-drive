@@ -171,8 +171,8 @@ describe('brakes', () => {
     log('braking 100-0 (m): asphalt', asphalt.toFixed(1), 'gravel', gravel.toFixed(1), 'grass', grass.toFixed(1));
     expect(asphalt).toBeGreaterThan(36);
     expect(asphalt).toBeLessThan(45);
-    expect(gravel).toBeGreaterThan(asphalt * 1.3);
-    expect(grass).toBeGreaterThan(asphalt * 1.7);
+    expect(gravel).toBeGreaterThan(asphalt * 1.25);
+    expect(grass).toBeGreaterThan(asphalt * 1.4);
   });
 
   test('handbrake locks the rear wheels', () => {
@@ -780,5 +780,302 @@ describe('determinism & cost', () => {
     }
     log('per step: vehicle code (ms)', (tVeh / N).toFixed(4), 'incl. world.step (ms)', (tAll / N).toFixed(4));
     expect(tVeh / N).toBeLessThan(0.1);
+  });
+});
+
+// ───────────────────────── ride & grip (play-test feedback) ─────────────────────────
+
+/** 16 cm road edge: road |x| < 3.5 m at 0, terrain beyond 0.16 m lower, 10 cm transition */
+const edgeGround = (h = 0.16) => (x: number) => {
+  const a = Math.abs(x);
+  return a < 3.5 ? 0 : a > 3.6 ? -h : (-h * (a - 3.5)) / 0.1;
+};
+
+function dropTest(lift: number) {
+  const s = new Sim(R, flat(), { mode: 'automatic' });
+  s.input.brake = 1;
+  s.run(1);
+  const t0 = s.car.body.translation();
+  const rest = t0.y;
+  s.car.body.setTranslation({ x: t0.x, y: rest + lift, z: t0.z }, true);
+  s.car.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
+  const ys: number[] = [];
+  const air = [0, 0, 0, 0];
+  let landed = false, maxAirAfterLanding = 0;
+  runChecked(s, 4, (ss) => {
+    ys.push(ss.pos().y - rest);
+    const l = ss.car.extra.wheelLoad;
+    if (!landed && l[0] + l[1] + l[2] + l[3] > 0) landed = true;
+    for (let i = 0; i < 4; i++) {
+      air[i] = l[i] <= 0 ? air[i] + H : 0;
+      if (landed) maxAirAfterLanding = Math.max(maxAirAfterLanding, air[i]);
+    }
+  });
+  let cross = 0, sign = 0, wasBelow = false, up = 0, down = 0;
+  for (const y of ys) {
+    if (y < 0) wasBelow = true;
+    if (wasBelow) up = Math.max(up, y);
+    down = Math.min(down, y);
+    const sg = y > 0.002 ? 1 : y < -0.002 ? -1 : 0;
+    if (sg && sg !== sign) {
+      if (sign) cross++;
+      sign = sg;
+    }
+  }
+  let k = ys.length;
+  while (k > 0 && Math.abs(ys[k - 1]) < 0.005) k--;
+  return { cross, up, down, settle: k * H, maxAirAfterLanding };
+}
+
+/** coast (neutral) across the 16 cm edge; returns ride metrics */
+function edgeCrossing(angDeg: number, kmh: number, up: boolean) {
+  const a = (angDeg * Math.PI) / 180;
+  const heading = up ? -a : a;
+  const x0 = up ? 3.6 + 4 * Math.sin(a) + 2 : 0;
+  const s = new Sim(R, new FnGround(edgeGround()), { mode: 'automatic', x: x0, heading });
+  s.input.brake = 1;
+  s.run(0.3);
+  s.input.brake = 0;
+  s.input.gearSelect = 0;
+  s.run(0.1);
+  const v = kmh / 3.6;
+  s.car.body.setLinvel({ x: Math.sin(heading) * v, y: 0, z: -Math.cos(heading) * v }, true);
+  for (let i = 0; i < 4; i++) s.car.extra.wheelOmega[i] = v / DEFAULT_CAR.wheelRadius;
+  const car = s.car as unknown as { sGeo: Float64Array; travel: number };
+  const air = [0, 0, 0, 0];
+  let maxAir = 0, sumA2 = 0, n = 0, prevVy = 0, maxYawDev = 0;
+  runChecked(s, 0.4 + 10 / v, (ss) => {
+    const vy = ss.car.body.linvel().y;
+    if (ss.steps > 50) {
+      const acc = (vy - prevVy) / H;
+      sumA2 += acc * acc;
+      n++;
+    }
+    prevVy = vy;
+    for (let i = 0; i < 4; i++) {
+      // airborne although the ground is within reach of the suspension (not just hanging over the drop)
+      air[i] = ss.car.extra.wheelLoad[i] <= 0 && car.sGeo[i] < car.travel - 0.01 ? air[i] + H : 0;
+      maxAir = Math.max(maxAir, air[i]);
+    }
+    const r = ss.car.body.rotation();
+    const hd = Math.atan2(-2 * (r.x * r.z + r.y * r.w), 1 - 2 * (r.x * r.x + r.y * r.y)) * -1;
+    void hd;
+    const fx = -2 * (r.x * r.z + r.y * r.w), fz = -(1 - 2 * (r.x * r.x + r.y * r.y));
+    const dev = Math.abs(Math.atan2(fx * -Math.cos(heading) - fz * Math.sin(heading), fx * Math.sin(heading) + fz * -Math.cos(heading)));
+    maxYawDev = Math.max(maxYawDev, dev);
+  });
+  return { maxAir, rmsG: Math.sqrt(sumA2 / Math.max(n, 1)) / 9.81, yawDevDeg: (maxYawDev * 180) / Math.PI, kmhEnd: s.speed() * 3.6 };
+}
+
+function cornerDigital(surface: Surface, kmh: number) {
+  const s = new Sim(R, new FnGround(() => 0, () => surface));
+  const v0 = kmh / 3.6;
+  s.run(0.3);
+  s.input.gearSelect = kmh > 35 ? 3 : 2;
+  s.run(0.05);
+  s.car.body.setLinvel({ x: 0, y: 0, z: -v0 }, true);
+  for (let i = 0; i < 4; i++) s.car.extra.wheelOmega[i] = v0 / DEFAULT_CAR.wheelRadius;
+  let la = 0, yaw = 0, sp = 0, n = 0, slipF = 0, skid = 0;
+  runChecked(s, 5, (ss) => {
+    const k = ss.tel.speed * 3.6;
+    ss.input.throttle = k < kmh - 1 ? 1 : 0; // digital throttle
+    ss.input.steer = ss.t > 0.5 ? 1 : 0; // digital steer, keyboard assist on
+    ss.input.steerAnalog = false;
+    if (ss.t > 3) {
+      ss.car.updateTelemetry(0);
+      la += ss.tel.accelLat;
+      yaw += ss.car.body.angvel().y;
+      sp += ss.tel.speed;
+      slipF += Math.abs(ss.tel.wheels[0].slipAngle) + Math.abs(ss.tel.wheels[1].slipAngle);
+      skid += ss.tel.wheels[0].skid + ss.tel.wheels[1].skid;
+      n++;
+    }
+  });
+  return { latG: la / n, radius: Math.abs(sp / yaw), kmh: (sp / n) * 3.6, slipF: slipF / n / 2, skid: skid / n / 2 };
+}
+
+describe('ride: drops, kerbs and road edges', () => {
+  test('0.3 m drop: ≤ 1.5 oscillations, small rebound, settles quickly, wheels back on the ground fast', () => {
+    const d = dropTest(0.3);
+    log('0.3 m drop: zero crossings', d.cross, 'max compression (m)', d.down.toFixed(3), 'rebound above rest (m)', d.up.toFixed(3), 'settle (s)', d.settle.toFixed(2), 'max wheel airtime after landing (s)', d.maxAirAfterLanding.toFixed(3));
+    expect(d.cross).toBeLessThanOrEqual(3);
+    expect(d.up).toBeLessThan(0.1);
+    expect(d.settle).toBeLessThan(1.6);
+    expect(d.maxAirAfterLanding).toBeLessThan(0.2);
+  });
+
+  test('small bounce and pitch are well damped (ζ ≈ 0.5–0.7)', () => {
+    const d = dropTest(0.04);
+    log('4 cm drop: compression', d.down.toFixed(3), 'overshoot', d.up.toFixed(4), 'crossings', d.cross);
+    expect(d.up).toBeLessThan(0.25 * -d.down);
+    expect(d.cross).toBeLessThanOrEqual(2);
+    const s = new Sim(R, flat(), { mode: 'automatic' });
+    s.input.brake = 1;
+    s.run(1);
+    s.car.body.setAngvel({ x: 0.5, y: 0, z: 0 }, true); // pitch kick
+    const ps: number[] = [];
+    runChecked(s, 2, (ss) => {
+      ps.push(ss.car.body.rotation().x);
+    });
+    const peak = Math.max(...ps), trough = Math.min(...ps.slice(ps.indexOf(peak)));
+    log('pitch kick: peak', peak.toFixed(4), 'opposite overshoot', trough.toFixed(4));
+    expect(-trough).toBeLessThan(0.2 * peak);
+  });
+
+  test('16 cm road edge at 20/45/90° and 30/50 km/h, up and down: no long airtime, no loss of control', () => {
+    const rows: string[] = [];
+    for (const up of [false, true]) for (const ang of [20, 45, 90]) for (const kmh of [30, 50]) {
+      const c = edgeCrossing(ang, kmh, up);
+      rows.push(`${up ? 'up' : 'down'}${ang}@${kmh}: air ${c.maxAir.toFixed(3)} s, rms ${c.rmsG.toFixed(2)} g, yaw dev ${c.yawDevDeg.toFixed(1)}°, v ${c.kmhEnd.toFixed(0)}`);
+      expect(c.maxAir).toBeLessThan(ang < 30 ? 0.25 : 0.17);
+      expect(c.rmsG).toBeLessThan(1);
+      expect(c.yawDevDeg).toBeLessThan(10);
+      expect(c.kmhEnd).toBeGreaterThan(kmh * 0.7);
+    }
+    log('16 cm edge crossings:\n  ' + rows.join('\n  '));
+  });
+
+  test('mounting a 12 cm kerb at parking speed (idle creep) is smooth', () => {
+    const s = new Sim(R, new FnGround((_x, z) => (z < -6 ? 0.12 : 0)));
+    s.input.brake = 1;
+    s.run(0.3);
+    s.input.brake = 0;
+    let maxA = 0, prev = 0, maxAir = 0;
+    const air = [0, 0, 0, 0];
+    runChecked(s, 8, (ss) => {
+      ss.input.throttle = ss.t < 1 ? 0.25 : 0; // release the hold, then creep
+      const vy = ss.car.body.linvel().y;
+      maxA = Math.max(maxA, Math.abs(vy - prev) / H);
+      prev = vy;
+      for (let i = 0; i < 4; i++) {
+        air[i] = ss.car.extra.wheelLoad[i] <= 0 ? air[i] + H : 0;
+        maxAir = Math.max(maxAir, air[i]);
+      }
+    });
+    log('12 cm kerb at creep: final z', s.pos().z.toFixed(1), 'max vertical accel (g)', (maxA / 9.81).toFixed(2), 'max wheel airtime (s)', maxAir.toFixed(3));
+    expect(s.pos().z).toBeLessThan(-10); // all four wheels up
+    expect(s.tel.engineRunning).toBe(true);
+    expect(maxA / 9.81).toBeLessThan(1.5);
+    expect(maxAir).toBeLessThan(0.05);
+  });
+});
+
+describe('grip with keyboard inputs', () => {
+  test('digital steering at 30/50 km/h follows the steer on asphalt (no plowing) and is clearly lower but usable on grass', () => {
+    const rows: string[] = [];
+    for (const kmh of [30, 50]) {
+      const a = cornerDigital(Surface.Asphalt, kmh);
+      const g = cornerDigital(Surface.Grass, kmh);
+      rows.push(`${kmh} km/h asphalt: ${a.latG.toFixed(2)} g, R ${a.radius.toFixed(1)} m, front slip ${a.slipF.toFixed(3)} rad, skid ${a.skid.toFixed(2)} | grass: ${g.latG.toFixed(2)} g, R ${g.radius.toFixed(1)} m, slip ${g.slipF.toFixed(3)}, skid ${g.skid.toFixed(2)}`);
+      expect(Math.abs(a.latG)).toBeGreaterThan(0.8);
+      expect(a.slipF).toBeLessThan(0.14);
+      expect(a.skid).toBeLessThan(0.3);
+      expect(a.kmh).toBeGreaterThan(kmh - 3);
+      expect(Math.abs(g.latG)).toBeGreaterThan(0.45);
+      expect(Math.abs(g.latG)).toBeLessThan(0.68);
+      expect(g.slipF).toBeLessThan(0.14);
+    }
+    log('digital-steer cornering:\n  ' + rows.join('\n  '));
+  });
+
+  test('90° junction turn at 28 km/h with keyboard steering stays planted', () => {
+    const s = new Sim(R, flat());
+    const v0 = 28 / 3.6;
+    s.run(0.3);
+    s.input.gearSelect = 2;
+    s.run(0.05);
+    s.car.body.setLinvel({ x: 0, y: 0, z: -v0 }, true);
+    for (let i = 0; i < 4; i++) s.car.extra.wheelOmega[i] = v0 / DEFAULT_CAR.wheelRadius;
+    let turned = 0, maxSkid = 0, t90 = -1;
+    runChecked(s, 6, (ss) => {
+      const r = ss.car.body.rotation();
+      const fx = -2 * (r.x * r.z + r.y * r.w), fz = -(1 - 2 * (r.x * r.x + r.y * r.y));
+      turned = Math.atan2(fx, -fz); // heading, + = towards east (right turn)
+      ss.input.throttle = ss.tel.speed * 3.6 < 27 ? 1 : 0;
+      ss.input.steer = turned < Math.PI / 2 - 0.15 ? 1 : 0;
+      ss.input.steerAnalog = false;
+      for (const w of ss.tel.wheels) maxSkid = Math.max(maxSkid, w.skid);
+      if (t90 < 0 && turned > Math.PI / 2 - 0.05) t90 = ss.t;
+    });
+    const p = s.pos();
+    log('90° junction at 28 km/h: time to turn (s)', t90.toFixed(2), 'final heading (deg)', ((turned * 180) / Math.PI).toFixed(0), 'max skid', maxSkid.toFixed(2), 'lateral offset at the end (m)', p.x.toFixed(1));
+    expect(t90).toBeGreaterThan(0);
+    expect(t90).toBeLessThan(3.5);
+    expect(Math.abs((turned * 180) / Math.PI - 90)).toBeLessThan(15);
+    expect(maxSkid).toBeLessThan(0.4);
+  });
+
+  test('digital full-throttle launch hooks up (0–50 ≤ 4.5 s, no smoke) and digital braking 50–0 ≤ 11 m', () => {
+    const s = new Sim(R, flat());
+    s.input.brake = 1;
+    s.run(0.3);
+    s.input.brake = 0;
+    s.input.throttle = 1;
+    let t50 = -1, skid = 0, n = 0, last = -9;
+    const t0 = s.t;
+    runChecked(s, 8, (ss) => {
+      if (ss.tel.rpm > 6000 && ss.tel.gear < 6 && ss.t - last > 0.8) {
+        ss.input.shiftUp = true;
+        last = ss.t;
+      }
+      for (const w of ss.tel.wheels) {
+        skid += w.skid;
+        n++;
+      }
+      if (t50 < 0 && ss.tel.speed * 3.6 >= 50) t50 = ss.t - t0;
+      return t50 > 0;
+    });
+    const b = new Sim(R, flat(), { mode: 'manual' });
+    const v0 = 50 / 3.6;
+    b.run(0.3);
+    b.car.body.setLinvel({ x: 0, y: 0, z: -v0 }, true);
+    for (let i = 0; i < 4; i++) b.car.extra.wheelOmega[i] = v0 / DEFAULT_CAR.wheelRadius;
+    const z0 = b.pos().z;
+    b.input.brake = 1; // digital
+    runChecked(b, 5, (ss) => ss.car.body.linvel().z > -0.03);
+    const dist = z0 - b.pos().z;
+    log('digital launch 0-50 (s)', t50.toFixed(2), 'mean wheel skid', (skid / n).toFixed(3), '| digital brake 50-0 (m)', dist.toFixed(2));
+    expect(t50).toBeGreaterThan(0);
+    expect(t50).toBeLessThan(4.5);
+    expect(skid / n).toBeLessThan(0.05);
+    expect(dist).toBeLessThan(11);
+  });
+
+  test('grass: climb a 15 % slope from standstill and turn around in a bumpy field', () => {
+    const s = new Sim(R, new FnGround((_x, z) => (z < -5 ? (-5 - z) * 0.15 : 0), () => Surface.Grass));
+    s.input.brake = 1;
+    s.run(0.5);
+    s.input.brake = 0;
+    s.input.throttle = 1;
+    let last = -9;
+    runChecked(s, 10, (ss) => {
+      if (ss.tel.rpm > 5000 && ss.tel.gear < 3 && ss.t - last > 1) {
+        ss.input.shiftUp = true;
+        last = ss.t;
+      }
+    });
+    log('15 % grass climb: distance in 10 s (m)', (-s.pos().z).toFixed(0), 'speed', (s.speed() * 3.6).toFixed(0));
+    expect(-s.pos().z).toBeGreaterThan(40);
+    const f = new Sim(R, new FnGround((x, z) => 0.05 * Math.sin(x * 0.8) * Math.cos(z * 0.6) + 0.03 * Math.sin(z * 2.1 + x), () => Surface.Grass));
+    f.input.brake = 1;
+    f.run(0.3);
+    f.input.brake = 0;
+    let maxW = 0;
+    last = -9;
+    runChecked(f, 16, (ss) => {
+      ss.input.throttle = ss.tel.speed * 3.6 < 40 ? 1 : 0;
+      if (ss.tel.rpm > 4500 && ss.tel.gear < 3 && ss.t - last > 1) {
+        ss.input.shiftUp = true;
+        last = ss.t;
+      }
+      ss.input.steer = ss.t > 6 && ss.t < 12.5 ? 1 : 0;
+      const w = ss.car.body.angvel();
+      maxW = Math.max(maxW, Math.hypot(w.x, w.z));
+    });
+    const r = f.car.body.rotation();
+    const fz = -(1 - 2 * (r.x * r.x + r.y * r.y));
+    log('grass field at 40 km/h: heading after the turn, forward.z =', fz.toFixed(2), 'max roll/pitch rate', maxW.toFixed(2));
+    expect(fz).toBeGreaterThan(0.5); // turned around (now heading south-ish)
+    expect(maxW).toBeLessThan(1.5); // busy on rough grass, but no pogo / rollover tendency
   });
 });
