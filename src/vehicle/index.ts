@@ -69,6 +69,19 @@ export interface VehicleExtra {
   wheelLoad: Float64Array;
   /** ABS is currently modulating at least one wheel */
   absActive: boolean;
+  /** electronic stability control is braking a wheel / trimming the throttle */
+  escActive: boolean;
+  /** which steering path the last input used: keyboard (rate-limited, assisted), stick (touch /
+   *  gamepad: analogue but range-limited to what the tyres can do at this speed), wheel (1:1) */
+  steerPath: SteerDevice;
+  /** current assisted steering range (normalised steer, 1 = full lock) */
+  steerLimit: number;
+}
+
+export type SteerDevice = 'keyboard' | 'stick' | 'wheel';
+/** DriveInput plus the (optional) kind of steering device, set by InputManager */
+export interface DriveInputExt extends DriveInput {
+  steerDevice?: SteerDevice;
 }
 
 const G = 9.81;
@@ -217,6 +230,9 @@ export class Vehicle {
   private brkApplied = 0;
   private hbApplied = 0;
   private steerN = 0;
+  private steerDevice: SteerDevice = 'keyboard';
+  private readonly escBrake = new Float64Array(4);
+  private escThr = 1;
   private assist = true;
   private engineT = 0;
   private engineLoadF = 0;
@@ -358,6 +374,9 @@ export class Vehicle {
       wheelOmega: this.omega,
       wheelLoad: this.load,
       absActive: false,
+      escActive: false,
+      steerPath: 'keyboard',
+      steerLimit: 1,
     };
     this.inp = {
       throttle: 0, brake: 0, clutch: 0, handbrake: 0, steer: 0, steerAnalog: false,
@@ -379,6 +398,8 @@ export class Vehicle {
     d.handbrake = clamp(input.handbrake || 0, 0, 1);
     d.steer = clamp(input.steer || 0, -1, 1);
     d.steerAnalog = input.steerAnalog;
+    const dev = (input as DriveInputExt).steerDevice;
+    this.steerDevice = dev ?? (input.steerAnalog ? 'stick' : 'keyboard');
     d.horn = input.horn;
     if (input.shiftUp) this.eShiftUp++;
     if (input.shiftDown) this.eShiftDown++;
@@ -475,6 +496,7 @@ export class Vehicle {
       this.compRate[i] = 0;
       this.xGeoValid[i] = 0;
       this.yReqValid[i] = 0;
+      this.gValid[i] = 0;
       this.omega[i] = 0;
       this.defX[i] = this.defY[i] = 0;
       this.absScale[i] = 1;
@@ -1035,17 +1057,28 @@ export class Vehicle {
   private updateSteering(h: number): void {
     const inp = this.inp, t = this.tuning, sp = this.spec;
     const v = Math.abs(this.forwardSpeed());
-    if (inp.steerAnalog) {
+    // speed/grip-sensitive steering range: kinematic angle for steerAssistGrip·μ·g plus a
+    // front slip angle just below the tyre's peak (full lock at parking speed)
+    const muF = 0.5 * (this.mu[0] + this.mu[1]) || 1;
+    const aLat = t.steerAssistGrip * muF * G;
+    const lim = clamp(((aLat * sp.wheelbase) / (v * v + EPS) + t.steerAssistSlip) / sp.maxSteer, 0.08, 1);
+    this.extra.steerLimit = this.assist ? lim : 1;
+    const dev: SteerDevice = inp.steerAnalog ? (this.steerDevice === 'keyboard' ? 'stick' : this.steerDevice) : 'keyboard';
+    this.extra.steerPath = dev;
+    if (dev === 'wheel' || (dev === 'stick' && !this.assist)) {
       this.steerN += (inp.steer - this.steerN) * Math.min(1, h / 0.03);
+    } else if (dev === 'stick') {
+      // thumb stick / touch joystick: deflection maps onto [0 … sensible angle at this speed
+      // and surface], small centre dead-zone, smoothing that grows with speed
+      const a = Math.abs(inp.steer);
+      const x = a < t.stickDeadZone ? 0 : (a - t.stickDeadZone) / (1 - t.stickDeadZone);
+      const target = Math.sign(inp.steer) * x * lim;
+      const tau = t.stickSmoothing * (0.4 + 0.6 * clamp(v / 20, 0, 1));
+      this.steerN += (target - this.steerN) * Math.min(1, h / tau);
     } else {
       let target = inp.steer;
       let rate = t.steerRateLow;
       if (this.assist) {
-        // keep the demand at the grip limit of the current surface: kinematic angle for
-        // steerAssistGrip·μ·g plus a front slip angle just below the tyre's peak
-        const muF = 0.5 * (this.mu[0] + this.mu[1]) || 1;
-        const aLat = t.steerAssistGrip * muF * G;
-        const lim = clamp(((aLat * sp.wheelbase) / (v * v + EPS) + t.steerAssistSlip) / sp.maxSteer, 0.08, 1);
         target *= lim;
         rate = t.steerRateLow + (t.steerRateHigh - t.steerRateLow) * clamp(v / 20, 0, 1);
       }
@@ -1102,9 +1135,31 @@ export class Vehicle {
       this.mX[i] = mx; this.mY[i] = my; this.mZ[i] = mz;
       const s0 = this.susS[i];
       const qx = mx + dX * s0, qz = mz + dZ * s0;
-      const yHint = this.wheelYHint[i];
+      // Only surfaces up to `stepReach` above the ground this wheel was on (or above the
+      // tyre's bottom after teleport / when unknown) are admitted: a wheel cannot climb a
+      // pavement deck, a parallel elevated ribbon or a tunnel-mouth step, it keeps
+      // following its own surface instead of being launched onto it.
+      const gKnown = this.gValid[i] === 1;
+      const base = gKnown ? this.gY[i] : this.wheelYHint[i] - r;
+      const yHint = base + t.ribbonReach - 1.5;
       if (!this.ground.sample(qx, qz, hit, yHint)) return false;
+      let rejected = false;
+      if (gKnown && hit.height > base + t.stepReach) {
+        // a terrain wall / step taller than the reach: keep rolling on the old level;
+        // the chassis (corner contacts / colliders) takes the hit, not the suspension
+        rejected = true;
+        hit.height = base;
+        hit.nx = this.nX[i]; hit.ny = this.nY[i]; hit.nz = this.nZ[i];
+      }
+      this.rejectCount += rejected ? 1 : 0;
+      this.gY[i] = hit.height;
+      this.gValid[i] = 1;
+      const envTop = hit.height + t.stepReach;
       let nx = hit.nx, ny = hit.ny, nz = hit.nz;
+      // vertical speed a smooth slope imposes on the wheel (allowed on top of the rise cap)
+      // (only for real slopes: a sampled normal steeper than ~37° is a step face)
+      const planeRate = ny > 0.8 ? Math.max(0, -(nx * this.vX + nz * this.vZ) / ny) : 0;
+      const cnx = nx, cny = ny, cnz = nz;
       const dn = dX * nx + dY * ny + dZ * nz;
       const dist = (mx - qx) * nx + (my - hit.height) * ny + (mz - qz) * nz;
       // effective radius includes the static tyre deflection so the spec ride height holds
@@ -1124,7 +1179,7 @@ export class Vehicle {
           const offs = Vehicle.ENVELOPE;
           for (let k = 0; k < offs.length; k++) {
             const d = offs[k] * rr;
-            if (!this.ground.sample(qx + fx * d, qz + fz * d, hit, yHint)) continue;
+            if (!this.ground.sample(qx + fx * d, qz + fz * d, hit, yHint) || hit.height > envTop) continue;
             const lift = Math.sqrt(rr * rr - d * d);
             const sk = (my - hit.height - lift) / -dY;
             if (sk < sGeom - 1e-4) {
@@ -1144,10 +1199,13 @@ export class Vehicle {
         let yReq = my + dY * sGeom;
         if (this.yReqValid[i]) {
           const vh = Math.hypot(this.vX, this.vZ);
-          const lim = this.yReqPrev[i] + (t.envelopeSlope * vh + 0.4) * h;
+          const lim = this.yReqPrev[i] + (planeRate + Math.min(t.envelopeSlope * vh + 0.4, t.maxWheelRise)) * h;
           if (yReq > lim) {
+            // the tyre is swallowing a step: push mostly upwards (the plane under the
+            // wheel), not back along the step face — that bounced cars off kerbs
             yReq = lim;
             sGeom = (my - yReq) / -dY;
+            nx = cnx; ny = cny; nz = cnz;
           }
         }
         this.yReqPrev[i] = yReq;
@@ -1165,7 +1223,18 @@ export class Vehicle {
       this.readBody();
       return this.suspension(h);
     }
-    if (minExcess > 0.3 && this.uy > 0.5) {
+    // Terrain refinement / late streaming while (nearly) stopped: the ground under all
+    // four wheels jumped up out of reach → lift the car onto it. Never at speed: there a
+    // step is a real obstacle, handled by the suspension or the chassis.
+    const slow = this.vX * this.vX + this.vY * this.vY + this.vZ * this.vZ < 2.25;
+    if (slow && this.rejectCount === 4) {
+      for (let i = 0; i < 4; i++) this.gValid[i] = 0;
+      this.rejectCount = 0;
+      this.readBody();
+      return this.suspension(h);
+    }
+    this.rejectCount = 0;
+    if (slow && minExcess > 0.3 && this.uy > 0.5) {
       const R = this.rT;
       R.x = this.px; R.y = this.py + minExcess + 0.01; R.z = this.pz;
       this.body.setTranslation(R, true);
@@ -1231,7 +1300,7 @@ export class Vehicle {
       // the strut carries N along its axis; the ground pushes along the contact normal
       const dnI = -(dX * this.nX[i] + dY * this.nY[i] + dZ * this.nZ[i]);
       N = N / Math.max(dnI, 0.4);
-      if (N > 80000) N = 80000;
+      if (N > t.maxWheelLoad) N = t.maxWheelLoad;
       this.load[i] = N;
       this.contact[i] = N > 0;
       const mx = this.mX[i], my = this.mY[i], mz = this.mZ[i];
@@ -1261,6 +1330,12 @@ export class Vehicle {
   private readonly xGeoValid = new Uint8Array(4);
   private readonly yReqPrev = new Float64Array(4);
   private readonly yReqValid = new Uint8Array(4);
+  /** ground height the wheel was on last step (for the step-reach filter) */
+  private readonly gY = new Float64Array(4);
+  private readonly gValid = new Uint8Array(4);
+  private rejectCount = 0;
+  private readonly cornerWall = new Uint8Array(12);
+  private anyWall = false;
   /** envelope sample offsets along the wheel heading, in units of the rolling radius */
   static readonly ENVELOPE = [-0.82, -0.45, 0.45, 0.82];
   private placePending = false;
@@ -1345,11 +1420,12 @@ export class Vehicle {
       this.denY[i] = 1 + (h * relV) / t.relaxLat;
     }
 
+    this.stabilityControl(h);
     // brakes (+ ABS), rolling resistance: friction capacities (Nm)
     const brk = this.autoHold ? Math.max(this.brkApplied, 0.35) : this.brkApplied;
     for (let i = 0; i < 4; i++) {
       const front = i < 2;
-      let tb = brk * (front ? t.brakeTorqueFront : t.brakeTorqueRear);
+      let tb = brk * (front ? t.brakeTorqueFront : t.brakeTorqueRear) + this.escBrake[i];
       if (t.absEnabled && tb > 0 && this.contact[i] && Math.abs(this.vxC[i]) > 1.5) {
         const vx = this.vxC[i];
         const kap = (this.omega[i] * r - vx) / Math.abs(vx);
@@ -1381,7 +1457,7 @@ export class Vehicle {
       const thIdle = clamp(ff + t.idleKp * err + this.idleInteg, 0, t.idleMaxThrottle);
       // progressive drive-by-wire pedal map (15 % pedal ≈ 28 % torque)
       const pd = this.thrApplied;
-      let thr = 1 - (1 - pd) * (1 - pd);
+      let thr = (1 - (1 - pd) * (1 - pd)) * this.escThr;
       // traction control: trim driver throttle while a driven wheel spins up
       if (t.tractionControl) {
         let kap = 0;
@@ -1587,6 +1663,48 @@ export class Vehicle {
     }
   }
 
+  /**
+   * Electronic stability control: compares the yaw rate with the one the driver asks for
+   * (bicycle model from steer angle and speed, capped by the surface grip) and the body
+   * side-slip; brakes the outer front wheel against oversteer, the inner rear wheel against
+   * understeer and trims the throttle. Fades in between 15 and 25 km/h, stays out of the
+   * way with the handbrake pulled (handbrake turns) and in reverse.
+   */
+  private stabilityControl(h: number): void {
+    const t = this.tuning, sp = this.spec;
+    for (let i = 0; i < 4; i++) this.escBrake[i] = 0;
+    this.escThr = Math.min(1, this.escThr + 2 * h);
+    this.extra.escActive = false;
+    if (!t.stabilityControl || this.hbApplied > 0.1) return;
+    const vF = this.forwardSpeed();
+    const fade = smoothstep(4.2, 7, vF);
+    if (fade <= 0) return;
+    // yaw rate, + = turning right (clockwise seen from above)
+    const r = -(this.wX * this.ux + this.wY * this.uy + this.wZ * this.uz);
+    const vLat = this.vX * this.rx + this.vY * this.ry + this.vZ * this.rz;
+    const beta = Math.atan2(vLat, Math.max(vF, 1));
+    const delta = this.steerN * sp.maxSteer;
+    const muF = 0.5 * (this.mu[0] + this.mu[1]) || 1;
+    let rDes = (vF * delta) / (sp.wheelbase + t.escUndersteerGradient * vF * vF);
+    const rMax = (0.9 * muF * G) / vF;
+    rDes = clamp(rDes, -rMax, rMax);
+    const sgn = Math.abs(rDes) > 0.02 ? Math.sign(rDes) : Math.sign(r) || 1;
+    // oversteer: rotating more than asked (or the tail is out); understeer: less than asked
+    const over = (r - rDes) * sgn - t.escYawDeadband - 0.1 * Math.abs(rDes) + 2 * Math.max(0, Math.abs(beta) - t.escSlipDeadband) * (beta * sgn < 0 ? 1 : 0);
+    const under = (rDes - r) * sgn - t.escYawDeadband - 0.25 * Math.abs(rDes);
+    // wheel indices: right turn (sgn > 0) → outer side is left (0 / 2), inner is right (1 / 3)
+    const outerFront = sgn > 0 ? 0 : 1, innerRear = sgn > 0 ? 3 : 2;
+    if (over > 0) {
+      this.escBrake[outerFront] = Math.min(t.escMaxBrake, t.escGain * over) * fade;
+      this.escThr = Math.max(0.2, this.escThr - 6 * h);
+      this.extra.escActive = true;
+    } else if (under > 0 && Math.abs(rDes) > 0.05) {
+      this.escBrake[innerRear] = Math.min(0.5 * t.escMaxBrake, 0.5 * t.escGain * under) * fade;
+      if (this.thrApplied > 0.2) this.escThr = Math.max(0.5, this.escThr - 3 * h);
+      this.extra.escActive = true;
+    }
+  }
+
   private stall(): void {
     if (!this.running) return;
     this.running = false;
@@ -1611,6 +1729,7 @@ export class Vehicle {
     let gMax = -1e9;
     for (let i = 0; i < 4; i++) if (this.contact[i] && this.cpy[i] > gMax) gMax = this.cpy[i];
     const mEff = sp.mass / 6;
+    let wallNow = false;
     for (let c = 0; c < 12; c++) {
       // 8 box corners + bottom side midpoints / top centre-ish
       let lx: number, ly: number, lz: number;
@@ -1629,14 +1748,44 @@ export class Vehicle {
       const wy = this.py + this.ry * lx + this.uy * ly + this.by * lz;
       const wz = this.pz + this.rz * lx + this.uz * ly + this.bz * lz;
       if (upright && gMax > -1e8 && wy > gMax + 0.35) continue;
-      if (!this.ground.sample(wx, wz, hit, wy + 0.3)) continue;
+      // admit only surfaces at or below the corner: stacked ribbons/decks above are
+      // ignored (terrain is always returned by the sampler and still detected as a wall)
+      if (!this.ground.sample(wx, wz, hit, wy - 1.5)) continue;
       const depth = hit.height - wy;
-      if (depth <= 0) continue;
-      const nx = hit.nx, ny = hit.ny, nz = hit.nz;
+      if (depth <= 0) {
+        this.cornerWall[c] = 0;
+        continue;
+      }
       const rxp = wx - this.cx, ryp = wy - this.cy, rzp = wz - this.cz;
       const vpx = this.vX + this.wY * rzp - this.wZ * ryp;
       const vpy = this.vY + this.wZ * rxp - this.wX * rzp;
       const vpz = this.vZ + this.wX * ryp - this.wY * rxp;
+      let wall = (this.cornerWall[c] === 1 || (this.anyWall && depth > 0.2)) && upright;
+      if (!wall && depth > t.wallDepth && upright) {
+        // wall or ramp? look at how fast the ground rises towards the corner from inside the car
+        const hc = hit.height;
+        let dx = this.px - wx, dz = this.pz - wz;
+        const dl = Math.hypot(dx, dz) || 1;
+        dx /= dl; dz /= dl;
+        if (this.ground.sample(wx + dx * 0.35, wz + dz * 0.35, hit, wy - 1.5)) wall = hc - hit.height > 0.2;
+        hit.height = hc;
+        if (!wall) this.ground.sample(wx, wz, hit, wy - 1.5);
+      }
+      this.cornerWall[c] = wall ? 1 : 0;
+      if (wall) wallNow = true;
+      if (wall) {
+        // Running into a step / terrain wall much taller than the corner's clearance: it is
+        // a wall, not a floor. Stop the corner's horizontal motion (plastic impact); never
+        // push the car upwards (that is what used to launch it).
+        const vh = Math.hypot(vpx, vpz);
+        if (vh > 1e-3) {
+          const j = mEff * vh;
+          // applied at the height of the centre of mass: no pitch-over kick
+          this.impulse((-vpx / vh) * j, 0, (-vpz / vh) * j, wx, this.cy, wz);
+        }
+        continue;
+      }
+      const nx = hit.nx, ny = hit.ny, nz = hit.nz;
       const vn = vpx * nx + vpy * ny + vpz * nz;
       const d = Math.min(depth * ny, 0.5);
       let fn = t.groundPenaltyK * d - t.groundPenaltyC * Math.min(vn, 0) - 0.3 * t.groundPenaltyC * Math.max(vn, 0);
@@ -1651,6 +1800,7 @@ export class Vehicle {
       }
       this.impulse(jx, jy, jz, wx, wy, wz);
     }
+    this.anyWall = wallNow;
   }
 
   private timers(h: number): void {

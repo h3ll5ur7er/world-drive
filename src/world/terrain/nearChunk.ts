@@ -10,6 +10,9 @@ import { buildGridGeometry, disposeGridGeometry } from './grid';
 import { TIER, TILE_PX, type ImageryService, type QueuedJob, type TileQueue } from './imagery';
 import { StorageTexture, type Uploader } from './texture';
 
+/** Overlays are lifted by this much (m) so they win the depth test over coincident chunk triangles. */
+const OVERLAY_LIFT = 0.01;
+
 export type Deform = (x: number, z: number, rawH: number) => number;
 
 /** Yield to the event loop (lets rendering / input run between build slices). */
@@ -40,6 +43,15 @@ export class NearChunk {
   /** (N+1)² vertex heights, row-major j*(N+1)+i, exactly as rendered */
   heights!: Float32Array;
   mesh!: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
+  /** rendered heights incl. a one-vertex border: (N+3)², element (i+1)+(j+1)(N+3) = vertex (i,j), i,j ∈ [-1,N+1] */
+  hb!: Float32Array;
+  /** overlay ("tunnel lid") heights on this chunk's lattice: key j*(N+1)+i → height (visual surface override) */
+  lid: Map<number, number> | null = null;
+  overlay: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial> | null = null;
+  /** lattice index (key) of each overlay vertex, -1 if off-lattice */
+  private overlayKeys: Int32Array | null = null;
+  /** chunk vertices whose normals currently differ from the plain height-field normals */
+  private lidTouched = new Set<number>();
   buildMs = 0;
   disposed = false;
 
@@ -103,6 +115,7 @@ export class NearChunk {
     const heights = new Float32Array(V * V);
     for (let j = 0; j <= N; j++) heights.set(hb.subarray((j + 1) * B + 1, (j + 1) * B + 1 + V), j * V);
     this.heights = heights;
+    this.hb = hb;
     const geo = buildGridGeometry(N, maxX - minX, hb, Math.max(30, cell * 4));
     const mesh = new THREE.Mesh(geo, material);
     mesh.position.set((minX + maxX) / 2, 0, (minZ + maxZ) / 2);
@@ -115,6 +128,160 @@ export class NearChunk {
     this.mesh = mesh;
     busy += performance.now() - tSlice;
     this.buildMs = busy;
+  }
+
+  // ───────────────────────── overlay (tunnel lids) ─────────────────────────
+
+  /**
+   * Replace the overlay with `src` (world-space triangles on this chunk's lattice). The overlay is a child of
+   * the chunk mesh and shares its material, so imagery swaps/upgrades, the detail patch, fog, shadows and
+   * visibility follow automatically. Normals are filled in later by `refreshNormals`.
+   */
+  setOverlay(src: THREE.BufferGeometry | null): void {
+    this.clearOverlay();
+    if (!src || !this.mesh) return;
+    const pos = src.getAttribute('position') as THREE.BufferAttribute | undefined;
+    if (!pos) return;
+    const index = src.getIndex();
+    const nTri = Math.floor((index ? index.count : pos.count) / 3);
+    if (!nTri) return;
+    const N = this.N, V = N + 1, cell = this.cell;
+    const { minX, minZ, maxX, maxZ } = this.bounds;
+    const size = maxX - minX, half = size / 2;
+    const cx = (minX + maxX) / 2, cz = (minZ + maxZ) / 2;
+    // dedupe vertices: lattice vertices by lattice key, others by source index
+    const map = new Map<string, number>();
+    const P: number[] = [], U: number[] = [], K: number[] = [];
+    const lid = new Map<number, number>();
+    const idx = new Uint32Array(nTri * 3);
+    let off = 0;
+    const vert = (s: number): number => {
+      const x = pos.getX(s), y = pos.getY(s), z = pos.getZ(s);
+      const fi = (x - minX) / cell, fj = (z - minZ) / cell;
+      const i = Math.round(fi), j = Math.round(fj);
+      const onLattice = Math.abs(fi - i) < 0.02 && Math.abs(fj - j) < 0.02 && i >= 0 && j >= 0 && i <= N && j <= N;
+      const mk = onLattice ? `L${i},${j}` : `S${s}`;
+      let v = map.get(mk);
+      if (v !== undefined) return v;
+      v = K.length;
+      map.set(mk, v);
+      if (onLattice) {
+        // identical float math to grid.ts so shared vertices coincide bit for bit with the chunk mesh
+        P.push(i === N ? half : -half + i * cell, y + OVERLAY_LIFT, j === N ? half : -half + j * cell);
+        U.push(i / N, j / N);
+        K.push(j * V + i);
+        lid.set(j * V + i, y);
+      } else {
+        off++;
+        P.push(x - cx, y + OVERLAY_LIFT, z - cz);
+        U.push((x - minX) / size, (z - minZ) / size);
+        K.push(-1);
+      }
+      return v;
+    };
+    let flipped = 0;
+    for (let t = 0; t < nTri; t++) {
+      const a = vert(index ? index.getX(t * 3) : t * 3);
+      const b = vert(index ? index.getX(t * 3 + 1) : t * 3 + 1);
+      const c = vert(index ? index.getX(t * 3 + 2) : t * 3 + 2);
+      // must face up (counter-clockwise seen from +Y); fix if not
+      const ux = P[b * 3] - P[a * 3], uz = P[b * 3 + 2] - P[a * 3 + 2];
+      const vx = P[c * 3] - P[a * 3], vz = P[c * 3 + 2] - P[a * 3 + 2];
+      const ny = uz * vx - ux * vz; // y of (b-a)×(c-a)
+      if (ny < 0) {
+        idx[t * 3] = a; idx[t * 3 + 1] = c; idx[t * 3 + 2] = b;
+        flipped++;
+      } else {
+        idx[t * 3] = a; idx[t * 3 + 1] = b; idx[t * 3 + 2] = c;
+      }
+    }
+    if (off) console.warn(`[terrain] overlay ${this.tx},${this.ty}: ${off} vertices are not on the terrain lattice (shading may not match)`);
+    if (flipped) console.warn(`[terrain] overlay ${this.tx},${this.ty}: ${flipped} of ${nTri} triangles were wound clockwise (fixed)`);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(P), 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(P.length), 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(U), 2));
+    geo.setIndex(new THREE.BufferAttribute(idx, 1));
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+    const m = new THREE.Mesh(geo, this.mesh.material);
+    m.name = `terrain-overlay-${this.tx}-${this.ty}`;
+    m.receiveShadow = true;
+    m.castShadow = false;
+    m.matrixAutoUpdate = false;
+    this.mesh.add(m);
+    m.updateMatrixWorld(true);
+    this.overlay = m;
+    this.overlayKeys = new Int32Array(K);
+    this.lid = lid;
+  }
+
+  clearOverlay(): void {
+    if (this.overlay) {
+      this.overlay.removeFromParent();
+      this.overlay.geometry.dispose();
+      this.overlay = null;
+    }
+    this.overlayKeys = null;
+    this.lid = null;
+  }
+
+  /**
+   * Recompute normals that depend on overlay heights: chunk vertices next to any lid vertex (own or a
+   * neighbour chunk's) and all overlay vertices, using the chunk's central-difference rule with lid heights
+   * substituted. `lidAt(i, j)` returns the lid height at local lattice (i,j) ∈ [-1, N+1]² (any chunk's lid), or NaN.
+   */
+  refreshNormals(lidAt: (i: number, j: number) => number, lidPoints: Iterable<[number, number]>): void {
+    if (!this.mesh) return;
+    const N = this.N, V = N + 1, B = N + 3, hb = this.hb, inv2c = 1 / (2 * this.cell);
+    const H = (i: number, j: number) => {
+      const l = lidAt(i, j);
+      return l === l ? l : hb[(j + 1) * B + i + 1];
+    };
+    const normalAt = (i: number, j: number, out: Float32Array | number[], o: number) => {
+      const dx = (H(i + 1, j) - H(i - 1, j)) * inv2c;
+      const dz = (H(i, j + 1) - H(i, j - 1)) * inv2c;
+      const l = 1 / Math.sqrt(dx * dx + 1 + dz * dz);
+      out[o] = -dx * l;
+      out[o + 1] = l;
+      out[o + 2] = -dz * l;
+    };
+    // chunk vertices adjacent to lid points
+    const touched = new Set<number>();
+    for (const [i, j] of lidPoints) {
+      if (i - 1 >= 0 && i - 1 <= N && j >= 0 && j <= N) touched.add(j * V + i - 1);
+      if (i + 1 >= 0 && i + 1 <= N && j >= 0 && j <= N) touched.add(j * V + i + 1);
+      if (j - 1 >= 0 && j - 1 <= N && i >= 0 && i <= N) touched.add((j - 1) * V + i);
+      if (j + 1 >= 0 && j + 1 <= N && i >= 0 && i <= N) touched.add((j + 1) * V + i);
+    }
+    const nAttr = this.mesh.geometry.getAttribute('normal') as THREE.BufferAttribute;
+    const nor = nAttr.array as Float32Array;
+    let changed = false;
+    for (const k of new Set([...touched, ...this.lidTouched])) {
+      normalAt(k % V, Math.floor(k / V), nor, k * 3);
+      changed = true;
+    }
+    this.lidTouched = touched;
+    if (changed) nAttr.needsUpdate = true;
+    if (this.overlay && this.overlayKeys) {
+      const on = this.overlay.geometry.getAttribute('normal') as THREE.BufferAttribute;
+      const arr = on.array as Float32Array;
+      const keys = this.overlayKeys;
+      const op = this.overlay.geometry.getAttribute('position') as THREE.BufferAttribute;
+      const half = (this.bounds.maxX - this.bounds.minX) / 2;
+      for (let v = 0; v < keys.length; v++) {
+        let i: number, j: number;
+        if (keys[v] >= 0) {
+          i = keys[v] % V;
+          j = Math.floor(keys[v] / V);
+        } else {
+          i = Math.min(N, Math.max(0, Math.round((op.getX(v) + half) / this.cell)));
+          j = Math.min(N, Math.max(0, Math.round((op.getZ(v) + half) / this.cell)));
+        }
+        normalAt(i, j, arr, v * 3);
+      }
+      on.needsUpdate = true;
+    }
   }
 
   // ───────────────────────── queries ─────────────────────────
@@ -399,6 +566,7 @@ export class NearChunk {
     }
     this.tex = this.shown = null;
     this.mesh.removeFromParent();
+    this.clearOverlay();
     disposeGridGeometry(this.mesh.geometry);
     this.mesh.material.dispose();
   }

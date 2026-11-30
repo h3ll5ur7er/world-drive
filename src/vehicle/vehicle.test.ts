@@ -448,6 +448,7 @@ describe('steering', () => {
 function cornerRun(kmh: number, steer: number) {
   const s = new Sim(R, flat(), { mode: 'automatic' });
   s.input.steerAnalog = true;
+  s.input.steerDevice = 'wheel'; // 1:1 steering: this measures the chassis, not the assists
   let yawSum = 0, n = 0, vSum = 0;
   runChecked(s, 35, (ss) => {
     const v = ss.tel.speed * 3.6;
@@ -481,9 +482,10 @@ describe('handling', () => {
     expect(Math.abs(fast.latG)).toBeLessThan(1.05);
   });
 
-  test('lift-off mid-corner rotates the car mildly, no spin', () => {
-    const s = new Sim(R, flat(), { mode: 'manual-autoclutch' });
+  test('lift-off mid-corner rotates the car mildly, no spin (ESC off: raw chassis)', () => {
+    const s = new Sim(R, flat(), { mode: 'manual-autoclutch', tuning: { stabilityControl: false } });
     s.input.steerAnalog = true;
+    s.input.steerDevice = 'wheel';
     let yawBefore = 0, yawMax = 0;
     runChecked(s, 16, (ss) => {
       const v = ss.tel.speed * 3.6;

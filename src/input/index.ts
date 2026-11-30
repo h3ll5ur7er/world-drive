@@ -36,8 +36,15 @@ const GEAR_ACTIONS: Partial<Record<Action, number>> = {
   gear1: 1, gear2: 2, gear3: 3, gear4: 4, gear5: 5, gear6: 6, gearR: -1, gearN: 0,
 };
 
-function neutral(): DriveInput {
+/** Kind of device that produced `steer` (read by the vehicle to pick the steering path). */
+export type SteerDevice = 'keyboard' | 'stick' | 'wheel';
+export interface DriveInputExt extends DriveInput {
+  steerDevice: SteerDevice;
+}
+
+function neutral(): DriveInputExt {
   return {
+    steerDevice: 'keyboard',
     throttle: 0, brake: 0, clutch: 0, handbrake: 0, steer: 0, steerAnalog: false,
     shiftUp: false, shiftDown: false, gearSelect: null, toggleEngine: false,
     indicatorLeft: false, indicatorRight: false, hazard: false, toggleLights: false,
@@ -54,7 +61,7 @@ function isEditable(t: EventTarget | null): boolean {
 }
 
 export class InputManager {
-  private readonly out = neutral();
+  private readonly out: DriveInputExt = neutral();
   private readonly target: HTMLElement | Window;
   private readonly keyTarget: Window;
   private enabled = true;
@@ -85,6 +92,10 @@ export class InputManager {
 
   // touch
   private touchUi: TouchControls | null = null;
+  /** device that steered in the last poll */
+  get steerDevice(): SteerDevice {
+    return this.out.steerDevice;
+  }
 
   private readonly onKeyDown = (e: KeyboardEvent) => this.key(e, true);
   private readonly onKeyUp = (e: KeyboardEvent) => this.key(e, false);
@@ -207,7 +218,7 @@ export class InputManager {
   }
 
   /** read keyboard/gamepad/touch state → DriveInput for this frame. Returns a reused object. */
-  poll(dt: number): DriveInput {
+  poll(dt: number): DriveInputExt {
     const o = this.out;
     this.now += dt;
     if (!this.enabled) {
@@ -230,6 +241,7 @@ export class InputManager {
     o.handbrake = kHb;
     o.steer = kR - kL;
     o.steerAnalog = false;
+    o.steerDevice = 'keyboard';
     o.horn = this.held('horn');
     o.lookBack = this.held('lookBack');
     for (const a of EDGE_ACTIONS) o[a] = this.edges.has(a);
@@ -264,7 +276,7 @@ export class InputManager {
     return o;
   }
 
-  private pollGamepad(o: DriveInput): void {
+  private pollGamepad(o: DriveInputExt): void {
     const nav = typeof navigator !== 'undefined' ? navigator : null;
     if (!nav || typeof nav.getGamepads !== 'function') return;
     const pads = nav.getGamepads();
@@ -371,6 +383,7 @@ export class InputManager {
     if (!kbSteering && (steer !== 0 || this.usingGamepad)) {
       o.steer = steer;
       o.steerAnalog = true;
+      o.steerDevice = this.wheel ? 'wheel' : 'stick';
     }
   }
 
@@ -479,13 +492,14 @@ class TouchControls {
     if (!on) this.gas = this.brake = this.hb = this.steer = 0;
   }
 
-  apply(o: DriveInput): void {
+  apply(o: DriveInputExt): void {
     o.throttle = Math.max(o.throttle, this.gas);
     o.brake = Math.max(o.brake, this.brake);
     o.handbrake = Math.max(o.handbrake, this.hb);
     if (this.steerId >= 0) {
       o.steer = this.steer;
       o.steerAnalog = true;
+      o.steerDevice = 'stick';
     }
     if (this.up) o.shiftUp = true;
     if (this.down) o.shiftDown = true;

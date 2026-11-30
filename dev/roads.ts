@@ -19,6 +19,7 @@ const TERRAIN_RES: Record<Quality, number> = { low: 128, medium: 256, high: 384 
 interface Built { vc: VectorChunk; rc: RoadChunk; net: RoadNet; N: number; size: number; hb: Float32Array; mesh: THREE.Mesh }
 
 async function main() {
+  if (P.get('sepdbg')) (globalThis as any).__sepDbg = P.get('sepdbg')!.split(',').map(Number);
   const frame = new GeoFrame(DEFAULT_START.lat, DEFAULT_START.lon);
   const elev = new ElevationSource(frame);
   const vec = new VectorTileSource(frame);
@@ -163,6 +164,21 @@ async function main() {
       if (rows.length) log(`${bt.vc.ty} edge ${e.id} ${e.style.key} ${e.chain ?? "-"}${e.hidden ? " HIDDEN" : ""} n0=${e.n0}${bt.net.nodes[e.n0].clip ? 'c' : ''} n1=${e.n1}${bt.net.nodes[e.n1].clip ? 'c' : ''}: ${rows.join(' ')}`);
     }
   }
+  if (P.get('walk')) {
+    const [x0, z0, x1, z1] = P.get('walk')!.split(',').map(Number);
+    const hit = makeGroundHit();
+    const bt = built[0];
+    let prev = NaN;
+    const q = (bt.rc as any).queries;
+    for (let t = 0; t <= 1.0001; t += 0.05) {
+      const x = x0 + (x1 - x0) * t, z = z0 + (z1 - z0) * t;
+      const ok = bt.rc.sample(x, z, hit, prev === prev ? prev + 0.4 : undefined);
+      const items = q.debugAt(x, z).map((d: any) => `${d[1]}:${d[2].toFixed(2)}`).join(' ');
+      log(`walk ${x.toFixed(2)},${z.toFixed(2)} -> ${ok ? hit.height.toFixed(3) : '-'} | ${items}`);
+      if (ok) prev = hit.height;
+    }
+  }
+  if (P.get('scan')) wheelScan(built);
   if (P.get('checks')) runChecks(built, elev);
   renderer.render(scene, camera);
   (window as any).__ready = true;
@@ -480,6 +496,67 @@ function reliefChecks(built: Built[], elev: ElevationSource) {
     const pc = (a: number[], q: number) => a[Math.min(a.length - 1, Math.floor(a.length * q))];
     log(`CHECK edge-step ${bt.vc.ty}: ${steps.length} road edge points; road − terrain just outside: p50 ${(pc(steps, 0.5) * 100).toFixed(1)} cm, p90 ${(pc(steps, 0.9) * 100).toFixed(1)} cm, p99 ${(pc(steps, 0.99) * 100).toFixed(1)} cm, p10 ${(pc(steps, 0.1) * 100).toFixed(1)} cm, p25 ${(pc(steps, 0.25) * 100).toFixed(1)} cm; ≤ 4 cm: ${(steps.filter((v) => Math.abs(v) <= 0.04).length / steps.length * 100).toFixed(0)}%, ≤ 10 cm: ${(steps.filter((v) => Math.abs(v) <= 0.1).length / steps.length * 100).toFixed(0)}%; by class ${JSON.stringify(byCls)}; shoulder slope over first metre p50 ${(pc(slopes, 0.5) * 100).toFixed(1)}%, p99 ${(pc(slopes, 0.99) * 100).toFixed(1)}%; e.g. ${stepAt.join(' ')}`);
   }
+}
+
+
+/** Port of scripts/diag/roadsteps.js on graphEdges(): wheel tracks ±1.2 m, 0.25 m steps, yHint = prev + 0.4. */
+function wheelScan(built: Built[]) {
+  const hit = makeGroundHit();
+  const smp = (x: number, z: number, hint: number) => {
+    for (const bt of built) {
+      const b = bt.vc.bounds;
+      if (x >= b.minX && x < b.maxX && z >= b.minZ && z < b.maxZ) return bt.rc.sample(x, z, hit, hint);
+    }
+    return false;
+  };
+  let n = 0, km = 0;
+  const steps: { dh: number; x: number; z: number; br: string; cls: string; name: string; d: number; len: number; end: boolean }[] = [];
+  const low: { gap: number; x: number; z: number; br: string; cls: string; name: string }[] = [];
+  for (const bt of built)
+    for (const ge of (bt.rc as any).graphEdges()) {
+      if (ge.kind !== 'road' || ge.rank < 2) continue;
+      const p = ge.points as Float32Array;
+      const m = p.length / 3;
+      const cum = [0];
+      for (let i = 1; i < m; i++) cum.push(cum[i - 1] + Math.hypot(p[i * 3] - p[i * 3 - 3], p[i * 3 + 2] - p[i * 3 - 1]));
+      const len = cum[m - 1];
+      km += len / 1000;
+      for (const lat of [-1.2, 1.2]) {
+        let prev = NaN, k = 0, prevDh = NaN;
+        for (let d = 0; d <= len; d += 0.25) {
+          while (k + 2 < m && cum[k + 1] < d) k++;
+          const L = cum[k + 1] - cum[k] || 1;
+          const t = (d - cum[k]) / L;
+          const dx = (p[k * 3 + 3] - p[k * 3]) / L, dz = (p[k * 3 + 5] - p[k * 3 + 2]) / L;
+          const x = p[k * 3] + (p[k * 3 + 3] - p[k * 3]) * t - dz * lat, z = p[k * 3 + 2] + (p[k * 3 + 5] - p[k * 3 + 2]) * t + dx * lat;
+          const y = p[k * 3 + 1] + (p[k * 3 + 4] - p[k * 3 + 1]) * t;
+          const hint = prev === prev ? prev + 0.4 : y + 0.4;
+          if (!smp(x, z, hint)) { prev = NaN; prevDh = NaN; continue; }
+          n++;
+          const h = hit.height;
+          // discontinuity = change of the per-step rise (a steady grade is not a step)
+          const dh = prev === prev ? h - prev : NaN;
+          if (dh === dh && prevDh === prevDh && Math.abs(dh - prevDh) > 0.06)
+            steps.push({ dh: +(dh - prevDh).toFixed(2), x: +x.toFixed(1), z: +z.toFixed(1), br: ge.brunnel, cls: ge.cls, name: ge.name, d: Math.round(d), len: Math.round(len), end: d < 3 || d > len - 3 });
+          prevDh = dh;
+          if (d % 2 === 0 && smp(x, z, h + 2.6) && hit.height - h > 0.3) low.push({ gap: +(hit.height - h).toFixed(2), x: Math.round(x), z: Math.round(z), br: ge.brunnel, cls: ge.cls, name: ge.name });
+          prev = h;
+        }
+      }
+    }
+  const bucket = <T,>(arr: T[], key: (o: T) => string) => { const r: Record<string, number> = {}; for (const o of arr) { const kk = key(o); r[kk] = (r[kk] ?? 0) + 1; } return r; };
+  const cl = <T extends { x: number; z: number }>(arr: T[], val: (o: T) => number, lab: (o: T) => string) => {
+    const mm = new Map<string, { n: number; v: number; o: T }>();
+    for (const o of arr) { const kk = `${Math.round(o.x / 15) * 15},${Math.round(o.z / 15) * 15}`; const c = mm.get(kk) ?? { n: 0, v: 0, o }; c.n++; if (Math.abs(val(o)) > Math.abs(c.v)) { c.v = val(o); c.o = o; } mm.set(kk, c); }
+    return [...mm.entries()].sort((a, b) => Math.abs(b[1].v) - Math.abs(a[1].v)).slice(0, 10).map(([kk, c]) => `${kk} n=${c.n} ${c.v} ${lab(c.o)}`).join(' | ');
+  };
+  log(`CHECK wheel-scan: ${km.toFixed(1)} km, ${n} samples; steps>6cm ${steps.length} ${JSON.stringify(bucket(steps, (o) => Math.abs(o.dh) > 1 ? '>1m' : Math.abs(o.dh) > 0.3 ? '0.3-1m' : Math.abs(o.dh) > 0.12 ? '12-30cm' : '6-12cm'))} by brunnel ${JSON.stringify(bucket(steps, (o) => o.br))} at edge ends ${steps.filter((o) => o.end).length}`);
+  const ex = steps.filter((o) => o.br === 'none' && Math.abs(o.dh) <= 0.12 && !o.end);
+  log(`  plain small steps e.g. ${ex.filter((_, i) => i % Math.max(1, Math.floor(ex.length / 8)) === 0).slice(0, 8).map((o) => `${o.x},${o.z} ${o.dh} ${o.cls} "${o.name}" d=${o.d}/${o.len}`).join(' | ')}`);
+  const big = steps.slice().sort((a, b) => Math.abs(b.dh) - Math.abs(a.dh)).slice(0, 8);
+  log(`  biggest: ${big.map((o) => `${o.x},${o.z} ${o.dh} ${o.cls}/${o.br} "${o.name}" d=${o.d}/${o.len}`).join(' | ')}`);
+  log(`  step clusters: ${cl(steps, (o) => o.dh, (o) => `${o.cls}/${o.br} "${o.name}" d=${o.d}/${o.len}`)}`);
+  log(`CHECK low-clearance: ${low.filter((o) => o.gap < 2.2).length} within 0.3–2.2 m, ${low.filter((o) => o.gap >= 2.2).length} within 2.2–4.1 m; ${cl(low.filter((o) => o.gap < 2.2), (o) => o.gap, (o) => `${o.cls}/${o.br} "${o.name}"`)}`);
 }
 
 function runChecks(built: Built[], elev: ElevationSource) {

@@ -15,7 +15,14 @@ export class FnGround implements GroundSampler {
     public height: HeightFn,
     public surface: (x: number, z: number) => Surface = () => Surface.Asphalt,
   ) {}
-  sample(x: number, z: number, out: GroundHit): boolean {
+  /** optional stacked "ribbon" (onRoad) surface: height or NaN; honours yHint like the world sampler */
+  overlay: (x: number, z: number) => number = () => NaN;
+  sample(x: number, z: number, out: GroundHit, yHint?: number): boolean {
+    const o = this.overlay(x, z);
+    if (o === o && (yHint === undefined || o <= yHint + 1.5)) {
+      out.height = o; out.nx = 0; out.ny = 1; out.nz = 0; out.surface = Surface.Asphalt; out.onRoad = true;
+      return true;
+    }
     if (!this.available(x, z)) {
       out.height = 0; out.nx = 0; out.ny = 1; out.nz = 0; out.surface = Surface.Grass; out.onRoad = false;
       return false;
@@ -38,7 +45,7 @@ export class FnGround implements GroundSampler {
 /** Ground rising towards the north (-Z) with the given grade (0.15 = 15 %). */
 export const slopeNorth = (grade: number): HeightFn => (_x, z) => -z * grade;
 
-export function neutralInput(): DriveInput {
+export function neutralInput(): DriveInput & { steerDevice?: 'keyboard' | 'stick' | 'wheel' } {
   return {
     throttle: 0, brake: 0, clutch: 0, handbrake: 0, steer: 0, steerAnalog: false,
     shiftUp: false, shiftDown: false, gearSelect: null, toggleEngine: false,

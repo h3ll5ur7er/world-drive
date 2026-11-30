@@ -6,6 +6,7 @@ import { CHUNK_ZOOM, GeoFrame } from '../src/core/geo';
 import { makeGroundHit, type ImageryChoice, type Quality } from '../src/core/types';
 import { ElevationSource } from '../src/data/elevation';
 import { Terrain, type TerrainChunk } from '../src/world/terrain';
+import type { NearChunk } from '../src/world/terrain/nearChunk';
 
 const P = new URLSearchParams(location.search);
 const num = (k: string, d: number) => (P.has(k) ? Number(P.get(k)) : d);
@@ -81,6 +82,48 @@ async function main() {
 
   const h0 = elevation.sampleRaw(0, 0);
   const focus = new THREE.Vector3(num('fx', 0), h0, num('fz', 0));
+
+  // ── optional synthetic tunnel: trench (10 m wide, 8 m deep) cut by deform, lid via addOverlay ──
+  let trench: { x0: number; z0: number; x1: number; z1: number } | null = null;
+  if (P.has('tline')) {
+    const [x0, z0, x1, z1] = P.get('tline')!.split(',').map(Number);
+    trench = { x0, z0, x1, z1 };
+  } else if (P.has('trench')) {
+    // steepest spot in the loaded area (away from the outer edge), trench runs up the slope through it
+    const ext = frame.tileSize(CHUNK_ZOOM) * (R + 0.5) - 350;
+    const target = num('tslope', 0.4);
+    let best = 0, bestScore = Infinity, bx = 0, bz = 0, gx = 1, gz = 0;
+    for (let z = -ext; z <= ext; z += 40)
+      for (let x = -ext; x <= ext; x += 40) {
+        const dx = (elevation.sampleRaw(x + 30, z) - elevation.sampleRaw(x - 30, z)) / 60;
+        const dz = (elevation.sampleRaw(x, z + 30) - elevation.sampleRaw(x, z - 30)) / 60;
+        const g = Math.hypot(dx, dz);
+        // hillside with the target slope that stays sloped along the trench (smooth, not a cliff)
+        const g2 = Math.hypot(
+          (elevation.sampleRaw(x + 120, z) - elevation.sampleRaw(x - 120, z)) / 240,
+          (elevation.sampleRaw(x, z + 120) - elevation.sampleRaw(x, z - 120)) / 240,
+        );
+        const score = Math.abs(g - target) + Math.abs(g2 - target);
+        if (g > 0 && score < bestScore) (bestScore = score), (best = g), (bx = x), (bz = z), (gx = dx / g), (gz = dz / g);
+      }
+    const L = num('tlen', 360) / 2;
+    trench = { x0: bx - gx * L, z0: bz - gz * L, x1: bx + gx * L, z1: bz + gz * L };
+    log(`trench through hillside spot (${bx},${bz}) slope ${(best * 100).toFixed(0)} %`);
+  }
+  const trenchT = (x: number, z: number) => {
+    const t = trench!;
+    const ux = t.x1 - t.x0, uz = t.z1 - t.z0, l2 = ux * ux + uz * uz;
+    const u = Math.max(0, Math.min(1, ((x - t.x0) * ux + (z - t.z0) * uz) / l2));
+    return { u, d: Math.hypot(x - t.x0 - ux * u, z - t.z0 - uz * u) };
+  };
+  const deform = (x: number, z: number, h: number) => (trench && trenchT(x, z).d < 5 ? h - 8 : h);
+  trenchRef = trench;
+  trenchHeight = (x, z) => elevation.sampleRaw(x, z);
+  if (trench) {
+    focus.set((trench.x0 + trench.x1) / 2, 0, (trench.z0 + trench.z1) / 2);
+    focus.y = elevation.sampleRaw(focus.x, focus.z);
+    log(`trench ${trench.x0.toFixed(0)},${trench.z0.toFixed(0)} → ${trench.x1.toFixed(0)},${trench.z1.toFixed(0)}`);
+  }
   terrain.update(focus, 0);
 
   // build near chunks (centre first), keep rendering while doing so
@@ -119,13 +162,45 @@ async function main() {
   const buildTimes: string[] = [];
   for (const [i, j] of order) {
     const tb = performance.now();
-    const ch = await terrain.addChunk(c.x + i, c.y + j, (x, z, h) => h);
+    const ch = await terrain.addChunk(c.x + i, c.y + j, deform);
     buildTimes.push(`${((ch as unknown as { buildMs: number }).buildMs).toFixed(1)}/${(performance.now() - tb).toFixed(0)}`);
     chunks.push(ch);
   }
   log(`near chunks built (busy ms / wall ms): ${buildTimes.join(' ')}`);
   const centre = terrain.getChunk(c.x, c.y)!;
   placeCamera(camera, view, centre.heightAt(focus.x, focus.z));
+
+  // tunnel lids: cells touching the cut, middle 70 % of the trench (ends stay open as portals), raw DEM heights
+  const lidChunks: TerrainChunk[] = [];
+  if (trench && P.get('lid') !== '0') {
+    let tris = 0;
+    for (const ch of chunks) {
+      const nc = ch as unknown as NearChunk;
+      const N = nc.N, cell = nc.cell, b = ch.bounds;
+      const X = (i: number) => (i === N ? b.maxX : b.minX + i * cell);
+      const Z = (j: number) => (j === N ? b.maxZ : b.minZ + j * cell);
+      const out: number[] = [];
+      for (let j = 0; j < N; j++)
+        for (let i = 0; i < N; i++) {
+          let cut = false;
+          for (const [a, bb] of [[0, 0], [1, 0], [0, 1], [1, 1]]) if (trenchT(X(i + a), Z(j + bb)).d < 5) cut = true;
+          if (!cut) continue;
+          const u = trenchT((X(i) + X(i + 1)) / 2, (Z(j) + Z(j + 1)) / 2).u;
+          if (u < 0.15 || u > 0.85) continue;
+          const v = (a: number, bb: number) => out.push(X(i + a), elevation.sampleRaw(X(i + a), Z(j + bb)), Z(j + bb));
+          // same split as terrain/grid.ts: (a,d,b) and (a,c,d)
+          v(0, 0); v(1, 1); v(1, 0);
+          v(0, 0); v(0, 1); v(1, 1);
+        }
+      if (!out.length) continue;
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(out, 3));
+      terrain.addOverlay(ch.tx, ch.ty, g);
+      lidChunks.push(ch);
+      tris += out.length / 9;
+    }
+    log(`lids: ${tris} triangles on chunks ${lidChunks.map((c) => `${c.tx},${c.ty}`).join(' ')}`);
+  }
 
   // wait for streaming to settle
   const settle = async (what: string) => {
@@ -225,6 +300,50 @@ async function main() {
   for (let k = 0; k < 200000; k++) acc += centre2.heightAt(b.minX + rnd() * 1600, b.minZ + rnd() * 1600);
   log(`heightAt: ${(((performance.now() - tq) / 200000) * 1e6).toFixed(0)} ns/call (${acc > 0 ? 'ok' : ''})`);
 
+  if (trench) {
+    const mx = (trench.x0 + trench.x1) / 2, mz = (trench.z0 + trench.z1) / 2;
+    const tc = terrain.chunkAt(mx, mz)!;
+    log(`trench mid: heightAt ${tc.heightAt(mx, mz).toFixed(2)} (raw DEM ${elevation.sampleRaw(mx, mz).toFixed(2)}) → physics keeps the cut`);
+    // shading seam check: overlay normals and chunk rim normals vs. the intact (raw DEM) height-field normals
+    let maxOv = 0, maxRim = 0, nOv = 0, nRim = 0;
+    for (const ch of lidChunks) {
+      const nc = ch as unknown as NearChunk;
+      const N = nc.N, V = N + 1, cell = nc.cell, b = ch.bounds;
+      const X = (i: number) => (i === N ? b.maxX : b.minX + i * cell);
+      const Z = (j: number) => (j === N ? b.maxZ : b.minZ + j * cell);
+      const ref = (i: number, j: number) => {
+        const dx = (elevation.sampleRaw(X(i + 1), Z(j)) - elevation.sampleRaw(X(i - 1), Z(j))) / (2 * cell);
+        const dz = (elevation.sampleRaw(X(i), Z(j + 1)) - elevation.sampleRaw(X(i), Z(j - 1))) / (2 * cell);
+        const l = Math.hypot(dx, 1, dz);
+        return [-dx / l, 1 / l, -dz / l];
+      };
+      const ov = nc.overlay!;
+      const op = ov.geometry.getAttribute('position'), on = ov.geometry.getAttribute('normal');
+      const half = (b.maxX - b.minX) / 2;
+      const ovSet = new Set<number>();
+      for (let k = 0; k < op.count; k++) {
+        const i = Math.round((op.getX(k) + half) / cell), j = Math.round((op.getZ(k) + half) / cell);
+        ovSet.add(j * V + i);
+        const tu = trenchT(X(i), Z(j)).u;
+        if (tu < 0.2 || tu > 0.8) continue; // next to the open portal ends the cut is visible on purpose
+        const r = ref(i, j);
+        maxOv = Math.max(maxOv, Math.abs(on.getX(k) - r[0]) + Math.abs(on.getY(k) - r[1]) + Math.abs(on.getZ(k) - r[2]));
+        nOv++;
+      }
+      // rim: uncut chunk vertices that are overlay vertices (shared by lid and visible chunk triangles)
+      const cn = nc.mesh.geometry.getAttribute('normal');
+      for (const k of ovSet) {
+        const i = k % V, j = Math.floor(k / V);
+        const tt = trenchT(X(i), Z(j));
+        if (tt.d < 5 || tt.u < 0.2 || tt.u > 0.8) continue; // skip cut verts and the open portal ends
+        const r = ref(i, j);
+        maxRim = Math.max(maxRim, Math.abs(cn.getX(k) - r[0]) + Math.abs(cn.getY(k) - r[1]) + Math.abs(cn.getZ(k) - r[2]));
+        nRim++;
+      }
+      log(`overlay ${ch.tx},${ch.ty}: shares chunk material ${ov.material === nc.mesh.material}, map is current chunk texture ${ov.material.map === nc.mesh.material.map}, chunk imagery z${nc.texZoom}, visible ${nc.mesh.visible}`);
+    }
+    log(`seam normals vs intact hill: overlay max err ${maxOv.toExponential(2)} (${nOv} verts), rim chunk verts max err ${maxRim.toExponential(2)} (${nRim} verts)`);
+  }
   const st = terrain.stats();
   log(`stats ${JSON.stringify(st)}`);
   log(`renderer: calls ${renderer.info.render.calls} tris ${renderer.info.render.triangles} textures ${renderer.info.memory.textures} geometries ${renderer.info.memory.geometries}`);
@@ -232,6 +351,15 @@ async function main() {
   log(`attribution: ${terrain.attribution()}`);
   (window as unknown as Record<string, unknown>).__terrain = terrain;
   (window as unknown as Record<string, unknown>).__stats = st;
+  if (P.get('removeLid') === '1' && lidChunks.length) {
+    const ch = lidChunks[0] as unknown as NearChunk;
+    let disposed = false;
+    ch.overlay!.geometry.addEventListener('dispose', () => (disposed = true));
+    const g0 = renderer.info.memory.geometries;
+    terrain.removeChunk(ch.tx, ch.ty);
+    renderer.render(scene, camera);
+    log(`removeChunk(${ch.tx},${ch.ty}): overlay geometry disposed ${disposed}, overlay detached ${ch.overlay === null}, geometries ${g0} → ${renderer.info.memory.geometries}`);
+  }
   if (P.get('dispose') === '1') {
     const before = { ...renderer.info.memory };
     terrain.dispose();
@@ -244,11 +372,29 @@ async function main() {
   if (P.get('stop') === '1') running = false;
 }
 
+let trenchRef: { x0: number; z0: number; x1: number; z1: number } | null = null;
+let trenchHeight: ((x: number, z: number) => number) | null = null;
 function placeCamera(camera: THREE.PerspectiveCamera, v: string, h: number, ox = 0, oz = 0) {
   const heading = (num('heading', v === 'ground' ? 140 : 150) * Math.PI) / 180;
   const pitch = (num('pitch', v === 'ground' ? -1 : v === 'city' ? -25 : -22) * Math.PI) / 180;
   const fwd = new THREE.Vector3(Math.sin(heading) * Math.cos(pitch), Math.sin(pitch), -Math.cos(heading) * Math.cos(pitch));
   let pos: THREE.Vector3;
+  if ((v === 'trench' || v === 'trenchg') && trenchRef) {
+    const t = trenchRef;
+    const mx = (t.x0 + t.x1) / 2, mz = (t.z0 + t.z1) / 2;
+    const ux = t.x1 - t.x0, uz = t.z1 - t.z0, l = Math.hypot(ux, uz);
+    const side = num('side', 1);
+    const px = (-uz / l) * side, pz = (ux / l) * side; // perpendicular
+    const back = num('back', v === 'trench' ? 220 : 60);
+    const ca = num('camAlong', num('along', 0));
+    const ex = mx + px * back + (ux / l) * ca, ez = mz + pz * back + (uz / l) * ca;
+    const ground = trenchHeight!(ex, ez);
+    pos = new THREE.Vector3(ex, ground + num('alt', v === 'trench' ? 140 : 1.6), ez);
+    camera.position.copy(pos);
+    const lx = mx + (ux / l) * num('along', 0), lz = mz + (uz / l) * num('along', 0);
+    camera.lookAt(lx, trenchHeight!(lx, lz) + num('lookUp', 0), lz);
+    return;
+  }
   if (v === 'ground') pos = new THREE.Vector3(num('cx', 0), h + num('alt', 1.6), num('cz', 0));
   else if (v === 'city') {
     const alt = num('alt', 300);

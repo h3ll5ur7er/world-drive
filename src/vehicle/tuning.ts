@@ -79,6 +79,14 @@ export interface VehicleTuning {
   tyreStiffness: number;
   /** max rate (per m travelled) at which the ground may push the wheel centre up (tyre enveloping) */
   envelopeSlope: number;
+  /** highest step (m) above the current ground a wheel may climb; taller ones are walls */
+  stepReach: number;
+  /** stacked road ribbons (pavements, decks) more than this above the wheel's surface are ignored */
+  ribbonReach: number;
+  /** cap on the upward speed (m/s) the ground may impose on a wheel centre */
+  maxWheelRise: number;
+  /** cap on a single wheel's normal load (N) */
+  maxWheelLoad: number;
   /** vertical tyre damping (N s/m) */
   tyreDamping: number;
   /** bump-stop force while extending, as a fraction of the compressing force (hysteresis) */
@@ -148,6 +156,13 @@ export interface VehicleTuning {
   absEnabled: boolean;
   /** trims throttle when a driven wheel spins (all transmission modes) */
   tractionControl: boolean;
+  /** electronic stability control (yaw-rate / side-slip, brakes single wheels, trims throttle) */
+  stabilityControl: boolean;
+  escUndersteerGradient: number;
+  escYawDeadband: number;
+  escSlipDeadband: number;
+  escGain: number;
+  escMaxBrake: number;
   /** TCS torque limit: drive torque ≤ margin × μ × driven-axle load × r */
   tcsGripMargin: number;
   /** auto-clutch launch: engine speed target above idle at full throttle (rpm) */
@@ -164,6 +179,9 @@ export interface VehicleTuning {
   steerReturnRate: number;
   /** fraction of full Ackermann kept at speed (> 12 m/s); 1 at parking speed */
   ackermannAtSpeed: number;
+  /** analogue stick / touch joystick: centre dead-zone and smoothing time constant (s) at speed */
+  stickDeadZone: number;
+  stickSmoothing: number;
   /** assisted keyboard steering: max angle = kinematic angle for (grip × μ × g) + slip */
   steerAssistGrip: number;
   steerAssistSlip: number;
@@ -172,6 +190,8 @@ export interface VehicleTuning {
   groundPenaltyK: number;
   groundPenaltyC: number;
   groundFriction: number;
+  /** a chassis corner this far (m) below the sampled ground is hitting a wall, not a floor */
+  wallDepth: number;
 }
 
 export function makeTuning(spec: CarSpec, o: Partial<VehicleTuning> = {}): VehicleTuning {
@@ -222,6 +242,10 @@ export function makeTuning(spec: CarSpec, o: Partial<VehicleTuning> = {}): Vehic
     tyreStiffness: 220000,
     tyreDamping: 2000,
     envelopeSlope: 0.5,
+    stepReach: 0.25,
+    ribbonReach: 0.2,
+    maxWheelRise: 1.5,
+    maxWheelLoad: 40000,
     bumpStopRebound: 0.1,
     forceHeight: 0.12,
     wheelInertia: 1.0,
@@ -273,6 +297,12 @@ export function makeTuning(spec: CarSpec, o: Partial<VehicleTuning> = {}): Vehic
     absEnabled: true,
     tractionControl: true,
     tcsGripMargin: 0.92,
+    stabilityControl: true,
+    escUndersteerGradient: 0.0025,
+    escYawDeadband: 0.04,
+    escSlipDeadband: 0.07,
+    escGain: 5000,
+    escMaxBrake: 1600,
     launchRpm: 1700,
     dragArea: 0.32 * 2.2,
     airDensity: 1.225,
@@ -280,11 +310,14 @@ export function makeTuning(spec: CarSpec, o: Partial<VehicleTuning> = {}): Vehic
     steerRateHigh: 0.9,
     steerReturnRate: 3.2,
     ackermannAtSpeed: 0.3,
+    stickDeadZone: 0.06,
+    stickSmoothing: 0.12,
     steerAssistGrip: 0.8,
     steerAssistSlip: 0.04,
     groundPenaltyK: 1.5e5,
     groundPenaltyC: 9000,
     groundFriction: 0.5,
+    wallDepth: 0.03,
   };
   return Object.assign(t, o);
 }

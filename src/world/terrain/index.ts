@@ -135,6 +135,10 @@ export class Terrain {
       this.nearGroup.add(chunk.mesh);
       chunk.onFirstPaint = () => this.setMask(tx, ty, 1);
       chunk.startImagery(this.ctx, Math.min(this.q.baseZoom, this.imagery.maxZoom()));
+      const ov = this.pendingOverlay.get(key);
+      this.pendingOverlay.delete(key);
+      if (ov) this.addOverlay(tx, ty, ov);
+      else if (this.lidCount) this.refreshNormals(chunk); // neighbours' lids shade our border
       return chunk as TerrainChunk;
     });
     this.building.set(key, p);
@@ -142,10 +146,67 @@ export class Terrain {
   }
 
   /**
-   * Draw extra ground (e.g. the cover of a tunnel) with the same surface as chunk (tx,ty): `geometry` holds
-   * world-space positions on the terrain lattice. Removed together with the chunk. Optional until implemented.
+   * Draw extra ground with the same surface as chunk (tx,ty) — e.g. the hill on top of a tunnel whose trench
+   * was cut into the terrain by `deform`. `geometry.position` holds WORLD-space triangles whose vertices lie on
+   * this chunk's terrain lattice (bounds.min + i·cell, i ∈ [0,N]); triangles should face up (CCW seen from
+   * above; clockwise ones are flipped). Normals/uvs are derived here (normals with the chunk's height-field rule
+   * using the overlay heights, and the chunk's own normals around the rim are adjusted to match, also across
+   * chunk borders). The input geometry is copied, not retained or disposed.
+   * Calling again replaces the overlay; `null`/empty geometry removes it. Visual only: heightAt/sample are
+   * unchanged. If the chunk is still building, the overlay is applied once it is built; it is disposed with
+   * the chunk (removeChunk / dispose).
    */
-  addOverlay?: (tx: number, ty: number, geometry: THREE.BufferGeometry) => void;
+  addOverlay(tx: number, ty: number, geometry: THREE.BufferGeometry | null): void {
+    const key = `${tx},${ty}`;
+    if (this.building.has(key)) {
+      if (geometry) this.pendingOverlay.set(key, geometry);
+      else this.pendingOverlay.delete(key);
+      return;
+    }
+    const c = this.chunks.get(key);
+    if (!c || !c.mesh) {
+      console.warn(`[terrain] addOverlay: chunk ${key} is not loaded`);
+      return;
+    }
+    const had = c.lid !== null;
+    c.setOverlay(geometry);
+    this.lidCount += (c.lid ? 1 : 0) - (had ? 1 : 0);
+    for (let j = -1; j <= 1; j++)
+      for (let i = -1; i <= 1; i++) {
+        const n = this.chunks.get(`${tx + i},${ty + j}`);
+        if (n?.mesh && !this.building.has(`${tx + i},${ty + j}`)) this.refreshNormals(n);
+      }
+  }
+
+  private pendingOverlay = new Map<string, THREE.BufferGeometry>();
+  private lidCount = 0;
+
+  /** Recompute rim normals of chunk `c` from its own and its neighbours' lids. */
+  private refreshNormals(c: NearChunk): void {
+    const N = c.N, V = N + 1;
+    const lidAt = (i: number, j: number): number => {
+      const gi = c.tx * N + i, gj = c.ty * N + j;
+      const ax = Math.floor(gi / N), ay = Math.floor(gj / N);
+      for (let cy = ay; cy >= ay - (gj - ay * N === 0 ? 1 : 0); cy--)
+        for (let cx = ax; cx >= ax - (gi - ax * N === 0 ? 1 : 0); cx--) {
+          const o = cx === c.tx && cy === c.ty ? c : this.chunks.get(`${cx},${cy}`);
+          const h = o?.lid?.get((gj - cy * N) * V + (gi - cx * N));
+          if (h !== undefined) return h;
+        }
+      return NaN;
+    };
+    const pts: [number, number][] = [];
+    for (let dy = -1; dy <= 1; dy++)
+      for (let dx = -1; dx <= 1; dx++) {
+        const o = dx === 0 && dy === 0 ? c : this.chunks.get(`${c.tx + dx},${c.ty + dy}`);
+        if (!o?.lid) continue;
+        for (const k of o.lid.keys()) {
+          const i = (k % V) + dx * N, j = Math.floor(k / V) + dy * N;
+          if (i >= -1 && i <= N + 1 && j >= -1 && j <= N + 1) pts.push([i, j]);
+        }
+      }
+    c.refreshNormals(lidAt, pts);
+  }
 
   removeChunk(tx: number, ty: number): void {
     const key = `${tx},${ty}`;
@@ -153,8 +214,18 @@ export class Terrain {
     if (!c) return;
     this.chunks.delete(key);
     this.building.delete(key);
+    this.pendingOverlay.delete(key);
     this.setMask(tx, ty, 0);
+    const hadLid = c.lid !== null;
     c.dispose(this.ctx);
+    if (hadLid) {
+      this.lidCount--;
+      for (let j = -1; j <= 1; j++)
+        for (let i = -1; i <= 1; i++) {
+          const n = this.chunks.get(`${tx + i},${ty + j}`);
+          if (n?.mesh && !this.building.has(`${tx + i},${ty + j}`)) this.refreshNormals(n);
+        }
+    }
   }
 
   getChunk(tx: number, ty: number): TerrainChunk | undefined {
@@ -344,6 +415,7 @@ export class Terrain {
     for (const c of this.chunks.values()) c.dispose(this.ctx);
     this.chunks.clear();
     this.building.clear();
+    this.pendingOverlay.clear();
     this.far.dispose();
     this.detail?.dispose();
     this.detail = null;

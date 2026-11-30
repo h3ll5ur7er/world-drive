@@ -27,6 +27,10 @@ export interface DeformParams {
 const EDGE_EPS = 0.03;
 /** stride of the packed deform segment array */
 const DP = 20;
+/** surfaces within this height of each other are one driving surface in sample() */
+const LEVEL = 0.6;
+/** sample(): surfaces up to this far above yHint count as the one the wheel is on (kerbs, ramps) */
+const CLIMB = 0.6;
 /** share of the analytic sag / bend slack kept on the terrain lattice (the exact check catches the rest) */
 const LATTICE_SLACK = 0;
 /** fill above the DEM tolerated next to a ribbon before the shoulder starts to fall away */
@@ -68,6 +72,7 @@ export class RoadQueries {
   private readonly gS = new Float64Array(32);
   private readonly gD = new Float64Array(32);
   private readonly gItem = new Int32Array(32);
+  private readonly gH = new Float64Array(32);
   private readonly dS0 = new Float64Array(48);
   /** tolerance on caps from ribbons other than the vertex owner (trade-off poke ↔ edge step) */
   private lat: Float32Array | null = null;
@@ -273,16 +278,36 @@ export class RoadQueries {
         gE[m] = -1; gS[m] = 0; gD[m] = 0; gI[m] = it; m++;
       }
     }
-    // 2) pick: highest surface not above the hint; near-ties go to the more important road
-    let bestH = -Infinity, bestP = -1, best = -1;
+    // 2) one continuous driving surface: take the highest surface not above the hint as the
+    //    level; every candidate within LEVEL of it is the same surface, and of those the most
+    //    important ribbon wins (car roads over paths / rail beds / junction fills; then priority;
+    //    then the ribbon whose centreline is nearest), never "whichever is a few cm higher".
+    //    The level is the highest surface at most CLIMB above the hint (what the wheel is on, or
+    //    a kerb it climbs); only if there is none, the lowest surface within reach (lim).
+    const hh = this.gH;
+    const reach = lim - 1.5 + CLIMB;
+    let top = -Infinity, lowest = Infinity;
     for (let j = 0; j < m; j++) {
       const it = gI[j];
       const h = it < nSeg ? net.heightOnSeg(it, x, z) : this.itemHeight(it, x, z);
+      hh[j] = h;
       if (h !== h || h > lim) continue;
-      const p = it < nSeg ? edges[sEdge[it]].style.prio : 0; // junction fills are drawn under every ribbon
-      if (h > bestH + 0.3 || (h > bestH - 0.3 && p > bestP)) {
+      if (h <= reach && h > top) top = h;
+      if (h < lowest) lowest = h;
+    }
+    if (top === -Infinity) top = lowest;
+    let bestH = -Infinity, bestR = -Infinity, bestD = Infinity, best = -1;
+    for (let j = 0; j < m; j++) {
+      const h = hh[j];
+      if (h !== h || h > top + 1e-9 || h < top - LEVEL) continue;
+      const it = gI[j];
+      const st = edges[it < nSeg ? sEdge[it] : this.fills.edge[it - nSeg]].style;
+      const r = (st.kind === 'road' && st.drivable ? 1000 : st.kind === 'rail' ? 0 : 100) + st.prio * 10 + (it < nSeg ? 1 : 0);
+      const dn = it < nSeg ? gD[j] / (st.hw * st.hw) : 0.5;
+      if (r > bestR || (r === bestR && dn < bestD)) {
+        bestR = r;
+        bestD = dn;
         bestH = h;
-        bestP = p;
         best = it;
       }
     }
