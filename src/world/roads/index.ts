@@ -17,6 +17,7 @@ import { buildGraphEdges } from './graphExport';
 import { HeightField } from './heightField';
 import { buildFillets, buildMeshes } from './mesh';
 import { RoadNet } from './network';
+import { stitchRoads } from './stitch';
 import { RoadQueries } from './spatial';
 
 export { disposeRoadMaterials } from './material';
@@ -70,6 +71,8 @@ export interface RoadBuildStats {
 const SIGMA_PX = 0.9;
 /** Height-field margin around the chunk (covers the tile buffer + junction / deform reach). */
 const HF_MARGIN = 75;
+/** how far beyond the tile the neighbours' roads are taken into account */
+const CONTEXT = 100;
 
 class RoadChunkImpl implements RoadChunk {
   readonly group: THREE.Group;
@@ -174,9 +177,15 @@ export function buildRoadChunk(
 ): RoadChunk {
   const t0 = performance.now();
   const b = vc.bounds;
-  const hf = new HeightField(elevation, b.minX - HF_MARGIN, b.minZ - HF_MARGIN, b.maxX + HF_MARGIN, b.maxZ + HF_MARGIN, SIGMA_PX);
+  // neighbour context: roads within CONTEXT of the border come from the tile they lie in, so both
+  // chunks at a shared border compute heights from the same input there
+  const nb = opts.neighbours?.length ? opts.neighbours : null;
+  const ctx = nb ? CONTEXT : 0;
+  const stitched = nb ? stitchRoads(vc, nb, CONTEXT) : undefined;
+  const hm = HF_MARGIN + ctx;
+  const hf = new HeightField(elevation, b.minX - hm, b.minZ - hm, b.maxX + hm, b.maxZ + hm, SIGMA_PX);
   const t1 = performance.now();
-  const net = new RoadNet(vc, elevation, hf, opts);
+  const net = new RoadNet(vc, elevation, hf, opts, stitched, ctx);
   const fil = buildFillets(net);
   const t2 = performance.now();
   const cell = opts.terrainCellSize;

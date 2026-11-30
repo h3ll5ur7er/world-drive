@@ -34,6 +34,8 @@ const LEVEL = 0.6;
 export const TUBE_H = 4.9;
 /** minimum ground above the tube roof for the lid to be put back */
 const LID_MIN_COVER = 0.6;
+/** surfaces at least this far apart are separate levels (a car fits between): below it, a car road wins over other ribbons on it */
+const SEP = 2.2;
 /** sample(): surfaces up to this far above yHint count as the one the wheel is on (kerbs, ramps) */
 const CLIMB = 0.6;
 /** share of the analytic sag / bend slack kept on the terrain lattice (the exact check catches the rest) */
@@ -297,7 +299,7 @@ export class RoadQueries {
     //    a kerb it climbs); only if there is none, the lowest surface within reach (lim).
     const hh = this.gH;
     const reach = lim - 1.5 + CLIMB;
-    let top = -Infinity, lowest = Infinity;
+    let top = -Infinity, lowest = Infinity, topCar = -Infinity, lowCar = Infinity;
     for (let j = 0; j < m; j++) {
       const it = gI[j];
       const h = it < nSeg ? net.heightOnSeg(it, x, z) : this.itemHeight(it, x, z);
@@ -305,8 +307,19 @@ export class RoadQueries {
       if (h !== h || h > lim) continue;
       if (h <= reach && h > top) top = h;
       if (h < lowest) lowest = h;
+      if (it < nSeg) {
+        const st = edges[sEdge[it]].style;
+        if (st.kind === 'road' && st.drivable) {
+          if (h <= reach && h > topCar) topCar = h;
+          if (h < lowCar) lowCar = h;
+        }
+      }
     }
     if (top === -Infinity) top = lowest;
+    // on a carriageway the car road is the surface: paths / rail / fills less than a separate
+    // level (SEP) above it do not lift the wheel off it
+    if (topCar === -Infinity) topCar = lowCar;
+    if (topCar < Infinity && top > topCar + LEVEL && top - topCar < SEP) top = topCar;
     // class of the level: car roads if any covers the point, else everything at that level
     let carLevel = false;
     for (let j = 0; j < m; j++) {
@@ -439,7 +452,8 @@ export class RoadQueries {
           // fill (embankment / river bank): let the ground fall away from the ribbon edge (shoulder)
           // instead of building an apron more than FILL_FREE above the DEM (only lowers → no poke)
           const d = this.latD[k];
-          if (d > 0.3 && raw < v - FILL_FREE) return Math.min(v, Math.max(raw + FILL_FREE, v - FILL_SLOPE * (d - 0.3)));
+          const d0 = this.latCar[k] ? this.cell * Math.SQRT2 : 0.3;
+          if (d > d0 && raw < v - FILL_FREE) return Math.min(v, Math.max(raw + FILL_FREE, v - FILL_SLOPE * (d - d0)));
           return v;
         }
       }
@@ -451,6 +465,10 @@ export class RoadQueries {
   private coreH = 0;
   private lastOwned = false;
   private lastOwnD = 0;
+  /** set by deformAt: the owner is a car road with a flat cross-section (its edge is kept flush) */
+  private lastOwnCar = false;
+  /** per lattice vertex: owned by such a car road */
+  private latCar: Uint8Array = new Uint8Array(0);
 
   /** Analytic deform; `sk` scales the sag / bend slack (1 off the known terrain lattice, 0 on it). */
   private deformAt(x: number, z: number, raw: number, sk: number, noTunnel = false): number {
@@ -555,6 +573,8 @@ export class RoadQueries {
         if (cj < h) h = cj;
       }
       this.lastOwnSeg = h < dT[own] - 1e-6 ? -1 : dKs[own];
+      const oe = this.net.edges[dE[own]];
+      this.lastOwnCar = oe.style.kind === 'road' && oe.style.drivable && oe.tilt === null;
     } else if (m > 0) {
       let sw = 0, swt = 0;
       for (let j = 0; j < m; j++) {
@@ -590,6 +610,7 @@ export class RoadQueries {
     const tl0 = performance.now();
     const u = new Float32Array(W * W).fill(NaN);
     const dd = (this.latD = new Float32Array(W * W));
+    const carF = (this.latCar = new Uint8Array(W * W));
     const os = new Int32Array(W * W).fill(-1);
     const up = new Float32Array(W * W).fill(NaN); // plane values (before relaxing)
     for (let j = 0; j < W; j++)
@@ -602,10 +623,14 @@ export class RoadQueries {
           // wide bench); the poke check below lowers it again only as far as a ribbon needs
           const rs = this.lastOwnCs, d = this.lastOwnD;
           let val = v;
-          if (d > 0 && rs > RELAX_FROM) {
+          // (only vertices beyond the reach of terrain triangles touching the ribbon edge: the
+          // terrain stays flush with the edge, the slope starts one triangle out)
+          const d0 = this.lastOwnCar ? cell * Math.SQRT2 : 0;
+          carF[j * W + i] = this.lastOwnCar ? 1 : 0;
+          if (d > d0 && rs > RELAX_FROM) {
             const raw = this.net.es.sampleRaw(vx, vz);
             if (raw === raw) {
-              const dev = (rs - RELAX_FROM) * 1.7 * (d + 0.5);
+              const dev = (rs - RELAX_FROM) * 1.7 * (d - d0 + 0.5);
               val = v + Math.max(-dev, Math.min(dev, raw - v));
             }
           }
@@ -792,6 +817,8 @@ export class RoadQueries {
     const N = Math.round(size / this.cell);
     const cell = size / N;
     const tsegs: number[] = [];
+    let hwT = 0;
+    for (const e of tunnels) hwT = Math.max(hwT, e.style.hw);
     for (const e of tunnels) for (let i = 0; i < e.n - 1; i++) tsegs.push(e.seg0 + i);
     // floor height and lateral distance of the nearest tunnel centreline point
     const tun = (x: number, z: number): [number, number] => {
@@ -825,6 +852,10 @@ export class RoadQueries {
           noT[k] = nt;
           cut[k] = nt >= fh + TUBE_H + LID_MIN_COVER ? 1 : 2;
           any = true;
+        } else if (d < hwT + cell * 1.5 && fin < fh + TUBE_H) {
+          // next to the tube but low (the open cutting / approach road at a portal): no lid cell may
+          // use it, or the lid would slope down onto the road as a ramp
+          cut[k] = 2;
         }
       }
     if (!any) return;

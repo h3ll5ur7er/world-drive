@@ -13,6 +13,7 @@ import type { Brunnel, Quality, RoadFeature, VectorChunk } from '../../core/type
 import type { ElevationSource } from '../../data/elevation';
 import { styleFor, type RoadStyle } from './classes';
 import { Grid } from './grid';
+import type { StitchedRoad } from './stitch';
 import type { HeightField } from './heightField';
 
 export type ChainType = 'bridge' | 'tunnel' | 'pier' | null;
@@ -23,6 +24,8 @@ export interface Blend {
   /** height offset applied to the branch near the node (faded out over `fade`) */
   delta: number;
   fade: number;
+  /** fade length of the master-surface weight beyond dExit */
+  wf: number;
   /** along-distance beyond which the blend has no effect */
   reach: number;
   /** global segment ids of the master road near the node */
@@ -69,6 +72,9 @@ export interface Edge {
   ramp: boolean;
   /** built from a closed one-way ring (roundabout) */
   ring: boolean;
+  /** edge end continuing this one through the node (straight pair or master pair), or -1: the round cap follows its grade */
+  c0: number;
+  c1: number;
   /** profile grade (dh/ds) at the start / end, used to continue the profile over round caps */
   g0: number;
   g1: number;
@@ -76,6 +82,17 @@ export interface Edge {
   cs: Float64Array | null;
   /** cross-section tilt per sample (steep paths / tracks follow the terrain), or null = flat */
   tilt: Float64Array | null;
+  /** an end held on a more important surface by the contact pass: that surface's rank (else -1) */
+  pin0: number;
+  pin1: number;
+  /** position-based identity (the same in every chunk that sees the edge), for deterministic tie-breaks */
+  gk1: number;
+  gk2: number;
+}
+
+/** deterministic order of two edges independent of their ids (which differ between chunks) */
+export function cmpEdge(a: Edge, b: Edge): number {
+  return a.gk1 - b.gk1 || a.gk2 - b.gk2 || a.style.prio - b.style.prio;
 }
 
 export interface NetNode {
@@ -121,6 +138,10 @@ export class RoadNet {
   nodes: NetNode[] = [];
   edges: Edge[] = [];
   fillets: Fillet[] = [];
+  /** ms of the contact + node agreement passes (part of the chains timing) */
+  msContacts = 0;
+  msContactDetect = 0;
+  nContacts = 0;
   /** build timings (ms): graph, geometry, segments+grid, chains, junctions */
   timing: number[] = [];
   /** coarse grid over segments (build-time queries) */
@@ -148,48 +169,78 @@ export class RoadNet {
   st0!: Float64Array;
   st1!: Float64Array;
 
-  constructor(vc: VectorChunk, es: ElevationSource, hf: HeightField, opts: BuildOpts) {
+  /** extent of the road data beyond the chunk bounds (neighbour context) */
+  readonly margin: number;
+
+  /**
+   * `stitched`: the chunk's roads merged with its neighbours' (see stitch.ts), with explicit cut
+   * flags at the ends; `margin` = how far that data reaches beyond the bounds.
+   */
+  constructor(vc: VectorChunk, es: ElevationSource, hf: HeightField, opts: BuildOpts, stitched?: StitchedRoad[], margin = 0) {
     this.bounds = vc.bounds;
     this.hf = hf;
     this.es = es;
+    this.margin = margin;
     const t: number[] = [performance.now()];
-    this.buildGraph(vc.roads, opts);
+    this.buildGraph(stitched ?? vc.roads, opts, !!stitched);
     // pedestrian / cycle tunnels: not built, no terrain effect, not exported
     for (const e of this.edges) if (e.chain === 'tunnel' && e.style.kind === 'path') this.hide(e);
     t.push(performance.now());
     for (const e of this.edges) this.processGeometry(e, opts);
+    for (const e of this.edges) this.posKey(e);
     t.push(performance.now());
     for (const e of this.edges) if (!e.chain) smoothProfile(e, 8);
     this.buildSegments();
     this.grid = this.segGrid();
     t.push(performance.now());
+    // (diagnostics: globalThis.__roadsSkip = 'comp,cont,agree' leaves passes out)
+    const skip = (globalThis as { __roadsSkip?: string }).__roadsSkip ?? '';
     this.chains();
-    this.companions();
-    this.contacts();
-    this.agreeNodes();
+    if (!skip.includes('comp')) this.companions();
+    const tc0 = performance.now();
+    // ribbons overlapping without a shared node become one surface, then (last, so it always holds)
+    // every node gets one height shared by all its edges
+    if (!skip.includes('cont')) this.contacts();
+    if (!skip.includes('agree')) this.agreeNodes();
+    this.msContacts = performance.now() - tc0;
     this.syncSegHeights();
     t.push(performance.now());
     this.junctions();
     this.crossSlopes();
     t.push(performance.now());
     this.timing = t.slice(1).map((v, i) => +(v - t[i]).toFixed(1));
-    // end grades (over ≥ 3 m, robust against sliver end segments) for the round caps
+    // end grades for the round caps (over ≥ 3 m, robust against sliver end segments): the cap
+    // beyond an edge end lies on the ribbon of the edge continuing straight on there (its paired
+    // partner), so it continues with the partner's grade away from the node; at a dead end with
+    // the edge's own end grade; flat elsewhere (junction ends with a blend lie on the master's
+    // surface; other junction ends are covered by the master / fills)
     const tmp = { x: 0, z: 0, h: 0, i: 0 };
+    const outGrade = (endRef: number): number => {
+      const f = this.edges[endRef >> 1];
+      if (f.n < 2 || f.len <= 0) return 0;
+      const d = Math.min(3, f.len);
+      const atEnd = (endRef & 1) === 1;
+      this.pointAt(f, atEnd ? f.len - d : d, tmp);
+      return (tmp.h - (atEnd ? f.h[f.n - 1] : f.h[0])) / d;
+    };
     for (const e of this.edges) {
       if (e.n < 2 || e.len <= 0) continue;
-      // only at true dead ends; where the road continues, the neighbour's ribbon takes over
-      const d = Math.min(3, e.len);
-      const dead = (nid: number) => !this.nodes[nid].clip && this.nodes[nid].ends.length <= 1;
-      this.pointAt(e, d, tmp);
-      e.g0 = dead(e.n0) ? (tmp.h - e.h[0]) / d : 0;
-      this.pointAt(e, e.len - d, tmp);
-      e.g1 = dead(e.n1) ? (e.h[e.n - 1] - tmp.h) / d : 0;
+      for (const end of [0, 1]) {
+        const nd = this.nodes[end ? e.n1 : e.n0];
+        let g = 0;
+        const partner = end ? e.c1 : e.c0;
+        if (nd.clip || (end ? e.b1 : e.b0)) g = 0;
+        else if (partner >= 0 && !this.edges[partner >> 1].hidden) g = outGrade(partner);
+        else if (nd.ends.length <= 1) g = -outGrade(e.id * 2 + end);
+        // g = grade along e's direction beyond the end: beyond the start that is backwards
+        if (end) e.g1 = g; else e.g0 = -g;
+      }
     }
   }
 
   // ───────────────────────────── graph ─────────────────────────────
 
-  private buildGraph(roads: RoadFeature[], opts: BuildOpts): void {
+  private buildGraph(roads: (RoadFeature | StitchedRoad)[], opts: BuildOpts, cutFlags: boolean): void {
     const b = this.bounds;
     const over = (x: number, z: number) => Math.max(b.minX - x, x - b.maxX, b.minZ - z, z - b.maxZ);
     let maxOver = 0;
@@ -252,7 +303,8 @@ export class RoadNet {
       for (let i = 0; i < m; i++) {
         const x = pts[2 * i], z = pts[2 * i + 1];
         const end = i === 0 || i === m - 1;
-        const clip = end && over(x, z) >= clipThr;
+        const first = (i === 0) !== (f.oneway < 0); // points reversed for f.oneway < 0
+        const clip = end && (cutFlags ? (first ? (f as StitchedRoad).cut0 : (f as StitchedRoad).cut1) : over(x, z) >= clipThr);
         const id = nodeAt(x, z, clip);
         keys.push(id);
         nodes[id].count += end ? 1 : 2;
@@ -368,6 +420,8 @@ export class RoadNet {
         sink: null,
         p0: -1,
         p1: -1,
+        c0: -1,
+        c1: -1,
         sub: w.f.subclass,
         ramp: w.f.ramp,
         ring: w.ring,
@@ -375,6 +429,10 @@ export class RoadNet {
         g1: 0,
         cs: null,
         tilt: null,
+        gk1: 0,
+        gk2: 0,
+        pin0: -1,
+        pin1: -1,
       });
     }
     // rebuild node ends for edges
@@ -477,6 +535,21 @@ export class RoadNet {
       const dx = x1 - x0, dz = z1 - z0;
       for (const bx of [b.minX, b.maxX]) if ((x0 - bx) * (x1 - bx) < 0) cuts.push((bx - x0) / dx, 2, bx);
       for (const bz of [b.minZ, b.maxZ]) if ((z0 - bz) * (z1 - bz) < 0) cuts.push((bz - z0) / dz, 3, bz);
+      // with neighbour context: samples at every tile border line too (so a road seen by two
+      // chunks gets the same sample positions in both)
+      if (this.margin > 0) {
+        const T = b.maxX - b.minX;
+        if (Math.abs(dx) > 1e-9)
+          for (let k = Math.ceil((Math.min(x0, x1) - b.minX) / T); b.minX + k * T < Math.max(x0, x1); k++) {
+            const bx = b.minX + k * T;
+            if (bx !== b.minX && bx !== b.maxX && (x0 - bx) * (x1 - bx) < 0) cuts.push((bx - x0) / dx, 0, bx);
+          }
+        if (Math.abs(dz) > 1e-9)
+          for (let k = Math.ceil((Math.min(z0, z1) - b.minZ) / T); b.minZ + k * T < Math.max(z0, z1); k++) {
+            const bz = b.minZ + k * T;
+            if (bz !== b.minZ && bz !== b.maxZ && (z0 - bz) * (z1 - bz) < 0) cuts.push((bz - z0) / dz, 1, bz);
+          }
+      }
       if (Math.abs(dx) > 1e-9)
         for (let k = Math.floor(Math.min(x0, x1) / G) + 1; k * G < Math.max(x0, x1); k++) cuts.push((k * G - x0) / dx, 0, k * G);
       if (Math.abs(dz) > 1e-9)
@@ -517,6 +590,28 @@ export class RoadNet {
       const x = X[i], z = Z[i];
       e.inside[i] = x >= b.minX - eps && x <= b.maxX + eps && z >= b.minZ - eps && z <= b.maxZ + eps ? 1 : 0;
     }
+  }
+
+  /** position keys: the (lexicographically first) non-clipped end node, plus the direction there */
+  private posKey(e: Edge): void {
+    if (e.n < 2) return;
+    const nd0 = this.nodes[e.n0], nd1 = this.nodes[e.n1];
+    const q = (x: number, z: number) => Math.round(x * 16) * 4e8 + Math.round(z * 16);
+    let atEnd: boolean;
+    if (!nd0.clip && !nd1.clip) atEnd = q(nd1.x, nd1.z) < q(nd0.x, nd0.z);
+    else if (!nd0.clip) atEnd = false;
+    else if (!nd1.clip) atEnd = true;
+    else {
+      // both ends clipped (a long road through the context): its sample nearest the global origin
+      let bi = 0, bd = Infinity;
+      for (let i = 0; i < e.n; i++) { const d = Math.round(e.x[i] * 16) + Math.round(e.z[i] * 16) * 1e-7; if (d < bd) { bd = d; bi = i; } }
+      e.gk1 = q(e.x[bi], e.z[bi]);
+      e.gk2 = 1e9;
+      return;
+    }
+    const i = atEnd ? e.n - 1 : 0, j = atEnd ? Math.max(0, e.n - 2) : Math.min(e.n - 1, 1);
+    e.gk1 = q(e.x[i], e.z[i]);
+    e.gk2 = Math.round(Math.atan2(e.z[j] - e.z[i], e.x[j] - e.x[i]) * 1000);
   }
 
   private buildSegments(): void {
@@ -657,7 +752,8 @@ export class RoadNet {
       const stops: Stop[] = [{ v: e.n0, s: 0 }];
       if (isAnchorNode(e.n0, e.chain)) anchorH.set(e.n0, portalH(e.n0, e.chain));
       for (let i = 1; i < e.n - 1; i++) {
-        if (!e.border[i]) continue;
+        // (with neighbour context the deck is known beyond the border: no border guess)
+        if (!e.border[i] || this.margin > 0) continue;
         // border-crossing anchor: max (bridge/pier) or min (tunnel) of the smoothed DEM over ±24 m of this edge
         const sP = e.s[i];
         let best = e.chain === 'tunnel' ? Infinity : -Infinity;
@@ -877,36 +973,50 @@ export class RoadNet {
    */
   private companions(): void {
     const edges = this.edges, grid = this.grid;
-    const order = edges.filter((e) => !e.chain && !e.hidden && e.n >= 2 && e.style.prio < 5).sort((a, b) => b.style.prio - a.style.prio || a.id - b.id);
+    const order = edges.filter((e) => !e.chain && !e.hidden && e.n >= 2 && e.style.prio < 5).sort((a, b) => b.style.prio - a.style.prio || cmpEdge(a, b));
+    const seen = new Int32Array(this.nSeg);
+    let stamp = 0;
     for (const e of order) {
       let changed = false;
       const hw = e.style.hw;
       for (let i = 0; i < e.n; i++) {
         const x = e.x[i], z = e.z[i];
-        const j0 = Math.max(0, i - 1), j1 = Math.min(e.n - 1, i + 1);
+        // direction over ≥ ±2 m of samples (robust against sliver segments)
+        let j0 = i, j1 = i;
+        while (j0 > 0 && e.s[i] - e.s[j0] < 2) j0--;
+        while (j1 < e.n - 1 && e.s[j1] - e.s[i] < 2) j1++;
         let tx = e.x[j1] - e.x[j0], tz = e.z[j1] - e.z[j0];
         const tl = Math.hypot(tx, tz) || 1;
         tx /= tl; tz /= tl;
-        let bestW = 0, bestH = 0;
+        let bestW = 0, sw = 0, swh = 0;
         const r = hw + 5 + 5.3;
+        stamp++;
         grid.forBox(x - r, z - r, x + r, z + r, (k) => {
+          // (a segment is listed in every grid cell it overlaps: count it once, or the weights would
+          // depend on the chunk's grid origin)
+          if (seen[k] === stamp) return;
+          seen[k] = stamp;
           const f = edges[this.sEdge[k]];
           if (f === e || f.chain || f.hidden || f.style.prio <= e.style.prio) return;
-          if (Math.abs(tx * this.sdx[k] + tz * this.sdz[k]) < 0.85) return;
+          const par = Math.abs(tx * this.sdx[k] + tz * this.sdz[k]);
+          if (par < 0.8) return;
           const L = this.slen[k];
-          const tp = (x - this.sx0[k]) * this.sdx[k] + (z - this.sz0[k]) * this.sdz[k];
-          if (tp < 0 || tp > L) return;
+          let tp = (x - this.sx0[k]) * this.sdx[k] + (z - this.sz0[k]) * this.sdz[k];
+          tp = tp < 0 ? 0 : tp > L ? L : tp; // (clamped: continuous across the dominant's joints)
           const px = this.sx0[k] + this.sdx[k] * tp - x, pz = this.sz0[k] + this.sdz[k] * tp - z;
           const gap = Math.sqrt(px * px + pz * pz) - hw - f.style.hw;
-          const w = fadeW(gap, 2.5, 2.5);
-          if (w > bestW) {
-            const hh = this.sh0[k] + ((this.sh1[k] - this.sh0[k]) * tp) / (L || 1);
-            if (Math.abs(hh - e.h[i]) > 0.4) return; // a road on another level, not a companion
-            bestW = w;
-            bestH = hh;
+          const hh = this.sh0[k] + ((this.sh1[k] - this.sh0[k]) * tp) / (L || 1);
+          // a road on another level is not a companion (faded, not cut off: no step where it starts)
+          const w = fadeW(gap, 2.5, 2.5) * fadeW(Math.abs(hh - e.h[i]), 0.25, 0.15) * fadeW(0.9 - par, 0, 0.1);
+          if (w > 0) {
+            // all companions count, weighted (a hand-over between two of them is continuous)
+            if (w > bestW) bestW = w;
+            sw += w;
+            swh += w * hh;
           }
         });
         if (bestW > 0) {
+          const bestH = swh / sw;
           // keep node heights shared with bridges / tunnels / other roads: fade out within 6 m of the ends
           const endW = Math.min(1, Math.min(e.s[i], e.len - e.s[i]) / 6);
           e.h[i] += (bestH - e.h[i]) * bestW * endW;
@@ -1039,7 +1149,7 @@ export class RoadNet {
       this.pointAt(c.f, c.sf, tmpP);
       const g = tmpP.h - he;
       if (Math.abs(g) < 0.04 || Math.abs(g) >= 2) continue;
-      const minor = rk(c.e) !== rk(c.f) ? (rk(c.e) < rk(c.f) ? c.e : c.f) : c.e.id < c.f.id ? c.f : c.e;
+      const minor = rk(c.e) !== rk(c.f) ? (rk(c.e) < rk(c.f) ? c.e : c.f) : this.tieLess(c.e, c.se, c.f, c.sf) ? c.f : c.e;
       const dom = minor === c.e ? c.f : c.e;
       const cr = new Map<Edge, Float64Array>(), dp = new Map<Edge, Float64Array>();
       this.adopt(minor, minor === c.e ? c.se : c.sf, dom, minor === c.e ? c.sf : c.se, isCar(minor) ? 0.08 : 0.2, arr, cr, dp);
@@ -1117,12 +1227,14 @@ export class RoadNet {
    * overlap with grade `g` — across nodes if needed.
    */
   private adopt(minor: Edge, sm: number, dom: Edge, sd: number, g: number,
-    arr: (m: Map<Edge, Float64Array>, e: Edge) => Float64Array, crest: Map<Edge, Float64Array>, dip: Map<Edge, Float64Array>): void {
+    arr: (m: Map<Edge, Float64Array>, e: Edge) => Float64Array, crest: Map<Edge, Float64Array>, dip: Map<Edge, Float64Array>): [number, number] {
     // dom segments near the crossing
     const segs: number[] = [];
+    // following itself (hairpin): only dom's stretch nearer to sd than to sm
+    const win = minor === dom ? Math.min(40, Math.abs(sm - sd) / 2) : 40;
     for (let i = 0; i < dom.n - 1; i++) {
       const k = dom.seg0 + i;
-      if (this.ss0[k] + this.slen[k] >= sd - 40 && this.ss0[k] <= sd + 40) segs.push(k);
+      if (this.ss0[k] + this.slen[k] >= sd - win && this.ss0[k] <= sd + win) segs.push(k);
     }
     const mseg = Int32Array.from(segs);
     const lim = dom.style.hw + minor.style.hw + 0.3;
@@ -1166,10 +1278,13 @@ export class RoadNet {
       }
       // continue past the edge end along the graph
       const dEnd = dir > 0 ? minor.len - minor.s[from] : minor.s[from];
-      if (dEnd < R) this.rampFrom([[dir > 0 ? minor.n1 : minor.n0, dEnd]], Math.abs(dv), R, (f) => f === minor || f === dom, arr, dv > 0 ? crest : dip);
+      // (never into a more important edge: a minor road does not bend the roads it joins)
+      const rm = this.surfRank(minor);
+      if (dEnd < R) this.rampFrom([[dir > 0 ? minor.n1 : minor.n0, dEnd]], Math.abs(dv), R, (f) => f === minor || f === dom || this.surfRank(f) > rm, arr, dv > 0 ? crest : dip);
     };
     ramp(delta[i0], i0, -1);
     ramp(delta[i1], i1, +1);
+    return [i0, i1];
   }
 
   /** Accumulate a dip of `depth` over [s0−wp, s0+wp] of edge L, ramping to 0 over graph distance R (max over dips). */
@@ -1236,10 +1351,32 @@ export class RoadNet {
     }
   }
 
+  /**
+   * Deterministic tie-break between two equally important edges at a place where both are known
+   * (a contact / crossing / node), from local geometry only (edge ids and extents differ between
+   * chunks): style, width, then the direction (mod π) of each at the given arc lengths.
+   */
+  private tieLess(a: Edge, sa: number, b: Edge, sb: number): boolean {
+    if (a.style.key !== b.style.key) return a.style.key < b.style.key;
+    const ang = (e: Edge, s: number) => {
+      const p = { x: 0, z: 0, h: 0, i: 0 };
+      this.pointAt(e, s + 1, p);
+      const x1 = p.x, z1 = p.z;
+      this.pointAt(e, s - 1, p);
+      let a = Math.atan2(z1 - p.z, x1 - p.x);
+      if (a < 0) a += Math.PI;
+      if (a >= Math.PI - 1e-9) a -= Math.PI;
+      return Math.round(a * 1e4);
+    };
+    const qa = ang(a, sa), qb = ang(b, sb);
+    if (qa !== qb) return qa < qb;
+    return cmpEdge(a, b) < 0;
+  }
+
   /** importance for surface ownership: bridges / tunnels / piers, then car roads, paths, rail; then priority */
   private surfRank(e: Edge): number {
     const car = e.style.kind === 'road' && e.style.drivable;
-    return (e.chain ? 1000 : 0) + (car ? 100 : e.style.kind === 'rail' ? 0 : 50) + e.style.prio;
+    return (e.chain === 'bridge' || e.chain === 'tunnel' ? 1000 : 0) + (car ? 100 : e.style.kind === 'rail' ? 0 : 50) + e.style.prio;
   }
 
   /**
@@ -1253,39 +1390,59 @@ export class RoadNet {
   private contacts(): void {
     const SEP_MIN = 2.2;
     const edges = this.edges, grid = this.grid;
-    type C = { a: Edge; b: Edge; sa: number; sb: number; g: number };
+    type C = { a: Edge; b: Edge; sa: number; sb: number; g: number; pk: number };
     const best = new Map<number, C>();
     const ne = edges.length;
+    const tcd = performance.now();
+    const ginv = 1 / grid.cell, gst = grid.start, git = grid.items;
+    const { sEdge, slen, ss0, sx0, sz0, sx1, sz1, sdx, sdz, sh0, sh1 } = this;
     for (const e of edges) {
-      if (e.hidden || e.n < 2 || e.chain === 'pier') continue;
+      if (e.hidden || e.n < 2) continue;
       const hw = e.style.hw;
       for (let i = 0; i < e.n; i++) {
         const x = e.x[i], z = e.z[i];
-        const r = hw + 8;
-        grid.forBox(x - r, z - r, x + r, z + r, (k) => {
-          const f = edges[this.sEdge[k]];
-          if (f === e || f.hidden || f.chain === 'pier') return;
-          const lim = hw + f.style.hw;
-          const L = this.slen[k];
-          let t = L > 0 ? ((x - this.sx0[k]) * this.sdx[k] + (z - this.sz0[k]) * this.sdz[k]) / L : 0;
-          t = t < 0 ? 0 : t > 1 ? 1 : t;
-          const px = this.sx0[k] + (this.sx1[k] - this.sx0[k]) * t - x, pz = this.sz0[k] + (this.sz1[k] - this.sz0[k]) * t - z;
-          if (px * px + pz * pz > lim * lim) return;
-          const g = Math.abs(this.sh0[k] + (this.sh1[k] - this.sh0[k]) * t - e.h[i]);
-          if (g < 0.03 || g >= SEP_MIN) return;
-          // one contact per (pair, 40 m stretch of the lower-id edge), the worst one
-          const lo = e.id < f.id ? e : f;
-          const sLo = lo === e ? e.s[i] : this.ss0[k] + t * L;
-          const key = (Math.min(e.id, f.id) * ne + Math.max(e.id, f.id)) * 4096 + Math.floor(sLo / 40);
-          const c = best.get(key);
-          if (!c || g > c.g) best.set(key, { a: e, b: f, sa: e.s[i], sb: this.ss0[k] + t * L, g });
-        });
+        // (the grid boxes already carry each segment's own half width)
+        const r = hw + 0.01;
+        const cx0 = Math.max(0, Math.floor((x - r - grid.minX) * ginv)), cz0 = Math.max(0, Math.floor((z - r - grid.minZ) * ginv));
+        const cx1 = Math.min(grid.nx - 1, Math.floor((x + r - grid.minX) * ginv)), cz1 = Math.min(grid.nz - 1, Math.floor((z + r - grid.minZ) * ginv));
+        const si = e.s[i], hi = e.h[i];
+        for (let cz = cz0; cz <= cz1; cz++)
+          for (let cx = cx0; cx <= cx1; cx++) {
+            const c = cz * grid.nx + cx;
+            for (let q = gst[c], q1 = gst[c + 1]; q < q1; q++) {
+              const k = git[q];
+              const fid = sEdge[k];
+              const L = slen[k];
+              // own nearby segments (the common case): skip before any projection
+              if (fid === e.id && Math.max(Math.abs(ss0[k] - si), Math.abs(ss0[k] + L - si)) < 6 * hw + 4) continue;
+              const f = edges[fid];
+              if (f.hidden) continue;
+              const lim = hw + f.style.hw;
+              let t = L > 0 ? ((x - sx0[k]) * sdx[k] + (z - sz0[k]) * sdz[k]) / L : 0;
+              t = t < 0 ? 0 : t > 1 ? 1 : t;
+              const px = sx0[k] + (sx1[k] - sx0[k]) * t - x, pz = sz0[k] + (sz1[k] - sz0[k]) * t - z;
+              if (px * px + pz * pz > lim * lim) continue;
+              // the same edge folding back onto itself (hairpins): only stretches far apart along it
+              if (f === e && Math.abs(ss0[k] + t * L - si) < 3 * lim + 4) continue;
+              const g = Math.abs(sh0[k] + (sh1[k] - sh0[k]) * t - hi);
+              // (a hairpin overlapping itself only when its two stretches are clearly apart: sample() blends
+              // nearby levels continuously, and pulling one stretch onto the other near the tip kinks it)
+              if (g < (f === e ? 0.4 : 0.03) || g >= SEP_MIN) continue;
+              // one contact per (pair, 40 m cell of the plane), the worst one (ties: by position)
+              const key = (Math.min(e.id, fid) * ne + Math.max(e.id, fid)) * 1e6 + (Math.floor(x / 40) & 1023) * 1024 + (Math.floor(z / 40) & 1023);
+              const cc = best.get(key);
+              const pk = Math.round(x * 16) * 4e8 + Math.round(z * 16);
+              if (!cc || g > cc.g + 1e-9 || (Math.abs(g - cc.g) <= 1e-9 && pk < cc.pk)) best.set(key, { a: e, b: f, sa: si, sb: ss0[k] + t * L, g, pk });
+            }
+          }
       }
     }
+    this.msContactDetect = performance.now() - tcd;
     if (!best.size) return;
     const list = [...best.values()];
+    this.nContacts = list.length;
     const rk = (e: Edge) => this.surfRank(e);
-    list.sort((p, q) => Math.max(rk(q.a), rk(q.b)) - Math.max(rk(p.a), rk(p.b)) || Math.min(rk(q.a), rk(q.b)) - Math.min(rk(p.a), rk(p.b)) || q.g - p.g || p.a.id - q.a.id);
+    list.sort((p, q) => Math.max(rk(q.a), rk(q.b)) - Math.max(rk(p.a), rk(p.b)) || Math.min(rk(q.a), rk(q.b)) - Math.min(rk(p.a), rk(p.b)) || q.g - p.g || p.pk - q.pk);
     const arr = (m: Map<Edge, Float64Array>, e: Edge) => {
       let a = m.get(e);
       if (!a) m.set(e, (a = new Float64Array(e.n)));
@@ -1293,21 +1450,70 @@ export class RoadNet {
     };
     const tmp = { x: 0, z: 0, h: 0, i: 0 };
     const isCar = (e: Edge) => e.style.kind === 'road' && e.style.drivable;
+    const locks = new Map<Edge, { r: number; w: Float64Array }[]>();
+    /** rank of the most important surface holding edge e at arc length s (lock weight > 0.5), or -1 */
+    const heldBy = (e: Edge, s: number): number => {
+      const ls = locks.get(e);
+      if (!ls) return -1;
+      this.pointAt(e, s, tmp);
+      const i = tmp.i, j = Math.min(e.n - 1, i + 1);
+      let r = -1;
+      for (const l of ls) if (Math.max(l.w[i], l.w[j]) > 0.5 && l.r > r) r = l.r;
+      return r;
+    };
     for (const c of list) {
-      const minor = rk(c.a) !== rk(c.b) ? (rk(c.a) < rk(c.b) ? c.a : c.b) : c.a.id < c.b.id ? c.b : c.a;
-      const dom = minor === c.a ? c.b : c.a;
+      let minor = rk(c.a) !== rk(c.b) ? (rk(c.a) < rk(c.b) ? c.a : c.b) : this.tieLess(c.a, c.sa, c.b, c.sb) ? c.b : c.a;
+      let dom = minor === c.a ? c.b : c.a;
+      let sm = minor === c.a ? c.sa : c.sb, sd = minor === c.a ? c.sb : c.sa;
+      // the minor already held there on a more important surface (e.g. a deck end): the other one
+      // follows it instead (unless that one is held just as firmly)
+      if (c.a !== c.b) {
+        const hm0 = heldBy(minor, sm), hd0 = heldBy(dom, sd);
+        if (hm0 > rk(dom) && hd0 < Math.max(hm0, rk(minor)) && dom.chain !== 'bridge') {
+          const t = minor; minor = dom; dom = t;
+          const u = sm; sm = sd; sd = u;
+        }
+      }
+      if (c.a === c.b) { minor = c.a; sm = Math.max(c.sa, c.sb); sd = Math.min(c.sa, c.sb); } // self: the later stretch follows
       if (minor.chain === 'bridge' && dom.chain !== 'bridge') continue; // decks are never pulled down
-      const sm = minor === c.a ? c.sa : c.sb, sd = minor === c.a ? c.sb : c.sa;
       this.pointAt(minor, sm, tmp);
       const hm = tmp.h;
       this.pointAt(dom, sd, tmp);
       const g = Math.abs(tmp.h - hm);
       if (g < 0.03 || g >= SEP_MIN) continue;
       const cr = new Map<Edge, Float64Array>(), dp = new Map<Edge, Float64Array>();
-      this.adopt(minor, sm, dom, sd, isCar(minor) ? 0.08 : 0.2, arr, cr, dp);
-      for (const [e, o] of cr) { for (let i = 0; i < e.n; i++) e.h[i] += o[i]; this.syncEdge(e); }
-      for (const [e, o] of dp) { for (let i = 0; i < e.n; i++) e.h[i] -= o[i]; this.syncEdge(e); }
+      const [i0, i1] = this.adopt(minor, sm, dom, sd, isCar(minor) ? 0.08 : 0.2, arr, cr, dp);
+      // an earlier (more important) adoption is not undone by a later one: its stretch is locked
+      // (weight 1, fading out over 10 m), later offsets are scaled by 1 − lock there
+      // (a lock only holds against a less important dom than the one that set it)
+      const rd = rk(dom);
+      const keepW = (e: Edge, i: number) => {
+        const ls = locks.get(e);
+        if (!ls) return 1;
+        let w = 0;
+        for (const l of ls) if (l.r > rd && l.w[i] > w) w = l.w[i];
+        return 1 - w;
+      };
+      for (const [e, o] of cr) { for (let i = 0; i < e.n; i++) e.h[i] += o[i] * keepW(e, i); this.syncEdge(e); }
+      for (const [e, o] of dp) { for (let i = 0; i < e.n; i++) e.h[i] -= o[i] * keepW(e, i); this.syncEdge(e); }
+      if (i1 >= i0) {
+        let ls = locks.get(minor);
+        if (!ls) locks.set(minor, (ls = []));
+        let l = ls.find((q) => q.r === rd);
+        if (!l) ls.push((l = { r: rd, w: new Float64Array(minor.n) }));
+        const a = minor.s[i0], b = minor.s[i1];
+        for (let i = 0; i < minor.n; i++) {
+          const d = Math.max(0, a - minor.s[i], minor.s[i] - b);
+          const w = Math.max(0, 1 - d / 10);
+          if (w > l.w[i]) l.w[i] = w;
+        }
+      }
     }
+    for (const [e, ls] of locks)
+      for (const l of ls) {
+        if (l.w[0] > 0.5) e.pin0 = Math.max(e.pin0, l.r);
+        if (l.w[e.n - 1] > 0.5) e.pin1 = Math.max(e.pin1, l.r);
+      }
   }
 
   /**
@@ -1324,12 +1530,15 @@ export class RoadNet {
       const nd = nodes[nid];
       if (nd.clip) continue;
       let bestR = -Infinity, h = NaN, cnt = 0;
+      let bestE: Edge | null = null, bestS = 0;
       for (const r of nd.ends) {
         const e = edges[r >> 1];
         if (e.hidden || e.n < 2) continue;
         cnt++;
-        const rr = this.surfRank(e) * 1000 + e.style.hw - (r >> 1) * 1e-6;
-        if (rr > bestR) { bestR = rr; h = r & 1 ? e.h[e.n - 1] : e.h[0]; }
+        // an end the contact pass put onto a more important surface carries that surface's rank
+        const rr = Math.max(this.surfRank(e), r & 1 ? e.pin1 : e.pin0) * 1000 + e.style.hw;
+        const se = r & 1 ? e.len - 1 : 1;
+        if (rr > bestR + 1e-9 || (Math.abs(rr - bestR) <= 1e-9 && this.tieLess(e, se, bestE!, bestS))) { bestR = rr; bestE = e; bestS = se; h = r & 1 ? e.h[e.n - 1] : e.h[0]; }
       }
       if (cnt >= 2) H[nid] = h;
     }
@@ -1339,8 +1548,9 @@ export class RoadNet {
       const d1 = H[e.n1] === H[e.n1] ? H[e.n1] - e.h[e.n - 1] : 0;
       if (Math.abs(d0) < 1e-9 && Math.abs(d1) < 1e-9) continue;
       const g = e.style.kind === 'road' && e.style.drivable ? 0.08 : 0.2;
-      const R0 = Math.min(e.len, Math.max(12, (1.5 * Math.abs(d0)) / g));
-      const R1 = Math.min(e.len, Math.max(12, (1.5 * Math.abs(d1)) / g));
+      // (not clipped to the length at a clipped far end: the edge goes on beyond the known data)
+      const R0 = Math.min(nodes[e.n1].clip ? Infinity : e.len, Math.max(12, (1.5 * Math.abs(d0)) / g));
+      const R1 = Math.min(nodes[e.n0].clip ? Infinity : e.len, Math.max(12, (1.5 * Math.abs(d1)) / g));
       for (let i = 0; i < e.n; i++) {
         const s = e.s[i];
         let c = 0;
@@ -1370,7 +1580,7 @@ export class RoadNet {
 
   private segGrid(): Grid {
     const b = this.bounds;
-    const M = 60;
+    const M = 60 + this.margin;
     const g = new Grid(b.minX - M, b.minZ - M, b.maxX + M, b.maxZ + M, 16);
     const n = this.nSeg;
     const boxes = new Float64Array(n * 4);
@@ -1393,6 +1603,14 @@ export class RoadNet {
     }
   }
 
+  /** Two edge ends carrying on through a node (caps follow each other's grade). */
+  private capPair(a: number, b: number): void {
+    const ea = this.edges[a >> 1], eb = this.edges[b >> 1];
+    if (ea === eb) return;
+    if (a & 1) ea.c1 = b; else ea.c0 = b;
+    if (b & 1) eb.c1 = a; else eb.c0 = a;
+  }
+
   /** Mark two edge ends as continuing each other straight through a node. */
   private pair(a: number, b: number): void {
     const ea = this.edges[a >> 1], eb = this.edges[b >> 1];
@@ -1410,13 +1628,53 @@ export class RoadNet {
     let dExit = (hwM + e.style.hw * cosp) / sinp + 0.5;
     dExit = Math.min(dExit, 12, e.len * 0.8);
     const tmp = { x: 0, z: 0, h: 0, i: 0 };
+    // not beyond where the branch centreline actually leaves the master's ribbon (the angle at the
+    // node can be much shallower than further out)
+    for (let d = 0.5; d < dExit; d += 0.5) {
+      this.pointAt(e, atEnd ? e.len - d : d, tmp);
+      let near = Infinity;
+      for (let q = 0; q < mseg.length; q++) {
+        const k = mseg[q];
+        near = Math.min(near, distSeg(tmp.x, tmp.z, this.sx0[k], this.sz0[k], this.sx1[k], this.sz1[k]));
+      }
+      if (near > hwM + 0.3) { dExit = Math.min(dExit, d + 0.5); break; }
+    }
     this.pointAt(e, atEnd ? e.len - dExit : dExit, tmp);
     const hm = this.masterH(mseg, tmp.x, tmp.z);
     const delta = hm === hm ? hm - tmp.h : 0;
     const fade = Math.min(14, Math.max(6, Math.abs(delta) * 30));
-    const bl: Blend = { dExit, delta, fade, reach: dExit + Math.max(fade, 4), master: mseg };
+    const bl: Blend = { dExit, delta, fade, wf: 4, reach: dExit + Math.max(fade, 4), master: mseg };
     if (atEnd) { e.b1 = bl; e.trim1 = Math.max(e.trim1, dExit + 0.3); }
     else { e.b0 = bl; e.trim0 = Math.max(e.trim0, dExit + 0.3); }
+  }
+
+  /**
+   * A junction blend must have faded out completely before the other end of its edge (whose height
+   * is shared with the edges there): on short edges the blend zones are shrunk to fit, both ends'
+   * zones sharing the length (the master-surface part ≤ 70 % of it, the rest for the fades).
+   */
+  private fitBlends(): void {
+    for (const e of this.edges) {
+      const b0 = e.b0, b1 = e.b1;
+      if (!b0 && !b1) continue;
+      const L = e.len;
+      let x0 = b0 ? b0.dExit : 0, x1 = b1 ? b1.dExit : 0;
+      if (x0 + x1 > 0.7 * L) {
+        const k = (0.7 * L) / (x0 + x1);
+        x0 *= k; x1 *= k;
+      }
+      const free = L - x0 - x1;
+      // the free length is shared by need: the larger height offset gets the longer fade
+      const n0 = b0 ? Math.abs(b0.delta) + 0.1 : 0, n1 = b1 ? Math.abs(b1.delta) + 0.1 : 0;
+      for (const [b, x, need] of [[b0, x0, n0], [b1, x1, n1]] as const) {
+        if (!b) continue;
+        const share = (free * need) / (n0 + n1);
+        if (x < b.dExit) b.dExit = x;
+        b.fade = Math.min(b.fade, share);
+        b.wf = Math.min(4, share);
+        b.reach = b.dExit + Math.max(b.fade, b.wf);
+      }
+    }
   }
 
   private junctions(): void {
@@ -1481,6 +1739,7 @@ export class RoadNet {
         const dot = br[0].dx * br[1].dx + br[0].dz * br[1].dz;
         if (dot < -0.85) {
           this.pair(br[0].end, br[1].end);
+          this.capPair(br[0].end, br[1].end);
           continue; // straight continuation: no blend needed
         }
       }
@@ -1502,6 +1761,7 @@ export class RoadNet {
       let mdx: number, mdz: number;
       if (pa >= 0) {
         master.push(cand[pa], cand[pb]);
+        this.capPair(cand[pa].end, cand[pb].end);
         if (bestS > 0.85 + 1e-9 || cand[pa].dx * cand[pb].dx + cand[pa].dz * cand[pb].dz < -0.85) this.pair(cand[pa].end, cand[pb].end);
         mdx = cand[pa].dx - cand[pb].dx;
         mdz = cand[pa].dz - cand[pb].dz;
@@ -1523,6 +1783,7 @@ export class RoadNet {
       const mseg = Int32Array.from(segs);
       for (const b of br) if (!master.includes(b) && !edges[b.end >> 1].chain) this.addBlend(b, mseg, mdx, mdz, hwM);
     }
+    this.fitBlends();
     this.markSinks(grid);
   }
 
@@ -1558,8 +1819,8 @@ export class RoadNet {
   }
 
   /** Height of the master road surface (flat cross-section, no blends) at (x,z). NaN if none. */
-  masterH(mseg: Int32Array, x: number, z: number): number {
-    let best = Infinity, h = NaN;
+  masterH(mseg: Int32Array, x: number, z: number, depth = 0): number {
+    let best = Infinity, h = NaN, bk = -1, bpx = 0, bpz = 0;
     for (let q = 0; q < mseg.length; q++) {
       const k = mseg[q];
       const L = this.slen[k];
@@ -1570,7 +1831,14 @@ export class RoadNet {
       if (d < best) {
         best = d;
         h = this.sh0[k] + (this.sh1[k] - this.sh0[k]) * t;
+        bk = k; bpx = px; bpz = pz;
       }
+    }
+    // the master's own surface there, incl. its junction blends (a branch onto a branch must meet
+    // the surface that is actually built there, not the master's raw profile)
+    if (bk >= 0 && depth < 3) {
+      const e = this.edges[this.sEdge[bk]];
+      if (e.b0 !== null || e.b1 !== null) return this.heightOnSeg(bk, bpx, bpz, depth + 1);
     }
     return h;
   }
@@ -1579,7 +1847,7 @@ export class RoadNet {
    * Road surface height of segment `k`'s road at (x,z) — flat cross-section
    * through the centreline, with junction blends. Valid for points near the segment.
    */
-  heightOnSeg(k: number, x: number, z: number): number {
+  heightOnSeg(k: number, x: number, z: number, depth = 0): number {
     const L = this.slen[k];
     const e = this.edges[this.sEdge[k]];
     // position along the segment between the two row (mitre) lines: continuous across joints
@@ -1601,19 +1869,19 @@ export class RoadNet {
     let w0 = 0, w1 = 0;
     if (b0 !== null && s < b0.reach) {
       h += b0.delta * fadeW(s, b0.dExit, b0.fade);
-      w0 = fadeW(s, b0.dExit, 4);
+      w0 = fadeW(s, b0.dExit, b0.wf);
     }
     if (b1 !== null && e.len - s < b1.reach) {
       const d = e.len - s;
       h += b1.delta * fadeW(d, b1.dExit, b1.fade);
-      w1 = fadeW(d, b1.dExit, 4);
+      w1 = fadeW(d, b1.dExit, b1.wf);
     }
     if (w0 > 0) {
-      const hm = this.masterH(b0!.master, x, z);
+      const hm = this.masterH(b0!.master, x, z, depth);
       if (hm === hm) h += (hm - h) * w0;
     }
     if (w1 > 0) {
-      const hm = this.masterH(b1!.master, x, z);
+      const hm = this.masterH(b1!.master, x, z, depth);
       if (hm === hm) h += (hm - h) * w1;
     }
     return h;

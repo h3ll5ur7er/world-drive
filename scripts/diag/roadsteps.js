@@ -5,7 +5,7 @@
 (() => {
   const g = window.__game, s = g.session, w = s.world, G = w.graph;
   const hit = { height: 0, nx: 0, ny: 1, nz: 0, surface: 0, onRoad: false };
-  const P = { x: 0, y: 0, z: 0, tx: 0, tz: 0 };
+  const P = { x: 0, y: 0, z: 0, tx: 0, tz: 0 }, Q0 = { ...P }, Q1 = { ...P };
   let km = 0; const steps = []; const low = []; let offRoad = 0, n = 0, rawSteps = 0;
   for (const e of G.edges.values()) {
     if (e.kind !== 'road' || e.rank < 2) continue;
@@ -13,7 +13,12 @@
     for (const lat of [-1.2, 1.2]) {
       let prev = NaN, prevDh = NaN;
       for (let d = 0; d <= e.length; d += 0.25) {
-        G.pointAt(e, d, lat, P);
+        // wheel track: lateral offset along the chord tangent over ±1.5 m (a car's heading turns
+        // continuously; the per-segment normal would make the track jump sideways at vertices)
+        G.pointAt(e, Math.min(e.length, d + 1.5), 0, Q1);
+        G.pointAt(e, Math.max(0, d - 1.5), 0, Q0);
+        G.pointAt(e, d, 0, P);
+        { let tx = Q1.x - Q0.x, tz = Q1.z - Q0.z; const l = Math.hypot(tx, tz) || 1; tx /= l; tz /= l; P.x -= tz * lat; P.z += tx * lat; }
         const hint = prev === prev ? prev + 0.4 : P.y + 0.4;
         if (!w.sample(P.x, P.z, hit, hint)) { prev = NaN; prevDh = NaN; continue; }
         n++;
@@ -36,8 +41,37 @@
       }
     }
   }
+  // Ribbon edge ↔ ground beside it: every 2 m along each car road, walk outward across the left and
+  // right ribbon edge (hw − 0.4 … hw + 0.6, 0.1 m steps, yHint = previous contact + 0.2 like the
+  // vehicle) and record the largest height change between neighbouring points where the surface
+  // switches from the road to something else (terrain, another ribbon, a lid): a kerb / drop the
+  // wheel would hit when it leaves the road sideways.
+  const edgeSteps = [];
+  let edgePts = 0;
+  for (const e of G.edges.values()) {
+    if (e.kind !== 'road' || e.rank < 2) continue;
+    const hw = e.halfWidth;
+    for (let d = 1; d < e.length - 1; d += 2) {
+      G.pointAt(e, Math.min(e.length, d + 1.5), 0, Q1);
+      G.pointAt(e, Math.max(0, d - 1.5), 0, Q0);
+      G.pointAt(e, d, 0, P);
+      let tx = Q1.x - Q0.x, tz = Q1.z - Q0.z; const l = Math.hypot(tx, tz) || 1; tx /= l; tz /= l;
+      for (const sd of [-1, 1]) {
+        let prev = NaN, prevOn = true, worst = 0;
+        for (let o = hw - 0.4; o <= hw + 0.61; o += 0.1) {
+          const x = P.x - tz * o * sd, z = P.z + tx * o * sd;
+          w.sample(x, z, hit, prev === prev ? prev + 0.2 : P.y + 0.2);
+          const h = hit.height;
+          if (prev === prev && prevOn !== hit.onRoad && Math.abs(h - prev) > Math.abs(worst)) worst = h - prev;
+          prev = h; prevOn = hit.onRoad;
+        }
+        edgePts++;
+        if (Math.abs(worst) > 0.12) edgeSteps.push({ dh: +worst.toFixed(2), x: Math.round(P.x), z: Math.round(P.z), br: e.brunnel, cls: e.cls, name: e.name, d: Math.round(d), len: Math.round(e.length) });
+      }
+    }
+  }
   const bucket = (arr, key) => { const m = {}; for (const o of arr) { const k = key(o); m[k] = (m[k] || 0) + 1; } return m; };
   const cluster = (arr, val) => { const m = new Map(); for (const o of arr) { const k = `${Math.round(o.x / 15) * 15},${Math.round(o.z / 15) * 15}`; const c = m.get(k) || { n: 0, max: 0, o }; c.n++; if (Math.abs(val(o)) > Math.abs(c.max)) { c.max = val(o); c.o = o; } m.set(k, c); } return [...m.entries()].sort((a, b) => Math.abs(b[1].max) - Math.abs(a[1].max)).slice(0, 18).map(([k, c]) => `${k} n=${c.n} max=${c.max} ${c.o.cls}/${c.o.br} "${c.o.name}" d=${c.o.d ?? ''}/${c.o.len ?? ''}`); };
   const lowA = low.filter((o) => o.gap < 2.2), lowB = low.filter((o) => o.gap >= 2.2);
-  return { roadKm: +km.toFixed(1), samples: n, offRoadFrac: +(offRoad / n).toFixed(4), rawStepsOver6cm: rawSteps, steps: steps.length, stepsAtEdgeEnds: steps.filter((o) => o.end).length, lowUnder2_2: lowA.length, low2_2to4_1: lowB.length, lowUnder2_2Clusters: cluster(lowA, (o) => o.gap), stepsBySize: bucket(steps, (o) => Math.abs(o.dh) > 1 ? '>1m' : Math.abs(o.dh) > 0.3 ? '0.3-1m' : Math.abs(o.dh) > 0.12 ? '12-30cm' : '6-12cm'), stepsByBrunnel: bucket(steps, (o) => o.br), stepClusters: cluster(steps, (o) => o.dh), lowClearance: low.length, lowByBrunnel: bucket(low, (o) => o.br), lowClusters: cluster(low, (o) => o.gap) };
+  return { roadKm: +km.toFixed(1), samples: n, offRoadFrac: +(offRoad / n).toFixed(4), rawStepsOver6cm: rawSteps, steps: steps.length, stepsAtEdgeEnds: steps.filter((o) => o.end).length, lowUnder2_2: lowA.length, low2_2to4_1: lowB.length, lowUnder2_2Clusters: cluster(lowA, (o) => o.gap), stepsBySize: bucket(steps, (o) => Math.abs(o.dh) > 1 ? '>1m' : Math.abs(o.dh) > 0.3 ? '0.3-1m' : Math.abs(o.dh) > 0.12 ? '12-30cm' : '6-12cm'), stepsByBrunnel: bucket(steps, (o) => o.br), stepClusters: cluster(steps, (o) => o.dh), lowClearance: low.length, lowByBrunnel: bucket(low, (o) => o.br), lowClusters: cluster(low, (o) => o.gap), edgePoints: edgePts, edgeStepsOver12cm: edgeSteps.length, edgeStepsBySize: bucket(edgeSteps, (o) => Math.abs(o.dh) > 1 ? '>1m' : Math.abs(o.dh) > 0.3 ? '0.3-1m' : '12-30cm'), edgeStepsByBrunnel: bucket(edgeSteps, (o) => o.br), edgeStepsUp: edgeSteps.filter((o) => o.dh > 0).length, edgeStepClusters: cluster(edgeSteps, (o) => o.dh) };
 })()
