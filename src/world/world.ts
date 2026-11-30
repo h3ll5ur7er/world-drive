@@ -422,7 +422,11 @@ export class World implements GroundSampler {
       chunk.scenery = scenery;
       group.add(scenery.group);
       await nextFrame();
-      chunk.collider = this.buildCollider(scenery.prisms, scenery.cylinders);
+      // buildings + tree trunks + whatever the roads want solid (bridge parapets, tunnel walls)
+      chunk.collider = this.buildCollider(
+        roads.barriers ? scenery.prisms.concat(roads.barriers) : scenery.prisms,
+        scenery.cylinders,
+      );
     } catch (err) {
       console.error(`[world] chunk ${tx}/${ty} failed`, err);
       this.failedAt.set(key, performance.now());

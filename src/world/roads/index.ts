@@ -48,6 +48,11 @@ export interface RoadChunk {
    * the terrain would have without the tunnel cut); drawn by the terrain module. Optional until implemented.
    */
   readonly tunnelLids?: THREE.BufferGeometry | null;
+  /**
+   * Solid obstacles along the roads for the physics world: bridge parapets / railings, tunnel walls, portal
+   * faces — as thin extruded prisms (outline ring + bottom/top height). Optional until implemented.
+   */
+  readonly barriers?: import('../../core/types').PrismCollider[];
   /** Centrelines of this chunk for the routable world graph (see world/graph.ts). Optional until implemented. */
   graphEdges?(): import('../graph').EdgeInput[];
   dispose(): void;
