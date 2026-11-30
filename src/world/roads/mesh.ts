@@ -393,7 +393,7 @@ export function buildMeshes(
   /** solid concrete parapet on one side (visible + prism), only where free */
   function parapet(e: Edge, rows: Row[], side: number, th: number) {
     const hw = e.style.hw, pw = 0.3, ph = 0.95, sd = side;
-    for (const run of freeRuns(e, rows, side, [hw + 0.05, hw + pw, hw + pw + 0.3])) {
+    for (const run of freeRuns(e, rows, side, [hw + 0.05, hw + 0.2])) {
       loft(st, run, [
         [sd * hw, 0, sd * hw, ph, -sd, 0],
         [sd * hw, ph, sd * (hw + pw), ph, 0, 1],
@@ -698,7 +698,7 @@ export function buildMeshes(
         [hw, -t2, hw, 0, 1, 0],
       ], railingCol);
       for (const sd of [-1, 1]) {
-        for (const run of freeRuns(e, rows, sd, [hw + 0.05, hw + 0.3])) {
+        for (const run of freeRuns(e, rows, sd, [hw + 0.05, hw + 0.2])) {
           loft(st, run, [
             [sd * (hw - 0.03), 1.05, sd * (hw + 0.03), 1.05, 0, 1],
             [sd * (hw + 0.03), 1.05, sd * (hw + 0.03), 0.97, sd, 0],
@@ -950,6 +950,11 @@ export function buildMeshes(
       const rr: (Row & { g: number })[] = [];
       const flush = () => {
         if (rr.length < 2) { rr.length = 0; return; }
+        for (const fr of freeRuns(edges[run.edge], rr, 1, [0.3, 0.5])) railRun(fr as (Row & { g: number })[]);
+        rr.length = 0;
+      };
+      const railRun = (rr: (Row & { g: number })[]) => {
+        for (const r of rr) if (r.g === undefined) r.g = r.h - 0.3;
         rowPrisms(rr, 0.3, 0.5, -1.0, 0.8);
         // beam: front + back faces and a top lip
         loft(st, rr, [[0.36, 0.5, 0.36, 0.75, -1, 0], [0.36, 0.75, 0.42, 0.75, 0, 1], [0.42, 0.75, 0.42, 0.5, 1, 0], [0.42, 0.5, 0.36, 0.5, 0, -1]], gc);
@@ -962,7 +967,6 @@ export function buildMeshes(
             box(st, r.x + r.lx * 0.46, r.z + r.lz * 0.46, r.lx, r.lz, 0.1, 0.1, r.g - 0.3, r.h + 0.7, gc);
           }
         }
-        rr.length = 0;
       };
       // (one point beyond the core on either side: the neighbour chunk continues the rail, no gap)
       const inK = (k: number) => k >= 0 && k < m && inB(P[k * 6], P[k * 6 + 1]);

@@ -58,6 +58,8 @@ export interface ShoulderRow {
 /** One guard-rail run: per point x, z (ribbon edge), h (edge height), ux, uz (outward), g (ground at the rail) */
 export interface RailRun {
   pts: number[];
+  /** the edge the rail runs along */
+  edge: number;
 }
 
 export interface ShoulderResult {
@@ -238,6 +240,7 @@ export function buildShoulders(
     if (!switched) emitTri(iax, iaz, a.h, icx, icz, c.h, pox, poz, poh);
   };
 
+  let curEdge = -1;
   const chain = (pts: EP[], railsToo: boolean) => {
     const n = pts.length;
     for (let i = 0; i + 1 < n; i++) {
@@ -263,7 +266,7 @@ export function buildShoulders(
           const g = p.h + (p.oh - p.h) * Math.min(1, 0.5 / Math.max(p.w, 0.5));
           run.push(p.px, p.pz, p.h, p.ux, p.uz, g);
         }
-        rails.push({ pts: run });
+        rails.push({ pts: run, edge: curEdge });
       }
       i = j + 1;
     }
@@ -273,6 +276,7 @@ export function buildShoulders(
   for (const e of net.edges) {
     if (!isCar(e) || e.n < 2 || e.chain === 'bridge' || e.chain === 'pier' || e.tilt !== null) continue;
     const tunnel = e.chain === 'tunnel';
+    curEdge = e.id;
     let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
     for (let i = 0; i < e.n; i++) { x0 = Math.min(x0, e.x[i]); x1 = Math.max(x1, e.x[i]); z0 = Math.min(z0, e.z[i]); z1 = Math.max(z1, e.z[i]); }
     const hw = e.style.hw;

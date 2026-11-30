@@ -92,7 +92,7 @@
   let edgeProt = 0, edgeOuter = 0; const unprot = {}, edgeUnprot = [];
   // HARD CHECK: no barrier across a wheel track (±1.2 m, 0.5 m steps, bumper height) or across the
   // straight path between the lane points (6 m out) of any two car roads meeting at a graph node
-  const acrossT = [], acrossJ = [];
+  const acrossT = [], acrossJ = []; let acrossJraw = 0;
   for (const e of G.edges.values()) {
     if (e.kind !== 'road' || e.rank < 2) continue;
     for (const lat of [-1.2, 1.2]) {
@@ -121,7 +121,12 @@
     for (let i = 0; i < ends.length; i++) for (let j = i + 1; j < ends.length; j++) {
       const a = ends[i], c = ends[j];
       if (a.e === c.e) continue;
-      if (crosses(a.x, a.z, c.x, c.z, Math.min(a.y, c.y) - 0.1)) acrossJ.push({ x: Math.round(nd.x), z: Math.round(nd.z), br: a.e.brunnel + '/' + c.e.brunnel, cls: a.e.cls, name: a.e.name + ' / ' + c.e.name, v: 1 });
+      if (!crosses(a.x, a.z, c.x, c.z, Math.min(a.y, c.y) - 0.1)) continue;
+      acrossJraw++;
+      // only connections a car can drive straight (chord on the carriageway; hairpin chords may pass a rail)
+      let on = true;
+      for (const t of [0.25, 0.5, 0.75]) { w.sample(a.x + (c.x - a.x) * t, a.z + (c.z - a.z) * t, hit, a.y + (c.y - a.y) * t + 0.3); if (!hit.onRoad) on = false; }
+      if (on) acrossJ.push({ x: Math.round(nd.x), z: Math.round(nd.z), br: a.e.brunnel + '/' + c.e.brunnel, cls: a.e.cls, name: a.e.name + ' / ' + c.e.name, v: 1 });
     }
   }
   for (const e of G.edges.values()) {
@@ -163,5 +168,5 @@
     edgeUnprotAbs: pcs(Object.values(unprot).flat()), edgeUnprotByKind: Object.fromEntries(Object.entries(unprot).map(([k, a]) => [k, 'n=' + a.length + ' ' + pcs(a)])),
     edgeOuterStepsOver12cm: edgeOuter, edgeUnprotClusters: cluster(edgeUnprot, (o) => o.dh),
     barriersAcrossTracks: acrossT.length, barriersAcrossTracksClusters: cluster(acrossT, (o) => o.v),
-    barriersAcrossJunctions: acrossJ.length, barriersAcrossJunctionsClusters: cluster(acrossJ, (o) => o.v) };
+    barriersAcrossJunctions: acrossJ.length, barriersAcrossJunctionChordsIncludingOffRoad: acrossJraw, barriersAcrossJunctionsClusters: cluster(acrossJ, (o) => o.v) };
 })()

@@ -129,8 +129,17 @@ export function edgeScan(
       for (const lat of [-off, off]) { const c = lane(s0, lat * sign); a.push({ x: c[0], z: c[2], y: c[1], e }); }
     }
   }
+  // only connections a car can actually drive straight (the chord stays on the carriageway: hairpins /
+  // sharp corners where the chord leaves the road may legitimately pass a rail)
+  const onRoadChord = (p: { x: number; z: number; y: number }, c: { x: number; z: number; y: number }) => {
+    for (const t of [0.25, 0.5, 0.75]) {
+      sample(p.x + (c.x - p.x) * t, p.z + (c.z - p.z) * t, hit, p.y + (c.y - p.y) * t + 0.3);
+      if (!hit.onRoad) return false;
+    }
+    return true;
+  };
   for (const [k, a] of nodes) for (let i = 0; i < a.length; i++) for (let j = i + 1; j < a.length; j++)
-    if (a[i].e !== a[j].e && crosses(a[i].x, a[i].z, a[j].x, a[j].z, Math.min(a[i].y, a[j].y) - 0.1)) acrossJ.push(`node ${k} ${a[i].e.name}/${a[j].e.name} ${a[i].e.brunnel}/${a[j].e.brunnel}`);
+    if (a[i].e !== a[j].e && crosses(a[i].x, a[i].z, a[j].x, a[j].z, Math.min(a[i].y, a[j].y) - 0.1) && onRoadChord(a[i], a[j])) acrossJ.push(`node ${k} ${a[i].e.name}/${a[j].e.name} ${a[i].e.brunnel}/${a[j].e.brunnel}`);
   const pc = (a: number[], f: number) => { if (!a.length) return 0; const s = a.slice().sort((x, y) => x - y); return +(s[Math.min(s.length - 1, Math.floor(f * s.length))] * 100).toFixed(1); };
   const all = Object.values(unprot).flat();
   const perKind: Record<string, string> = {};
