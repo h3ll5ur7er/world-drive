@@ -297,7 +297,10 @@ export class TrafficSim {
     c.alive = true;
     c.dead = false;
     c.endOfPlan = false;
-    const st = style >= 0 && style < this.styles.length ? style : this.pickStyle();
+    let st = style >= 0 && style < this.styles.length ? style : this.pickStyle();
+    // lorries and buses only start on main roads
+    for (let k = 0; k < 4 && style < 0 && this.styles[st].halfLength > 3 && edge.rank < 4; k++) st = this.pickStyle();
+    if (style < 0 && this.styles[st].halfLength > 3 && edge.rank < 4) st = 0;
     const sd = this.styles[st];
     c.style = st;
     c.hl = sd.halfLength;

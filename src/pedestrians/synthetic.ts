@@ -63,6 +63,8 @@ export function buildTown(hilly = false): WorldGraph {
   // footpath diagonally across block (1,1) and a pedestrian street across block (2,3)
   seg(BLOCK, BLOCK, 2 * BLOCK, 2 * BLOCK, 'path', { kind: 'path', subclass: 'footway', halfWidth: 0.9, speed: 1.4, rank: 1 });
   seg(2 * BLOCK, 3 * BLOCK, 3 * BLOCK, 4 * BLOCK, 'path', { kind: 'path', subclass: 'pedestrian', halfWidth: 2.25, speed: 1.4, rank: 1 });
+  // footway crossing the street x = 70 mid-block without a junction node (dead ends both sides)
+  seg(BLOCK - 12, 1.5 * BLOCK, BLOCK + 35, 1.5 * BLOCK, 'path', { kind: 'path', subclass: 'footway', halfWidth: 0.9, speed: 1.4, rank: 1 });
   // trunk road along the east edge, off the grid
   seg(N * BLOCK + 40, -40, N * BLOCK + 40, N * BLOCK + 40, 'trunk');
   g.addEdges('town', inputs);

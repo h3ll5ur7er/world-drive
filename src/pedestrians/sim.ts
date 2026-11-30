@@ -41,6 +41,8 @@ const AFTER_CROSS = 3;
 const STEP_LANE = 1;
 const STEP_CROSS = 2;
 const STEP_GOTO = 3;
+/** cross a carriageway between two explicit points (path crossing a road without a shared node) */
+const STEP_CROSSPT = 4;
 /** approach the far kerb of an interrupted crossing, then continue the plan */
 const AFTER_CROSSEND = 4;
 
@@ -56,6 +58,16 @@ class Step {
   toLat = 0;
   gx = 0;
   gz = 0;
+  hx = 0;
+  hz = 0;
+  road: GraphEdge | null = null;
+}
+
+/** Where a path edge runs over a carriageway (no shared node): arclength intervals + the road. */
+interface PathCrossings {
+  s0: number[];
+  s1: number[];
+  road: GraphEdge[];
 }
 
 export class Ped {
@@ -89,6 +101,8 @@ export class Ped {
   latShift = 0;
   sEnd = 0;
   midS = -1;
+  /** index of the road crossing (without a shared node) the path lane reaches at midS, else -1 */
+  pathX = -1;
   idleS = -1;
   // approach target
   tx = 0;
@@ -414,7 +428,8 @@ export class PedSim {
     // ground height
     const ok = this.ground.sample(p.x, p.z, this.hit, p.ey + 0.3);
     let gy = ok ? this.hit.height : p.ey;
-    if (gy < p.ey - 1.2 || gy > p.ey + 2.5) gy = p.ey; // fell off a bridge deck / embankment edge
+    if (!ok || gy > p.ey + 3 || gy < p.ey - 4) gy = p.ey; // no data / wild miss
+    else if (p.mode === MODE_LANE && p.edge!.brunnel === 'bridge' && gy < p.ey - 0.5) gy = p.ey; // stay on the deck
     if (p.fresh) {
       p.y = gy;
       p.fresh = false;
@@ -444,7 +459,8 @@ export class PedSim {
       p.s = p.midS;
       p.midS = -1;
       this.setOnLane(p);
-      this.planMidCross(p);
+      if (p.pathX >= 0) this.planPathCross(p);
+      else this.planMidCross(p);
       return;
     }
     if (p.idleS >= 0 && (p.dir > 0 ? p.s >= p.idleS : p.s <= p.idleS)) {
@@ -467,7 +483,7 @@ export class PedSim {
     let lat = p.lat + p.latOff * p.dir;
     if (e.kind === 'road') {
       // never step off the kerb while walking along (passing shifts included)
-      const min = e.halfWidth + (e.brunnel === 'bridge' ? 0.2 : 0.4);
+      const min = e.brunnel === 'bridge' ? e.halfWidth - 0.4 : e.halfWidth + 0.4;
       if (p.sigma > 0 ? lat < min : lat > -min) lat = p.sigma * min;
     }
     this.graph.pointAt(e, p.s, lat, EP);
@@ -695,6 +711,21 @@ export class PedSim {
     }
     if (st.kind === STEP_LANE) {
       this.startLane(p, e, st.s, st.dir, st.sigma, true);
+    } else if (st.kind === STEP_CROSSPT) {
+      if (!st.road!.alive) {
+        this.despawn(p);
+        return;
+      }
+      p.cEdge = st.road;
+      p.c0x = st.gx;
+      p.c0z = st.gz;
+      p.c1x = st.hx;
+      p.c1z = st.hz;
+      p.cRisky = this.rng() < this.params.riskyProb;
+      p.tx = p.c0x;
+      p.tz = p.c0z;
+      p.mode = MODE_APPROACH;
+      p.after = AFTER_KERB;
     } else if (st.kind === STEP_GOTO) {
       p.tx = p.dGx = st.gx;
       p.tz = p.dGz = st.gz;
@@ -738,7 +769,33 @@ export class PedSim {
     const rem = Math.abs(p.sEnd - s);
     p.midS = -1;
     p.idleS = -1;
-    if (e.kind === 'road' && rem > 14 && crossable(e) && this.rng() < this.params.midBlockProb) {
+    p.pathX = -1;
+    if (e.kind === 'path') {
+      // carriageways crossed by this path without a junction node: stop at the kerb first
+      const pc = this.pathCrossings(e);
+      for (let k = 0; k < pc.s0.length; k++) {
+        const i = dir > 0 ? k : pc.s0.length - 1 - k;
+        const a = pc.s0[i];
+        const b = pc.s1[i];
+        if (dir > 0 ? b <= s + 0.2 : a >= s - 0.2) continue;
+        const touchEnd = dir > 0 ? b >= e.length - 0.5 : a <= 0.5;
+        if (touchEnd) {
+          // the path ends on the road: stop short of it
+          const lim = dir > 0 ? Math.max(s, a - 0.6) : Math.min(s, b + 0.6);
+          if (dir > 0 ? lim < p.sEnd : lim > p.sEnd) p.sEnd = lim;
+          break;
+        }
+        const at = dir > 0 ? a - 0.6 : b + 0.6;
+        if (dir > 0 ? at >= s && at < p.sEnd : at <= s && at > p.sEnd) {
+          p.midS = at;
+          p.pathX = i;
+        }
+        break;
+      }
+    }
+    if (p.pathX >= 0) {
+      // scheduled above
+    } else if (e.kind === 'road' && rem > 14 && crossable(e) && this.rng() < this.params.midBlockProb) {
       // mid-block crossing, usually near the next junction
       p.midS = s + dir * rem * (0.55 + 0.4 * this.rng());
     } else if (rem > 10 && this.rng() < this.params.idleProb) {
@@ -757,6 +814,93 @@ export class PedSim {
       p.z = EP.z;
       p.heading = Math.atan2(EP.tx * dir, -EP.tz * dir);
     }
+  }
+
+  private planPathCross(p: Ped): void {
+    const e = p.edge!;
+    const pc = this.pathCrossings(e);
+    const i = p.pathX;
+    p.pathX = -1;
+    if (i < 0 || i >= pc.s0.length || !pc.road[i].alive) return;
+    const sNear = p.s;
+    const sFar = p.dir > 0 ? pc.s1[i] + 0.6 : pc.s0[i] - 0.6;
+    this.resetPlan(p);
+    const st = p.steps[p.stepLen++];
+    st.kind = STEP_CROSSPT;
+    st.edge = e;
+    st.road = pc.road[i];
+    this.graph.pointAt(e, sNear, p.lat, EP);
+    st.gx = EP.x;
+    st.gz = EP.z;
+    this.graph.pointAt(e, sFar, p.lat, EP);
+    st.hx = EP.x;
+    st.hz = EP.z;
+    this.pushLane(p, e, Math.max(0, Math.min(e.length, sFar)), p.dir, p.sigma);
+    this.nextStep(p);
+  }
+
+  private pathX = new WeakMap<GraphEdge, PathCrossings>();
+
+  /** Find where path `e` runs over a road carriageway (coarse per sample, then refined every metre). */
+  pathCrossings(e: GraphEdge): PathCrossings {
+    let pc = this.pathX.get(e);
+    if (pc) return pc;
+    pc = { s0: [], s1: [], road: [] };
+    this.pathX.set(e, pc);
+    if (e.brunnel !== 'none') return pc;
+    const g = this.graph;
+    const onRoad = (s: number): GraphEdge | null => {
+      g.pointAt(e, s, 0, EP);
+      const hit = g.nearestEdge(EP.x, EP.z, 10, 'road');
+      if (!hit) return null;
+      const r = hit.edge;
+      if (r.brunnel !== 'none' || Math.abs(EP.y - r.y[0]) > 30) return null;
+      return hit.dist < r.halfWidth + 0.3 ? r : null;
+    };
+    let inside: GraphEdge | null = null;
+    let start = 0;
+    const n = e.n;
+    for (let i = 0; i < n - 1; i++) {
+      const sa = e.s[i];
+      const sb = e.s[i + 1];
+      // coarse test: both ends far from any road → skip the segment
+      let near = false;
+      for (const sv of [sa, sb]) {
+        g.pointAt(e, sv, 0, EP);
+        const hit = g.nearestEdge(EP.x, EP.z, 12, 'road');
+        if (hit && hit.dist < hit.edge.halfWidth + 4.2) near = true;
+      }
+      if (!near && !inside) continue;
+      const steps = Math.max(1, Math.ceil((sb - sa) * 2));
+      for (let k = i === 0 ? 0 : 1; k <= steps; k++) {
+        const sv = sa + ((sb - sa) * k) / steps;
+        const r = onRoad(sv);
+        if (r && !inside) {
+          inside = r;
+          start = sv;
+        } else if (!r && inside) {
+          pc.s0.push(start);
+          pc.s1.push(sv);
+          pc.road.push(inside);
+          inside = null;
+        }
+      }
+    }
+    if (inside) {
+      pc.s0.push(start);
+      pc.s1.push(e.length);
+      pc.road.push(inside);
+    }
+    // merge intervals separated by a sliver (dual carriageways, splitter islands)
+    for (let i = pc.s0.length - 1; i > 0; i--) {
+      if (pc.s0[i] - pc.s1[i - 1] < 2) {
+        pc.s1[i - 1] = pc.s1[i];
+        pc.s0.splice(i, 1);
+        pc.s1.splice(i, 1);
+        pc.road.splice(i, 1);
+      }
+    }
+    return pc;
   }
 
   private planMidCross(p: Ped): void {
@@ -1082,6 +1226,10 @@ export class PedSim {
     const tb = nb ? nb.trim[nb.ids.indexOf(e.id)] ?? 1 : 1;
     if (e.length - ta - tb < 2) return;
     const s = ta + this.rng() * (e.length - ta - tb);
+    if (e.kind === 'path') {
+      const pc = this.pathCrossings(e);
+      for (let i = 0; i < pc.s0.length; i++) if (s > pc.s0[i] - 1.5 && s < pc.s1[i] + 1.5) return;
+    }
     const sigma = this.rng() < 0.5 ? 1 : -1;
     const dir = this.rng() < 0.5 ? 1 : -1;
     const p = this.freePed();

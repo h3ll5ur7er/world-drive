@@ -13,6 +13,9 @@ export function walkable(e: GraphEdge, urbanity: number): boolean {
   if (e.a === e.b) return false;
   if (e.kind === 'path') return true;
   if (e.brunnel === 'tunnel' || e.roundabout) return false;
+  // fast roads (rank 5 at ≥ 20 m/s) never; road bridges only if wide enough to walk inside the deck edge
+  if (e.rank >= 5 && e.speed >= 20) return false;
+  if (e.brunnel === 'bridge' && e.halfWidth < 3.2) return false;
   switch (e.cls) {
     case 'minor':
     case 'tertiary':
@@ -75,8 +78,9 @@ export function laneLateral(e: GraphEdge, sigma: number, dir: number, kerb: numb
     const m = Math.min(hw * 0.85, 0.22 + spread * Math.max(0.15, hw * 0.65));
     return dir * m;
   }
-  const k = e.brunnel === 'bridge' ? Math.min(kerb, 0.35) : kerb;
-  return sigma * (e.halfWidth + k) + 0.22 * dir;
+  // on bridges the kerb offset would be off the deck: walk just inside its edge
+  if (e.brunnel === 'bridge') return sigma * (e.halfWidth - 0.3) + 0.08 * dir;
+  return sigma * (e.halfWidth + kerb) + 0.22 * dir;
 }
 
 /** Lateral where a pedestrian waits at the kerb before crossing `e` on side `sigma`. */
@@ -134,7 +138,8 @@ export function buildNodeInfo(graph: WorldGraph, node: GraphNode): NodeInfo {
   for (let i = 0; i < k; i++) {
     const e = graph.edges.get(ids[i])!;
     const li = laneHalf(e);
-    let d = k >= 3 ? 1.5 : 1;
+    // junction areas are paved well beyond the side streets' kerbs: round corners generously
+    let d = k >= 3 ? 3 : 1;
     for (const j of [i - 1, i + 1]) {
       if (k < 2) break;
       const jj = (j + k) % k;
@@ -146,7 +151,7 @@ export function buildNodeInfo(graph: WorldGraph, node: GraphNode): NodeInfo {
       // where the neighbour's kerb lane crosses ours (both at their lane offsets)
       const lj = laneHalf(f);
       const dd = (lj + li * Math.cos(da)) / Math.sin(da);
-      if (dd > d) d = dd;
+      if (dd + 2 > d) d = dd + 2;
     }
     trim[i] = Math.min(d, 15, e.length * 0.45);
   }

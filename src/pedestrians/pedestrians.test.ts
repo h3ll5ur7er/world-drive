@@ -142,6 +142,20 @@ describe('routing / kerb lanes', () => {
     expect(crossable(mk({ cls: 'primary', lanes: 3, halfWidth: 9 }))).toBe(false);
   });
 
+  it('finds a path crossing a road without a shared node', () => {
+    const town = buildTown();
+    const sim = new PedSim(town, new SynthGround(), new ActorRegistry(), 4, mulberry32(1), hooks);
+    const path = [...town.edges.values()].find((e) => e.kind === 'path' && Math.abs(e.z[0] - 1.5 * BLOCK) < 0.1)!;
+    const pc = sim.pathCrossings(path);
+    expect(pc.s0.length).toBe(1);
+    // street x = 70, half width 2.75 (+0.3 kerb tolerance): path starts at x = 58
+    expect(pc.s0[0]).toBeGreaterThan(12 - 3.6);
+    expect(pc.s0[0]).toBeLessThan(12 - 2.4);
+    expect(pc.s1[0]).toBeGreaterThan(12 + 2.4);
+    expect(pc.s1[0]).toBeLessThan(12 + 3.6);
+    expect(pc.road[0].kind).toBe('road');
+  });
+
   it('junction sectors are sorted and trims clear the side streets', () => {
     const town = buildTown();
     const node = [...town.nodes.values()].find((n) => Math.abs(n.x - BLOCK) < 1 && Math.abs(n.z - BLOCK) < 1)!;

@@ -261,7 +261,7 @@ describe('right of way', () => {
     const E = plain(sim.spawnOn(west, 150 - R - 28, 1), 8); // entering from the west
     sim.setRoute(E, [ws.id]);
     const node = { x: -R, z: 0 };
-    const r = runThrough(sim, [Rc, E], node.x, node.z, 30, 3);
+    const r = runThrough(sim, [Rc, E], node.x, node.z, 30, 4.5);
     expect(r.overlaps).toBe(0);
     expect(r.t[0]).toBeLessThan(r.t[1]);
     expect(r.t[1]).toBeLessThan(30);

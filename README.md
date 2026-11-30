@@ -27,8 +27,14 @@ world around the car on the fly. The default start is Thun, Switzerland.
   indicators, lights, horn; left- and right-hand traffic.
 - **Views for manoeuvring** — chase, cockpit (with working mirrors), bonnet,
   top-down parking camera, orbit.
-- **Parking practice** — press `K` on a straight street to set up a parallel
-  parking exercise with scoring.
+- **Traffic and pedestrians** — AI cars that follow lanes, keep their
+  distance and give way at junctions and roundabouts; people on pavements and
+  footpaths who wait at the kerb and cross. Density is adjustable (or off).
+- **Navigation** — pick a destination on the map or by search (`G`); route,
+  turn-by-turn panel, route line on the road and minimap, spoken directions.
+- **Parking practice** — `K` sets up a parallel-parking exercise on the street
+  you are on, `J` a reverse bay-parking exercise; step-by-step coaching and a
+  score.
 - Keyboard, gamepad, steering wheels (best effort) and touch controls.
 - Day/night cycle, procedural engine and tyre audio, minimap.
 
@@ -46,8 +52,9 @@ world around the car on the fly. The default start is Thun, Switzerland.
 | `Z` / `X` / `F` | indicators left / right / hazards |
 | `L` / `H` | headlights / horn |
 | `C` / `B` | change camera / look back |
-| `K` | parking practice |
-| `M` | map (click to teleport) |
+| `K` / `J` | parking practice: parallel / reverse bay |
+| `G` | navigate to… |
+| `M` | map (click to navigate or teleport) |
 | `Backspace` | put the car back on the road |
 | `Esc` | pause, settings, change location |
 
@@ -102,6 +109,7 @@ no binary assets.
 | Imagery, optional | Sentinel-2 cloudless by [EOX](https://s2maps.eu) (10 m/px) | see s2maps.eu |
 | Minimap | OpenStreetMap raster tiles | ODbL, light use only |
 | Place search | Nominatim | ODbL, only on explicit search |
+| Routing | OSRM via [FOSSGIS](https://routing.openstreetmap.de) (OSRM demo server as fallback), OpenStreetMap data | ODbL, one request per route / reroute |
 
 All data is fetched by the browser directly from these services; there is no
 backend.
@@ -109,7 +117,8 @@ backend.
 ## Known limitations
 
 - Tunnels are rendered as open trenches; very long tunnels become canyons.
-- No traffic, pedestrians, traffic lights or road signs yet.
+- No traffic lights or road signs: right of way follows road importance,
+  priority to the right, and roundabout rules.
 - Speed limits and lane counts are not in the map tiles, so road widths and
   markings are derived from the road class.
 - The left/right-hand-traffic lookup is a coarse table and can be wrong near
