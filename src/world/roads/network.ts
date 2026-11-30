@@ -33,6 +33,9 @@ export interface Blend {
   /** baked into the branch profile (bakeBlends): the master weight only carries the master's
    *  lateral surface offset from the branch centreline (the centreline is the profile itself) */
   lat?: boolean;
+  /** with `lat`: the master surface gradient (dh/dx, dh/dz) at the node */
+  gx?: number;
+  gz?: number;
 }
 
 export interface Edge {
@@ -140,6 +143,8 @@ const BLEND_KMAX = 0.012;
 const BLEND_ELL = 5;
 /** junction-blend bake: how far beyond the master footprint the branch profile may be refitted (m) */
 const RUN_L = 40;
+/** baked blends: length over which the master's lateral surface plane fades out along the branch (m) */
+const BLEND_WF = 10;
 /** through-chain profiles: max vertical curvature (grade change per metre) */
 const CHAIN_KMAX = 0.01;
 /** car-road sample spacing (max chord, m) within DENSE_R of a junction / end node */
@@ -541,7 +546,10 @@ export class RoadNet {
     // profile into the master surface (vertical curves need short chords there)
     const dense = e.style.kind === 'road' && e.style.drivable && !e.chain && !((globalThis as { __roadsSkip?: string }).__roadsSkip ?? '').includes('dense');
     const ex0 = src[0], ez0 = src[1], ex1 = src[2 * m - 2], ez1 = src[2 * m - 1];
-    const nearEnd = (x: number, z: number) => dense && ((!clip0 && Math.hypot(x - ex0, z - ez0) < DENSE_R) || (!clip1 && Math.hypot(x - ex1, z - ez1) < DENSE_R));
+    // (not at nodes of bridges / tunnels: their clearance passes keep their own sampling)
+    const plainNode = (nid: number) => !nodes[nid].clip && nodes[nid].ends.every((r) => this.edges[r >> 1].brunnel === 'none');
+    const d0 = dense && plainNode(e.n0), d1 = dense && plainNode(e.n1);
+    const nearEnd = (x: number, z: number) => (d0 && Math.hypot(x - ex0, z - ez0) < DENSE_R) || (d1 && Math.hypot(x - ex1, z - ez1) < DENSE_R);
     const subdiv = (ax: number, az: number, ah: number, bx: number, bz: number, bh: number, depth: number) => {
       const L = Math.hypot(bx - ax, bz - az);
       if (L <= spMin || depth > 6) return;
@@ -1928,7 +1936,8 @@ export class RoadNet {
     };
     const list = edges.filter((e) => (e.b0 !== null || e.b1 !== null) && plain(e) && !hairpin(e.b0) && !hairpin(e.b1));
     list.sort((a, b) => rank(b) - rank(a) || cmpEdge(a, b));
-    const baked = new Uint8Array(edges.length);
+    const baked = new Uint8Array(edges.length), inList = new Uint8Array(edges.length);
+    for (const e of list) inList[e.id] = 1;
     for (const e of list) {
       // the run: e, traversed away from its blended end, continued through nodes where it carries
       // straight on (cap pair) as long as the other ends there still follow the run's surface
@@ -1949,16 +1958,24 @@ export class RoadNet {
         const my = q.id * 2 + far;
         if (!nd.ends.every((r) => {
           const g = edges[r >> 1];
-          return r === my || r === pr || g.hidden || ((r & 1 ? g.b1 : g.b0) !== null && !baked[g.id]);
+          return r === my || r === pr || g.hidden || ((r & 1 ? g.b1 : g.b0) !== null && !baked[g.id] && inList[g.id]);
         })) break;
         run.push([f, (pr & 1) === 1]);
         acc += f.len;
       }
       if (!this.fitRun(run, both ? Infinity : exit0 + RUN_L)) continue;
       baked[e.id] = 1;
-      const WF = Number((globalThis as { __wf?: number }).__wf ?? 4);
-      if (e.b0) { e.b0.delta = 0; e.b0.lat = true; e.b0.wf = Math.min(e.b0.reach - e.b0.dExit, WF); }
-      if (e.b1) { e.b1.delta = 0; e.b1.lat = true; e.b1.wf = Math.min(e.b1.reach - e.b1.dExit, WF); }
+      for (const end of [0, 1]) {
+        const b = end ? e.b1 : e.b0;
+        if (b === null) continue;
+        // the master surface as a plane at the node: its lateral offset from the branch centreline
+        const nd = nodes[end ? e.n1 : e.n0];
+        const hx0 = this.masterH(b.master, nd.x - 1, nd.z), hx1 = this.masterH(b.master, nd.x + 1, nd.z);
+        const hz0 = this.masterH(b.master, nd.x, nd.z - 1), hz1 = this.masterH(b.master, nd.x, nd.z + 1);
+        b.gx = hx0 === hx0 && hx1 === hx1 ? Math.max(-0.3, Math.min(0.3, (hx1 - hx0) / 2)) : 0;
+        b.gz = hz0 === hz0 && hz1 === hz1 ? Math.max(-0.3, Math.min(0.3, (hz1 - hz0) / 2)) : 0;
+        b.delta = 0; b.lat = true; b.wf = Math.min(b.reach - b.dExit, BLEND_WF);
+      }
     }
     // a branch baked before a later run changed its master's surface: refit it alone
     for (let it = 0; it < 3; it++) {
@@ -1978,6 +1995,27 @@ export class RoadNet {
         if (off > 1e-3) { this.fitRun([[e, e.b0 === null]], Infinity); changed = true; }
       }
       if (!changed) break;
+    }
+    // blended ends left to the sample-time blend (not baked) still end on the master's node height
+    for (const e of edges) {
+      if (baked[e.id] || e.hidden || e.n < 2) continue;
+      for (const end of [0, 1]) {
+        const b = end ? e.b1 : e.b0;
+        if (b === null) continue;
+        const nd = nodes[end ? e.n1 : e.n0];
+        const hm = this.masterH(b.master, nd.x, nd.z);
+        const d = hm === hm ? hm - (end ? e.h[e.n - 1] : e.h[0]) : 0;
+        if (Math.abs(d) < 1e-4) continue;
+        const R = Math.min(e.len * 0.5, Math.max(12, (1.5 * Math.abs(d)) / 0.08));
+        for (let i = 0; i < e.n; i++) {
+          const x = end ? e.len - e.s[i] : e.s[i];
+          if (x >= R) continue;
+          const t = 1 - x / R;
+          e.h[i] += d * t * t * (3 - 2 * t);
+        }
+        if (end) e.h[e.n - 1] = hm; else e.h[0] = hm;
+        this.syncEdge(e);
+      }
     }
   }
 
@@ -2123,18 +2161,18 @@ export class RoadNet {
       w1 = fadeW(d, b1.dExit, b1.wf);
     }
     if (w0 > 0) {
-      const hm = this.masterH(b0!.master, x, z, depth);
-      if (b0!.lat) {
-        const hc = this.masterH(b0!.master, this.sx0[k] + (this.sx1[k] - this.sx0[k]) * t, this.sz0[k] + (this.sz1[k] - this.sz0[k]) * t, depth);
-        if (hm === hm && hc === hc) h += (hm - hc) * w0;
-      } else if (hm === hm) h += (hm - h) * w0;
+      if (b0!.lat) h += (b0!.gx! * (x - this.sx0[k] - (this.sx1[k] - this.sx0[k]) * t) + b0!.gz! * (z - this.sz0[k] - (this.sz1[k] - this.sz0[k]) * t)) * w0;
+      else {
+        const hm = this.masterH(b0!.master, x, z, depth);
+        if (hm === hm) h += (hm - h) * w0;
+      }
     }
     if (w1 > 0) {
-      const hm = this.masterH(b1!.master, x, z, depth);
-      if (b1!.lat) {
-        const hc = this.masterH(b1!.master, this.sx0[k] + (this.sx1[k] - this.sx0[k]) * t, this.sz0[k] + (this.sz1[k] - this.sz0[k]) * t, depth);
-        if (hm === hm && hc === hc) h += (hm - hc) * w1;
-      } else if (hm === hm) h += (hm - h) * w1;
+      if (b1!.lat) h += (b1!.gx! * (x - this.sx0[k] - (this.sx1[k] - this.sx0[k]) * t) + b1!.gz! * (z - this.sz0[k] - (this.sz1[k] - this.sz0[k]) * t)) * w1;
+      else {
+        const hm = this.masterH(b1!.master, x, z, depth);
+        if (hm === hm) h += (hm - h) * w1;
+      }
     }
     return h;
   }
@@ -2249,6 +2287,15 @@ function smoothProfile(e: Edge, W: number): void {
 export function fitCurve(s: ArrayLike<number>, T: ArrayLike<number>, pin: ArrayLike<number>, out: Float64Array, kmax: number, ell: number): void {
   const n = s.length;
   if (n < 3) { for (let i = 0; i < n; i++) out[i] = T[i]; return; }
+  // nothing to do when the target already respects the limit and no pin contradicts it
+  {
+    let ok = true;
+    for (let j = 1; j < n - 1 && ok; j++) {
+      const h0 = Math.max(1e-3, s[j] - s[j - 1]), h1 = Math.max(1e-3, s[j + 1] - s[j]);
+      if (Math.abs(((T[j + 1] - T[j]) / h1 - (T[j] - T[j - 1]) / h0) / ((h0 + h1) / 2)) > kmax) ok = false;
+    }
+    if (ok) { for (let i = 0; i < n; i++) out[i] = T[i]; return; }
+  }
   const lam = new Float64Array(n).fill(ell ** 4);
   const A0 = new Float64Array(n), A1 = new Float64Array(n), A2 = new Float64Array(n), rhs = new Float64Array(n);
   const al = new Float64Array(n), be = new Float64Array(n), ga = new Float64Array(n), cw = new Float64Array(n);

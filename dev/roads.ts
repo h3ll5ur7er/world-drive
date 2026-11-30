@@ -24,7 +24,6 @@ async function main() {
   if (P.get('dxz')) (globalThis as any).__roadsDbgXZ = P.get('dxz')!.split(',').map(Number);
   if (P.get('rounds')) (globalThis as any).__roadsRounds = Number(P.get('rounds'));
   if (P.get('skip')) (globalThis as any).__roadsSkip = P.get('skip');
-  if (P.get('wf')) (globalThis as any).__wf = Number(P.get('wf'));
   if (P.get('noshoulders')) (globalThis as any).__roadsNoShoulders = true;
   if (P.get('shdbg')) (globalThis as any).__roadsShDbg = true;
   if (P.get('dbg')) (globalThis as any).__roadsDbg = P.get('dbg')!.split(',').map(Number);
