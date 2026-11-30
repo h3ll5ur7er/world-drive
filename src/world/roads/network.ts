@@ -11,7 +11,7 @@
 import type { Bounds2 } from '../../core/geo';
 import type { Brunnel, Quality, RoadFeature, VectorChunk } from '../../core/types';
 import type { ElevationSource } from '../../data/elevation';
-import { deckThickness, styleFor, type RoadStyle } from './classes';
+import { styleFor, type RoadStyle } from './classes';
 import { Grid } from './grid';
 import type { HeightField } from './heightField';
 
@@ -59,8 +59,6 @@ export interface Edge {
   tint: number;
   /** per-sample flag: ribbon overlaps a higher-priority ribbon here */
   sink: Uint8Array | null;
-  /** underpass dips (s, depth) pairs, set by bridges crossing above */
-  dips?: number[];
   /** not built at all (e.g. deep pedestrian tunnels) */
   hidden?: boolean;
   /** edge end (edgeId*2+end) continuing straight on at the start / end node, or -1: rows there share a mitred tangent */
@@ -71,6 +69,9 @@ export interface Edge {
   ramp: boolean;
   /** built from a closed one-way ring (roundabout) */
   ring: boolean;
+  /** profile grade (dh/ds) at the start / end, used to continue the profile over round caps */
+  g0: number;
+  g1: number;
 }
 
 export interface NetNode {
@@ -137,6 +138,8 @@ export class RoadNet {
     this.es = es;
     const t: number[] = [performance.now()];
     this.buildGraph(vc.roads, opts);
+    // pedestrian / cycle tunnels: not built, no terrain effect, not exported
+    for (const e of this.edges) if (e.chain === 'tunnel' && e.style.kind === 'path') e.hidden = true;
     t.push(performance.now());
     for (const e of this.edges) this.processGeometry(e, opts);
     t.push(performance.now());
@@ -144,11 +147,21 @@ export class RoadNet {
     this.grid = this.segGrid();
     t.push(performance.now());
     this.chains();
-    this.applyDips();
+    this.companions();
     t.push(performance.now());
     this.junctions();
     t.push(performance.now());
     this.timing = t.slice(1).map((v, i) => +(v - t[i]).toFixed(1));
+    // end grades (over ≥ 3 m, robust against sliver end segments) for the round caps
+    const tmp = { x: 0, z: 0, h: 0, i: 0 };
+    for (const e of this.edges) {
+      if (e.n < 2 || e.len <= 0) continue;
+      const d = Math.min(3, e.len);
+      this.pointAt(e, d, tmp);
+      e.g0 = (tmp.h - e.h[0]) / d;
+      this.pointAt(e, e.len - d, tmp);
+      e.g1 = (e.h[e.n - 1] - tmp.h) / d;
+    }
   }
 
   // ───────────────────────────── graph ─────────────────────────────
@@ -335,6 +348,8 @@ export class RoadNet {
         sub: w.f.subclass,
         ramp: w.f.ramp,
         ring: w.ring,
+        g0: 0,
+        g1: 0,
       });
     }
     // rebuild node ends for edges
@@ -546,7 +561,7 @@ export class RoadNet {
   /** Bridges / tunnels / piers: deck heights interpolated between anchors. */
   private chains(): void {
     const nodes = this.nodes, edges = this.edges, hf = this.hf;
-    const chainEdges = edges.filter((e) => e.chain);
+    const chainEdges = edges.filter((e) => e.chain && !e.hidden);
     if (!chainEdges.length) return;
     // graph vertices: network node ids, plus virtual ids for border crossings
     type Stop = { v: number; s: number };
@@ -630,8 +645,6 @@ export class RoadNet {
       const st = stopsOf.get(e.id)!;
       let k = 0;
       let minRaw = Infinity;
-      const g = e.style.kind === 'rail' ? 0.05 : e.style.kind === 'road' && e.style.prio >= 2 ? (e.chain === 'tunnel' ? 0.12 : 0.1) : 0.25;
-      const bndHi = new Float64Array(e.n).fill(Infinity), bndLo = new Float64Array(e.n).fill(-Infinity);
       for (let i = 0; i < e.n; i++) {
         const s = e.s[i];
         while (k + 2 < st.length && st[k + 1].s <= s) k++;
@@ -645,8 +658,6 @@ export class RoadNet {
           if (du !== undefined && (u === a || !anchorH.has(u))) best = du + su;
           if (dv !== undefined && (v === a || !anchorH.has(v))) best = Math.min(best, dv + sv);
           if (best === Infinity) continue;
-          bndHi[i] = Math.min(bndHi[i], ha + g * best);
-          bndLo[i] = Math.max(bndLo[i], ha - g * best);
           if (best < 1e-6) { exact = ha; continue; }
           num += ha / best;
           den += 1 / best;
@@ -659,39 +670,31 @@ export class RoadNet {
       }
       if (e.chain === 'pier' && minRaw < Infinity)
         for (let i = 0; i < e.n; i++) e.h[i] = Math.max(e.h[i], minRaw + 0.8);
-      if (e.chain === 'bridge') {
-        // keep the deck clear of the ground / water below (anchors come from the smoothed DEM,
-        // which a river valley pulls down): raw ground + clearance, reachable from the anchors
-        const clr = deckThickness(e.style) + (e.style.kind === 'path' ? 1.2 : 1.8);
-        for (let i = 0; i < e.n; i++) {
-          const r = this.es.sampleRaw(e.x[i], e.z[i]);
-          if (r === r) e.h[i] = Math.max(e.h[i], Math.min(r + clr, bndHi[i]));
-        }
-      }
-      if (e.chain !== 'pier') this.clearance(e, g, bndHi, bndLo);
-      if (e.chain === 'tunnel' && e.style.kind === 'path') {
-        // long pedestrian tunnels through hills are not worth an open trench: drop them
-        let cover = 0;
-        for (let i = 0; i < e.n; i++) {
-          const r = this.es.sampleRaw(e.x[i], e.z[i]);
-          if (r === r) cover = Math.max(cover, r - e.h[i]);
-        }
-        if (cover > 8) e.hidden = true;
-      }
+      // The DEM is a bare-earth model: the abutments / portals already sit at the right height,
+      // so decks and tunnel floors are plain interpolations. Only when a car would otherwise be
+      // caught by the other surface (sample() picks the highest surface ≤ wheel + 1.5 m) is the
+      // profile bent, inside the span only.
+      if (e.chain === 'bridge' || e.chain === 'tunnel') this.clearance(e);
     }
     this.syncSegHeights();
   }
 
   /**
-   * Bridges must clear the at-grade roads / rails / paths they cross, tunnels must pass
-   * below them: raise (lower) the deck with ramps of grade `g` around each crossing,
-   * limited by what is reachable from the anchors with that grade.
+   * Minimal clearance where a bridge spans a car road (or a car tunnel passes under a car
+   * road / rail): if the vertical gap is < CLEAR_MIN, bend the deck (floor) by a smooth crest
+   * (dip) confined to this edge's span, zero at both ends, so the approaches are untouched.
+   * If that would need a grade above `gMax`, or an end of the span is not known in this chunk
+   * (clipped), the profile is left alone.
    */
-  private clearance(e: Edge, g: number, bndHi: Float64Array, bndLo: Float64Array): void {
-    const grid = this.grid, edges = this.edges;
-    const cs: number[] = []; // pairs (s, required height)
-    const crossed: number[] = []; // (segment of the road below, its s, required deck height, index into cs)
+  private clearance(e: Edge): void {
+    const grid = this.grid, edges = this.edges, nodes = this.nodes;
+    if (nodes[e.n0].clip || nodes[e.n1].clip || e.len < 1) return;
     const bridge = e.chain === 'bridge';
+    if (!bridge && e.style.kind !== 'road') return;
+    const CLEAR_MIN = 2.2, CLEAR_SET = 2.4;
+    const gMax = e.style.kind === 'road' ? 0.12 : 0.25;
+    const tmp = { x: 0, z: 0, h: 0, i: 0 };
+    let best = 0, bestS = 0; // largest required |offset| and where
     for (let i = 0; i < e.n - 1; i++) {
       const k = e.seg0 + i;
       const ax = this.sx0[k], az = this.sz0[k], bx = this.sx1[k], bz = this.sz1[k];
@@ -700,7 +703,8 @@ export class RoadNet {
         if (seen.has(k2)) return;
         seen.add(k2);
         const f = edges[this.sEdge[k2]];
-        if (f.chain || f === e) return;
+        if (f.chain || f === e || f.hidden) return;
+        if (bridge ? !(f.style.kind === 'road' && f.style.drivable) : !(f.style.kind === 'road' || f.style.kind === 'rail')) return;
         const cx = this.sx0[k2], cz = this.sz0[k2], dx = this.sx1[k2], dz = this.sz1[k2];
         const r1x = bx - ax, r1z = bz - az, r2x = dx - cx, r2z = dz - cz;
         const den = r1x * r2z - r1z * r2x;
@@ -711,60 +715,76 @@ export class RoadNet {
         // a road attached to the bridge / tunnel end touches it at their shared node: not a crossing
         for (const nid of [e.n0, e.n1]) {
           if (f.n0 !== nid && f.n1 !== nid) continue;
-          const nd = this.nodes[nid];
+          const nd = nodes[nid];
           if (Math.hypot(ax + r1x * t - nd.x, az + r1z * t - nd.z) < 0.05) return;
         }
         const hc = this.sh0[k2] + (this.sh1[k2] - this.sh0[k2]) * u;
-        let clr: number;
-        if (bridge) {
-          clr = (f.style.kind === 'rail' ? 5.4 : f.style.kind === 'road' && f.style.prio >= 2 ? 4.5 : 2.6) + deckThickness(e.style);
-        } else {
-          clr = e.style.kind === 'road' && e.style.prio >= 2 ? 5.6 : 3.2;
-        }
-        cs.push(this.ss0[k] + t * this.slen[k], bridge ? hc + clr : hc - clr);
-        if (bridge && f.style.kind !== 'rail') crossed.push(k2, this.ss0[k2] + u * this.slen[k2], hc + clr, cs.length - 2);
+        const sc = this.ss0[k] + t * this.slen[k];
+        this.pointAt(e, sc, tmp);
+        const gap = bridge ? tmp.h - hc : hc - tmp.h;
+        if (gap >= CLEAR_MIN || gap < -1) return; // clear, or not really stacked (data noise)
+        const need = CLEAR_SET - gap;
+        if (need > best) { best = need; bestS = sc; }
       });
     }
-    if (!cs.length) return;
+    if (best <= 0) return;
+    const a = bestS, b = e.len - bestS;
+    if (Math.min(a, b) < 1 || (1.5 * best) / Math.min(a, b) > gMax) return; // cannot work: leave it
+    const sign = bridge ? 1 : -1;
     for (let i = 0; i < e.n; i++) {
-      let req = bridge ? -Infinity : Infinity;
-      for (let j = 0; j < cs.length; j += 2) {
-        const d = Math.abs(e.s[i] - cs[j]);
-        req = bridge ? Math.max(req, cs[j + 1] - g * d) : Math.min(req, cs[j + 1] + g * d);
-      }
-      if (bridge) e.h[i] = Math.max(e.h[i], Math.min(req, bndHi[i]));
-      else e.h[i] = Math.min(e.h[i], Math.max(req, bndLo[i]));
-    }
-    // a bridge that cannot climb high enough: lower the road underneath instead (underpass)
-    const tmp = { x: 0, z: 0, h: 0, i: 0 };
-    for (let j = 0; j < crossed.length; j += 4) {
-      this.pointAt(e, cs[crossed[j + 3]], tmp);
-      const deficit = crossed[j + 2] - tmp.h;
-      if (deficit <= 0.05) continue;
-      const f = edges[this.sEdge[crossed[j]]];
-      (f.dips ??= []).push(crossed[j + 1], deficit);
+      const s = e.s[i];
+      const t = s <= a ? s / a : (e.len - s) / b;
+      e.h[i] += sign * best * t * t * (3 - 2 * t);
     }
   }
 
-  /** Apply underpass dips to at-grade roads (smooth ramps, max grade ~10 % roads / 20 % paths). */
-  private applyDips(): void {
-    for (const e of this.edges) {
-      if (!e.dips) continue;
-      const g = e.style.kind === 'road' && e.style.prio >= 2 ? 0.1 : 0.2;
-      const d = e.dips;
+  /**
+   * Lower-priority ribbons running right alongside a more important one (sidewalks, cycle
+   * tracks, service lanes; gap ≤ 2.5 m, roughly parallel) take over its surface height: on a
+   * cross-slope their own flat cross-section would otherwise sit a few cm higher / lower, and the
+   * terrain strip between the two could not meet both edges. Faded out between 2.5 and 5 m gap.
+   * Processed in descending priority, so companions of companions are consistent.
+   */
+  private companions(): void {
+    const edges = this.edges, grid = this.grid;
+    const order = edges.filter((e) => !e.chain && !e.hidden && e.n >= 2 && e.style.prio < 5).sort((a, b) => b.style.prio - a.style.prio || a.id - b.id);
+    for (const e of order) {
+      let changed = false;
+      const hw = e.style.hw;
       for (let i = 0; i < e.n; i++) {
-        let dip = 0;
-        for (let j = 0; j < d.length; j += 2) {
-          const flat = 4; // level bottom under the bridge
-          const L = Math.min(45, (d[j + 1] / g) * 1.5);
-          const x = Math.abs(e.s[i] - d[j]);
-          const t = x <= flat ? 1 : x >= flat + L ? 0 : 1 - (x - flat) / L;
-          dip = Math.max(dip, d[j + 1] * t * t * (3 - 2 * t));
+        const x = e.x[i], z = e.z[i];
+        const j0 = Math.max(0, i - 1), j1 = Math.min(e.n - 1, i + 1);
+        let tx = e.x[j1] - e.x[j0], tz = e.z[j1] - e.z[j0];
+        const tl = Math.hypot(tx, tz) || 1;
+        tx /= tl; tz /= tl;
+        let bestW = 0, bestH = 0;
+        const r = hw + 5 + 5.3;
+        grid.forBox(x - r, z - r, x + r, z + r, (k) => {
+          const f = edges[this.sEdge[k]];
+          if (f === e || f.chain || f.hidden || f.style.prio <= e.style.prio) return;
+          if (Math.abs(tx * this.sdx[k] + tz * this.sdz[k]) < 0.85) return;
+          const L = this.slen[k];
+          const tp = (x - this.sx0[k]) * this.sdx[k] + (z - this.sz0[k]) * this.sdz[k];
+          if (tp < 0 || tp > L) return;
+          const px = this.sx0[k] + this.sdx[k] * tp - x, pz = this.sz0[k] + this.sdz[k] * tp - z;
+          const gap = Math.sqrt(px * px + pz * pz) - hw - f.style.hw;
+          const w = fadeW(gap, 2.5, 2.5);
+          if (w > bestW) {
+            bestW = w;
+            bestH = this.sh0[k] + ((this.sh1[k] - this.sh0[k]) * tp) / (L || 1);
+          }
+        });
+        if (bestW > 0) {
+          e.h[i] += (bestH - e.h[i]) * bestW;
+          changed = true;
         }
-        e.h[i] -= dip;
       }
+      if (changed)
+        for (let i = 0; i < e.n - 1; i++) {
+          this.sh0[e.seg0 + i] = e.h[i];
+          this.sh1[e.seg0 + i] = e.h[i + 1];
+        }
     }
-    this.syncSegHeights();
   }
 
   /** Branch direction of an edge end, pointing away from the node (over the first ~5 m). */
@@ -989,9 +1009,10 @@ export class RoadNet {
     const e = this.edges[this.sEdge[k]];
     const tu = L > 0 ? ((x - this.sx0[k]) * this.sdx[k] + (z - this.sz0[k]) * this.sdz[k]) / L : 0;
     const t = tu < 0 ? 0 : tu > 1 ? 1 : tu;
+    let h = this.sh0[k] + (this.sh1[k] - this.sh0[k]) * t;
     // beyond the ends of the edge (round caps) the profile continues with the end grade
-    const te = (tu < 0 && k === e.seg0) || (tu > 1 && k === e.seg0 + e.n - 2) ? tu : t;
-    let h = this.sh0[k] + (this.sh1[k] - this.sh0[k]) * te;
+    if (tu < 0 && k === e.seg0) h += e.g0 * tu * L;
+    else if (tu > 1 && k === e.seg0 + e.n - 2) h += e.g1 * (tu - 1) * L;
     if (e.b0 === null && e.b1 === null) return h;
     const s = this.ss0[k] + t * L;
     const b0 = e.b0, b1 = e.b1;

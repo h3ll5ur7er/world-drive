@@ -35,8 +35,18 @@ export interface RoadRules {
   stopDistance(nodeId: number, edgeId: number): number;
   /** Speed limit in m/s at arclength `s` when travelling in direction `dir` (1 = a→b, -1 = b→a); 0 = no information. */
   speedLimit(edge: GraphEdge, s: number, dir: 1 | -1): number;
-  /** Marked pedestrian crossings (zebra / signalised) on an edge: arclengths, sorted. Vehicles must give way to people on or stepping onto a zebra. */
+  /**
+   * Marked pedestrian crossings (zebra / signalised) on an edge: arclengths, sorted. Vehicles must give way to
+   * people on or stepping onto a zebra. Must return the same cached array for an edge until `version` changes
+   * (callers read it every frame).
+   */
   crossings(edge: GraphEdge): readonly number[];
+  /**
+   * Pedestrian light of the marked crossing at arclength `s` on `edge` (one of the values from crossings()):
+   * 'off' = uncontrolled zebra (vehicles give way to people waiting), otherwise vehicles follow their own signal
+   * and only wait for people actually on the carriageway. Optional: treat a missing method as 'off'.
+   */
+  crossingSignal?(edge: GraphEdge, s: number): SignalColor;
   /** Pedestrian light for crossing edge `edgeId` near node `nodeId` (or at a mid-block signalised crossing): 'off' if uncontrolled. */
   pedestrianSignal(nodeId: number, edgeId: number): SignalColor;
 }

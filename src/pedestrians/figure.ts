@@ -310,7 +310,12 @@ export interface Look {
 
 /** deterministic little hash rng */
 function seeded(seed: number): () => number {
-  let s = seed >>> 0 || 1;
+  // scramble the seed first (nearby / similar seeds must not give similar looks)
+  let h = (seed ^ 0x9e3779b9) >>> 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0;
+  h = (h ^ (h >>> 16)) >>> 0;
+  let s = h || 1;
   return () => {
     s = (s + 0x6d2b79f5) >>> 0;
     let t = s;

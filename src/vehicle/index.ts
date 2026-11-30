@@ -474,6 +474,7 @@ export class Vehicle {
       this.comp[i] = this.tuning.droopTravel;
       this.compRate[i] = 0;
       this.xGeoValid[i] = 0;
+      this.yReqValid[i] = 0;
       this.omega[i] = 0;
       this.defX[i] = this.defY[i] = 0;
       this.absScale[i] = 1;
@@ -878,7 +879,7 @@ export class Vehicle {
     const digitalT = inp.throttle === 0 || inp.throttle === 1;
     const digitalB = inp.brake === 0 || inp.brake === 1;
     let thr = digitalT ? approach(this.thrApplied, inp.throttle, (inp.throttle > this.thrApplied ? 5 : 10) * h) : inp.throttle;
-    this.brkApplied = digitalB ? approach(this.brkApplied, inp.brake, (inp.brake > this.brkApplied ? 6 : 12) * h) : inp.brake;
+    this.brkApplied = digitalB ? approach(this.brkApplied, inp.brake, (inp.brake > this.brkApplied ? 10 : 12) * h) : inp.brake;
     this.hbApplied = inp.handbrake === 0 || inp.handbrake === 1 ? approach(this.hbApplied, inp.handbrake, 10 * h) : inp.handbrake;
 
     // auto-hold after teleport until the driver takes over
@@ -969,13 +970,22 @@ export class Vehicle {
       else if (!this.running) target = this.crankT > 0 ? 0 : 1; // parked in gear holds the car
       else {
         const gin = Math.abs(this.ratio(this.gear) * this.drivenOmegaMean());
-        let rT = thr < 0.02 ? idle * 0.97 : idle + (150 + 2500 * Math.pow(thr, 0.9)) * RPM_TO_RAD;
+        let rT = thr < 0.02 ? idle * 0.97 : idle + (150 + t.launchRpm * Math.pow(thr, 0.9)) * RPM_TO_RAD;
         // once the car is fast enough for this gear, aim at the gearbox speed → the clutch closes
         const blend = smoothstep(wLow * 1.1, wLow * 1.6, gin);
         rT += (Math.max(gin, idle * 0.97) - rT) * blend;
         const tn = Math.max(this.engineT, 3);
         let e = (tn * clamp(1 + (wE - rT) / (350 * RPM_TO_RAD), 0, 1.6)) / t.clutchMaxTorque;
-        if (gin > wLow * 1.1 && Math.abs(wE - gin) < 40 * RPM_TO_RAD) e = 1;
+        // traction: while slipping, the clutch never passes more than the tyres can take
+        let grip = 0, spin = 0;
+        for (let i = 0; i < 4; i++) {
+          if (!this.driven[i] || !this.contact[i]) continue;
+          grip += this.muEff(i) * this.load[i];
+          const vx = Math.abs(this.vxC[i]);
+          spin = Math.max(spin, (Math.abs(this.omega[i]) * this.spec.wheelRadius - vx) / Math.max(vx, 3));
+        }
+        if (t.tractionControl && grip > 0) e = Math.min(e, (1.07 * t.tcsGripMargin * grip * this.spec.wheelRadius) / Math.abs(this.ratio(this.gear)) / t.clutchMaxTorque);
+        if (gin > wLow * 1.1 && Math.abs(wE - gin) < 40 * RPM_TO_RAD && spin < 0.1) e = 1;
         if (wE < wLow) e = 0;
         const v = Math.abs(this.forwardSpeed());
         if (thr < 0.02 && this.brkApplied > 0.1 && v < 1.5) e = 0; // no creep against the brake
@@ -1029,7 +1039,11 @@ export class Vehicle {
       let target = inp.steer;
       let rate = t.steerRateLow;
       if (this.assist) {
-        const lim = clamp((t.steerAssistLatAccel * sp.wheelbase) / (v * v + EPS) / sp.maxSteer, 0.12, 1);
+        // keep the demand at the grip limit of the current surface: kinematic angle for
+        // steerAssistGrip·μ·g plus a front slip angle just below the tyre's peak
+        const muF = 0.5 * (this.mu[0] + this.mu[1]) || 1;
+        const aLat = t.steerAssistGrip * muF * G;
+        const lim = clamp(((aLat * sp.wheelbase) / (v * v + EPS) + t.steerAssistSlip) / sp.maxSteer, 0.08, 1);
         target *= lim;
         rate = t.steerRateLow + (t.steerRateHigh - t.steerRateLow) * clamp(v / 30, 0, 1);
       }
@@ -1114,10 +1128,26 @@ export class Vehicle {
           }
         }
       }
-      this.nX[i] = nx; this.nY[i] = ny; this.nZ[i] = nz;
-      this.sGeo[i] = sGeom;
       const excess = -sGeom; // how far the rigid wheel would be pushed beyond the bump stop
       if (excess < minExcess) minExcess = excess;
+      // Tyre compliance / enveloping: the height the ground forces the wheel centre to
+      // may rise at most `envelopeSlope` × horizontal speed (a kerb face becomes a short
+      // ramp the tyre squashes over instead of an instant jump). Falling is not limited.
+      if (sGeom < 1e8 && -dY > 0.5) {
+        let yReq = my + dY * sGeom;
+        if (this.yReqValid[i]) {
+          const vh = Math.hypot(this.vX, this.vZ);
+          const lim = this.yReqPrev[i] + (t.envelopeSlope * vh + 0.4) * h;
+          if (yReq > lim) {
+            yReq = lim;
+            sGeom = (my - yReq) / -dY;
+          }
+        }
+        this.yReqPrev[i] = yReq;
+        this.yReqValid[i] = 1;
+      } else this.yReqValid[i] = 0;
+      this.nX[i] = nx; this.nY[i] = ny; this.nZ[i] = nz;
+      this.sGeo[i] = sGeom;
     }
     // Pending placement (teleported before ground data existed) or the ground
     // moved up under the car (terrain refinement): re-seat instead of exploding.
@@ -1132,6 +1162,7 @@ export class Vehicle {
       const R = this.rT;
       R.x = this.px; R.y = this.py + minExcess + 0.01; R.z = this.pz;
       this.body.setTranslation(R, true);
+      for (let i = 0; i < 4; i++) this.yReqValid[i] = 0;
       const v = this.body.linvel(this.rv as RAPIER.Vector);
       if (v.y < 0) {
         R.x = v.x; R.y = 0; R.z = v.z;
@@ -1162,8 +1193,9 @@ export class Vehicle {
       // digressive damper: full rate below the knee, ~35 % slope above
       const vr = Math.abs(this.compRate[i]);
       const dg = vr > t.damperKnee ? (t.damperKnee + t.damperDigressive * (vr - t.damperKnee)) / vr : 1;
+      const dgr = vr > t.damperKnee ? (t.damperKnee + t.damperDigressiveRebound * (vr - t.damperKnee)) / vr : 1;
       const cb = (front ? t.damperBumpFront : t.damperBumpRear) * dg;
-      const cr = (front ? t.damperReboundFront : t.damperReboundRear) * dg;
+      const cr = (front ? t.damperReboundFront : t.damperReboundRear) * dgr;
       // tyre = spring kt ∥ damper ct, in series with the suspension (massless node)
       const ct = t.tyreDamping / h;
       const dxg = this.xGeoValid[i] ? xGeom - this.xGeoPrev[i] : 0;
@@ -1219,6 +1251,8 @@ export class Vehicle {
   private readonly sGeo = new Float64Array(4);
   private readonly xGeoPrev = new Float64Array(4);
   private readonly xGeoValid = new Uint8Array(4);
+  private readonly yReqPrev = new Float64Array(4);
+  private readonly yReqValid = new Uint8Array(4);
   /** envelope sample offsets along the wheel heading, in units of the rolling radius */
   static readonly ENVELOPE = [-0.82, -0.45, 0.45, 0.82];
   private placePending = false;
@@ -1340,7 +1374,7 @@ export class Vehicle {
           const k = (Math.sign(Gr || 1) * (this.omega[i] * r) - Math.abs(this.vxC[i])) / Math.max(Math.abs(this.vxC[i]), 3);
           if (k > kap) kap = k;
         }
-        this.tcs = kap > 0.14 ? Math.max(0.15, this.tcs - 5 * h) : Math.min(1, this.tcs + 1.5 * h);
+        this.tcs = kap > 0.12 ? Math.max(0.4, this.tcs - 3 * h) : Math.min(1, this.tcs + 2 * h);
         thr *= this.tcs;
       }
       if (this.revMatch >= 0) {
@@ -1355,6 +1389,16 @@ export class Vehicle {
       comb = thEff * (tm + drag);
       // drivetrain losses while driving through an engaged clutch
       if (Gr !== 0) comb *= 1 - (1 - t.driveEfficiency) * this.engagement;
+      // traction control, feed-forward part: never ask the driven tyres for (much) more
+      // than they can transmit (engine torque limited like a real ESP/TCS intervention)
+      if (t.tractionControl && Gr !== 0 && this.engagement > 0.05 && thr > thIdle) {
+        let grip = 0;
+        for (let i = 0; i < 4; i++) if (this.driven[i] && this.contact[i]) grip += this.muEff(i) * this.load[i];
+        const maxNet = (t.tcsGripMargin * grip * r) / Math.abs(Gr);
+        const idleComb = thIdle * (tm + drag);
+        const cap = Math.max(maxNet + drag, idleComb);
+        if (comb > cap) comb = cap;
+      }
     }
     if (this.crankT > 0) {
       this.crankT -= h;

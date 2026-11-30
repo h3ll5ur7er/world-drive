@@ -16,6 +16,9 @@ import { ActorRegistry, makeActor, type Actor } from '../src/sim/actors';
 import type { Density, Quality, VehicleTelemetry } from '../src/core/types';
 import type { EdgePoint, GraphEdge, WorldGraph } from '../src/world/graph';
 import { Pedestrians } from '../src/pedestrians';
+import { NO_RULES, type RoadRules } from '../src/sim/rules';
+
+let clock: (t: number) => void = () => {};
 import { FigureRenderer, type PoseInput } from '../src/pedestrians/figure';
 import { BLOCK, buildTown, mulberry32, N, SynthGround, synthHeight } from '../src/pedestrians/synthetic';
 
@@ -199,6 +202,29 @@ function runTown() {
   if (sceneKind === 'kerb') {
     const e = tert[1];
     const sx = num('ks', 30);
+    if (Q.has('zebra') || Q.has('light')) {
+      // marked crossing at sx (zebra, or with a pedestrian light cycling 12 s red / 8 s green)
+      const t0 = performance.now();
+      let simT = 0;
+      const light = Q.has('light');
+      const rules: RoadRules = {
+        ...NO_RULES,
+        version: 1,
+        crossings: (x) => (x === e ? [sx] : []),
+        pedestrianSignal: (_n, id) => (light && id === e.id ? (simT % 20 < 12 ? 'red' : 'green') : 'off'),
+      };
+      peds.sim.rules = rules;
+      clock = (t) => (simT = t);
+      void t0;
+      // stripes
+      const m = new THREE.MeshLambertMaterial({ color: 0xf2f2ee });
+      for (let k = -2; k <= 2; k++) {
+        graph.pointAt(e, sx + k * 0.8, 0, EP);
+        const b = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.02, e.halfWidth * 2 - 0.4), m);
+        b.position.set(EP.x, EP.y + 0.05, EP.z);
+        scene.add(b);
+      }
+    }
     const group: ReturnType<typeof peds.sim.debugSpawn>[] = [];
     for (let i = 0; i < 5; i++) {
       const p = peds.sim.debugSpawn(e, sx + i * 0.9 - 1.8, 1, -1);
@@ -210,10 +236,13 @@ function runTown() {
 
   const dt = 1 / 30;
   const T = num('t', 20);
+  let simTime = 0;
   let ms = 0;
   let nUpd = 0;
   let maxMs = 0;
   const stepAll = (h: number) => {
+    simTime += h;
+    clock(simTime);
     player.step(h, actors);
     for (const c of cars) c.step(h, actors);
     placeCamera();

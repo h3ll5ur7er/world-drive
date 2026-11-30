@@ -312,11 +312,16 @@ describe('lifecycle', () => {
       expect(Math.hypot(c.x, c.z)).toBeGreaterThan(50);
     }
     // visible near spots are not used
-    const sim2 = makeSim(g).sim;
+    const spawnD: number[] = [];
+    const sim2 = new TrafficSim({
+      graph: g, actors: new ActorRegistry(), leftHandTraffic: false, styles: STYLE, rng: TrafficSim.seeded(7),
+      onSpawn: (c) => spawnD.push(Math.hypot(c.x, c.z)),
+    });
     sim2.target = 30;
     sim2.spawnRadius = 300;
     for (let k = 0; k < 60; k++) sim2.step(1 / 30, { x: 0, z: 0, visible: () => true });
-    for (const c of sim2.cars) expect(Math.hypot(c.x, c.z)).toBeGreaterThan(140);
+    expect(spawnD.length).toBe(30);
+    for (const d of spawnD) expect(d).toBeGreaterThan(140);
 
     // lower the density: hidden cars beyond 120 m go
     sim.target = 0;

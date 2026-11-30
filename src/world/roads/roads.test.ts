@@ -86,9 +86,13 @@ const tNode = 20; // vertex index shared with the minor road
 const specs: Spec[] = [
   { cls: 'secondary', pts: curve, name: 'Teststrasse' },
   { cls: 'minor', pts: [curve[tNode * 2], curve[tNode * 2 + 1], curve[tNode * 2] - 150, curve[tNode * 2 + 1] - 20] },
-  { cls: 'path', pts: [curve[8 * 2] - 40, curve[8 * 2 + 1] - 6, curve[8 * 2] - 12, curve[8 * 2 + 1] - 2], },
-  { cls: 'path', brunnel: 'bridge', pts: [curve[8 * 2] - 12, curve[8 * 2 + 1] - 2, curve[8 * 2] + 12, curve[8 * 2 + 1] + 2] },
-  { cls: 'path', pts: [curve[8 * 2] + 12, curve[8 * 2 + 1] + 2, curve[8 * 2] + 40, curve[8 * 2 + 1] + 6] },
+  { cls: 'path', pts: [curve[8 * 2] - 60, curve[8 * 2 + 1] - 6, curve[8 * 2] - 20, curve[8 * 2 + 1] - 2], },
+  { cls: 'path', brunnel: 'bridge', pts: [curve[8 * 2] - 20, curve[8 * 2 + 1] - 2, curve[8 * 2] + 20, curve[8 * 2 + 1] + 2] },
+  { cls: 'path', pts: [curve[8 * 2] + 20, curve[8 * 2 + 1] + 2, curve[8 * 2] + 60, curve[8 * 2 + 1] + 6] },
+  // a short footbridge over the same road: too short for a gentle crest → stays a plain interpolation
+  { cls: 'path', pts: [curve[16 * 2] - 30, curve[16 * 2 + 1], curve[16 * 2] - 5, curve[16 * 2 + 1]] },
+  { cls: 'path', brunnel: 'bridge', pts: [curve[16 * 2] - 5, curve[16 * 2 + 1], curve[16 * 2] + 5, curve[16 * 2 + 1]] },
+  { cls: 'path', pts: [curve[16 * 2] + 5, curve[16 * 2 + 1], curve[16 * 2] + 30, curve[16 * 2 + 1]] },
 ];
 
 const es = makeElevation();
@@ -150,16 +154,26 @@ describe('roads', () => {
     expect(worst).toBeLessThanOrEqual(0.005);
   });
 
-  it('stacks the footbridge over the road and honours yHint', () => {
+  it('bridges: interpolated decks, crest only inside the span when a car would be caught', () => {
     const bx = curve[16], bz = curve[17];
     const low = makeGroundHit(), top = makeGroundHit();
-    expect(A.sample(bx, bz, top)).toBe(true); // topmost = bridge deck
+    expect(A.sample(bx, bz, top)).toBe(true); // topmost = bridge deck (raised by an in-span crest)
     const road = demH(bx, bz);
     expect(A.sample(bx, bz, low, road + 0.3)).toBe(true); // car on the road below
-    expect(low.height).toBeLessThan(road + 0.3);
-    // clearance between the road (possibly lowered into an underpass) and the deck surface
-    expect(top.height - low.height).toBeGreaterThan(3);
+    expect(Math.abs(low.height - road)).toBeLessThan(0.5); // the road below is not dipped
     expect(low.onRoad).toBe(true);
+    expect(top.height - low.height).toBeGreaterThan(2.2);
+    // approaches are untouched: the path just outside the bridge follows the DEM
+    const ax = curve[16] - 25, az = curve[17] - 2.5, ah = makeGroundHit();
+    expect(A.sample(ax, az, ah)).toBe(true);
+    expect(Math.abs(ah.height - demH(ax, az))).toBeLessThan(0.5);
+    // the short bridge cannot be raised gently: a straight interpolation between its ends
+    const net = (A as any).net;
+    const short = net.edges.find((e: any) => e.chain === 'bridge' && e.len < 12);
+    expect(short).toBeTruthy();
+    const mid = short.h[short.n >> 1];
+    const lin = (short.h[0] + short.h[short.n - 1]) / 2;
+    expect(Math.abs(mid - lin)).toBeLessThan(0.05);
   });
 
   it('nearestRoad returns a right-hand lane spawn with heading along the road', () => {
@@ -218,8 +232,8 @@ describe('roads', () => {
     const top = makeGroundHit(), low = makeGroundHit();
     expect(C.sample(cx, cz, top)).toBe(true);
     const above = top.height;
-    expect(C.sample(cx, cz, low, above - 4)).toBe(true);
-    expect(above - low.height).toBeGreaterThan(3.5); // ramps limited to 12 % from the portals
+    expect(C.sample(cx, cz, low, above - 2.0)).toBe(true);
+    expect(above - low.height).toBeGreaterThan(2.2); // minimal in-span dip below the crossing road
     // terrain right next to the tunnel road (between the crossing road and the portals) is carved down
     const x = cx + 20, z = cz + 2;
     const t = C.deform(x, z, es.sampleRaw(x, z));

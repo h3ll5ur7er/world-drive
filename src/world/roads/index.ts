@@ -10,7 +10,7 @@
  *   → fillets → RoadQueries (spatial grids) → meshes.
  */
 import type * as THREE from 'three';
-import type { GroundHit, Quality, RoadClass, VectorChunk } from '../../core/types';
+import { makeGroundHit, type GroundHit, type Quality, type RoadClass, type VectorChunk } from '../../core/types';
 import type { ElevationSource } from '../../data/elevation';
 import type { EdgeInput } from '../graph';
 import { buildGraphEdges } from './graphExport';
@@ -115,13 +115,20 @@ class RoadChunkImpl implements RoadChunk {
     const flip = lht && !e.oneway;
     return {
       x: sx,
-      y: net.heightOnSeg(k, sx, sz),
+      y: this.surfaceY(k, sx, sz),
       z: sz,
       heading: flip ? Math.atan2(-fx, fz) : Math.atan2(fx, -fz),
       cls: this.classOf[e.id],
       name: e.name,
       dist: r.d,
     };
+  }
+
+  private readonly hit = makeGroundHit();
+  /** The surface sample() returns at (x,z) for the ribbon of segment k (stacked surfaces resolved by its own height). */
+  private surfaceY(k: number, x: number, z: number): number {
+    const h = this.net.heightOnSeg(k, x, z);
+    return this.queries.sample(x, z, this.hit, h + 0.5) ? this.hit.height : h;
   }
 
   graphEdges(): EdgeInput[] {
@@ -155,11 +162,7 @@ export function buildRoadChunk(
   const fil = buildFillets(net);
   const t2 = performance.now();
   const cell = opts.terrainCellSize;
-  const q = new RoadQueries(net, fil.tris, {
-    cell,
-    mCut: Math.min(cell * 1.1 + 0.3, 12),
-    mFill: Math.min(cell * 0.75 + 0.5, 8),
-  });
+  const q = new RoadQueries(net, fil.tris, { cell });
   const t3 = performance.now();
   const { group, stats } = buildMeshes(net, q, fil, { quality: opts.quality, cell });
   const t4 = performance.now();

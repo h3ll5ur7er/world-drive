@@ -18,9 +18,9 @@ export interface SurfaceProps {
 /** Indexed by `Surface`. */
 export const SURFACES: SurfaceProps[] = [
   /* Asphalt */ { mu: 1.0, rolling: 0.012, drag: 0 },
-  /* Gravel  */ { mu: 0.62, rolling: 0.03, drag: 0.02 },
-  /* Dirt    */ { mu: 0.66, rolling: 0.035, drag: 0.02 },
-  /* Grass   */ { mu: 0.45, rolling: 0.055, drag: 0.03 },
+  /* Gravel  */ { mu: 0.7, rolling: 0.02, drag: 0.01 },
+  /* Dirt    */ { mu: 0.68, rolling: 0.022, drag: 0.01 },
+  /* Grass   */ { mu: 0.6, rolling: 0.03, drag: 0.015 },
   /* Rock    */ { mu: 0.8, rolling: 0.02, drag: 0 },
   /* Sand    */ { mu: 0.5, rolling: 0.12, drag: 0.15 },
   /* Water   */ { mu: 0.35, rolling: 0.25, drag: 0.6 },
@@ -68,8 +68,12 @@ export interface VehicleTuning {
   /** damper knee speed (m/s) and the relative slope above it (digressive valving) */
   damperKnee: number;
   damperDigressive: number;
+  /** same for the rebound (extension) side */
+  damperDigressiveRebound: number;
   /** vertical tyre stiffness (N/m), in series with the suspension */
   tyreStiffness: number;
+  /** max rate (per m travelled) at which the ground may push the wheel centre up (tyre enveloping) */
+  envelopeSlope: number;
   /** vertical tyre damping (N s/m) */
   tyreDamping: number;
   /** bump-stop force while extending, as a fraction of the compressing force (hysteresis) */
@@ -139,6 +143,10 @@ export interface VehicleTuning {
   absEnabled: boolean;
   /** trims throttle when a driven wheel spins (all transmission modes) */
   tractionControl: boolean;
+  /** TCS torque limit: drive torque ≤ margin × μ × driven-axle load × r */
+  tcsGripMargin: number;
+  /** auto-clutch launch: engine speed target above idle at full throttle (rpm) */
+  launchRpm: number;
 
   // ── aero ──
   dragArea: number;
@@ -149,8 +157,9 @@ export interface VehicleTuning {
   steerRateLow: number;
   steerRateHigh: number;
   steerReturnRate: number;
-  /** assisted max steer: keeps the kinematic lateral accel under this (m/s²) */
-  steerAssistLatAccel: number;
+  /** assisted keyboard steering: max angle = kinematic angle for (grip × μ × g) + slip */
+  steerAssistGrip: number;
+  steerAssistSlip: number;
 
   // ── chassis ground contact (rollover / bottoming) ──
   groundPenaltyK: number;
@@ -183,29 +192,31 @@ export function makeTuning(spec: CarSpec, o: Partial<VehicleTuning> = {}): Vehic
     colliderLift: 0.12,
     colliderFriction: 0.4,
     colliderRestitution: 0.05,
-    bumpTravel: 0.09,
+    bumpTravel: 0.11,
     droopTravel: droop,
     springFront: kF,
     springRear: kR,
-    damperBumpFront: 0.25 * crit(kF, mF),
-    damperReboundFront: 0.45 * crit(kF, mF),
-    damperBumpRear: 0.25 * crit(kR, mR),
-    damperReboundRear: 0.45 * crit(kR, mR),
+    damperBumpFront: 0.45 * crit(kF, mF),
+    damperReboundFront: 0.75 * crit(kF, mF),
+    damperBumpRear: 0.45 * crit(kR, mR),
+    damperReboundRear: 0.75 * crit(kR, mR),
     arbFront: 0.9 * kF,
     arbRear: 0.6 * kR,
-    bumpStopZone: 0.025,
-    bumpStopRate: 3.0e7,
-    damperKnee: 0.25,
-    damperDigressive: 0.35,
+    bumpStopZone: 0.05,
+    bumpStopRate: 1.0e7,
+    damperKnee: 0.2,
+    damperDigressive: 0.2,
+    damperDigressiveRebound: 0.5,
     tyreStiffness: 220000,
-    tyreDamping: 1500,
-    bumpStopRebound: 0.25,
+    tyreDamping: 2000,
+    envelopeSlope: 0.5,
+    bumpStopRebound: 0.1,
     forceHeight: 0.12,
     wheelInertia: 1.0,
     longStiffness: 24,
-    latStiffness: 17,
+    latStiffness: 22,
     relaxLong: 0.12,
-    relaxLat: 0.35,
+    relaxLat: 0.25,
     lowSpeedDamping: 0.5,
     lowSpeedFade: 4,
     slideRatio: 0.8,
@@ -249,12 +260,15 @@ export function makeTuning(spec: CarSpec, o: Partial<VehicleTuning> = {}): Vehic
     handbrakeTorque: 2200,
     absEnabled: true,
     tractionControl: true,
+    tcsGripMargin: 0.92,
+    launchRpm: 1700,
     dragArea: 0.32 * 2.2,
     airDensity: 1.225,
     steerRateLow: 2.6,
     steerRateHigh: 1.1,
     steerReturnRate: 3.2,
-    steerAssistLatAccel: 13,
+    steerAssistGrip: 0.85,
+    steerAssistSlip: 0.07,
     groundPenaltyK: 1.5e5,
     groundPenaltyC: 9000,
     groundFriction: 0.5,

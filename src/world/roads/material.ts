@@ -77,6 +77,7 @@ varying vec2 vRoadXZ;
 
 const FRAG_HEAD = /* glsl */ `
 uniform sampler2D uRoadGrain;
+uniform float uRoadDepthBias;
 varying vec4 vMark;
 varying vec2 vTrim;
 varying vec2 vRoadXZ;
@@ -153,20 +154,29 @@ function makeLayerMat(layer: number): THREE.MeshStandardMaterial {
     vertexColors: true,
     roughness: 0.93,
     metalness: 0,
-    polygonOffset: layer > 0,
-    polygonOffsetFactor: -0.4 * layer,
-    polygonOffsetUnits: -1.5 * layer,
+    polygonOffset: true,
+    polygonOffsetFactor: -0.4 * layer - 0.2,
+    polygonOffsetUnits: -1.5 * layer - 1,
   });
   m.name = `road-layer-${layer}`;
   const grain = grainTex!;
+  // The game renders with a logarithmic depth buffer (gl_FragDepth is written), which makes
+  // polygonOffset ineffective: layer ordering is done with a small relative depth bias instead
+  // (pulls the fragment towards the camera by a fraction of its distance).
+  const bias = 4e-5 + layer * 2.5e-5;
   m.onBeforeCompile = (sh) => {
     sh.uniforms.uRoadGrain = { value: grain };
+    sh.uniforms.uRoadDepthBias = { value: bias };
     sh.vertexShader = VERT_HEAD + sh.vertexShader.replace(
       '#include <begin_vertex>',
       '#include <begin_vertex>\n vMark = aMark; vTrim = aTrim; vRoadXZ = (modelMatrix * vec4(transformed, 1.0)).xz;',
     );
     sh.fragmentShader = FRAG_HEAD + sh.fragmentShader
       .replace('#include <color_fragment>', '#include <color_fragment>\n' + FRAG_BODY)
+      .replace(
+        '#include <logdepthbuf_fragment>',
+        '#include <logdepthbuf_fragment>\n#if defined( USE_LOGARITHMIC_DEPTH_BUFFER )\n if (vIsPerspective != 0.0) gl_FragDepth += log2(1.0 - uRoadDepthBias) * logDepthBufFC * 0.5;\n#endif',
+      )
       .replace(
         '#include <roughnessmap_fragment>',
         '#include <roughnessmap_fragment>\n roughnessFactor = mix(roughnessFactor, 0.62, max(rdPaint, rdWet * 0.35));',

@@ -794,29 +794,7 @@ export class PedSim {
     const st = p.steps[p.stepLen++];
     st.kind = STEP_CROSS;
     st.edge = e;
-    st.ctl = CTL_NONE;
-    st.node = node;
-    const R = this.rules;
-    if (R && e.kind === 'road') {
-      // snap to a marked crossing close by
-      const cr = R.crossings(e);
-      for (let i = 0; i < cr.length; i++)
-        if (Math.abs(cr[i] - s) <= 4) {
-          s = cr[i];
-          st.ctl = CTL_ZEBRA;
-          break;
-        }
-      // pedestrian light: at a junction arm, or at a marked crossing (then: the nearer end node)
-      let nd = node;
-      const dA = s;
-      const dB = e.length - s;
-      if (nd < 0 && (st.ctl === CTL_ZEBRA || Math.min(dA, dB) < 20)) nd = dA <= dB ? e.a : e.b;
-      if (nd >= 0 && R.pedestrianSignal(nd, e.id) !== 'off') {
-        st.ctl = CTL_SIGNAL;
-        st.node = nd;
-      }
-    }
-    st.s = s;
+    st.s = this.crossControl(st, e, s, node, 4, (p.spread - 0.5) * 1.8);
     st.fromLat = kerbLateral(e, sigmaFrom);
     st.toLat = kerbLateral(e, -sigmaFrom);
   }
@@ -840,7 +818,8 @@ export class PedSim {
         return;
       }
       p.cEdge = st.road;
-      p.cCtl = CTL_NONE;
+      p.cCtl = st.ctl;
+      p.cNode = st.node;
       p.c0x = st.gx;
       p.c0z = st.gz;
       p.c1x = st.hx;
@@ -980,6 +959,13 @@ export class PedSim {
     this.graph.pointAt(e, sFar, p.lat, EP);
     st.hx = EP.x;
     st.hz = EP.z;
+    // footway crossings are usually the marked ones
+    const hit = this.graph.nearestEdge((st.gx + st.hx) * 0.5, (st.gz + st.hz) * 0.5, 15, 'road');
+    if (hit && hit.edge === st.road) this.crossControl(st, st.road, hit.s, -1, 6);
+    else {
+      st.ctl = CTL_NONE;
+      st.node = -1;
+    }
     this.pushLane(p, e, Math.max(0, Math.min(e.length, sFar)), p.dir, p.sigma);
     this.nextStep(p);
   }
@@ -1074,6 +1060,36 @@ export class PedSim {
     return pc;
   }
 
+  /**
+   * Control of a crossing of road `e` at arclength `s`: a marked crossing within
+   * `snap` m (zebra; `s` snaps to it) and/or a pedestrian light — at a junction arm
+   * (`node`), or at a marked crossing / near an end (then the nearer end node).
+   * Writes st.ctl / st.node, returns the (snapped) arclength.
+   */
+  private crossControl(st: Step, e: GraphEdge, s: number, node: number, snap: number, spreadOff = 0): number {
+    st.ctl = CTL_NONE;
+    st.node = node;
+    const R = this.rules;
+    if (!R || e.kind !== 'road') return s;
+    const cr = R.crossings(e);
+    for (let i = 0; i < cr.length; i++)
+      if (Math.abs(cr[i] - s) <= snap) {
+        // people spread over the width of the marked crossing
+        s = Math.max(0, Math.min(e.length, cr[i] + spreadOff));
+        st.ctl = CTL_ZEBRA;
+        break;
+      }
+    let nd = node;
+    const dA = s;
+    const dB = e.length - s;
+    if (nd < 0 && (st.ctl === CTL_ZEBRA || Math.min(dA, dB) < 20)) nd = dA <= dB ? e.a : e.b;
+    if (nd >= 0 && R.pedestrianSignal(nd, e.id) !== 'off') {
+      st.ctl = CTL_SIGNAL;
+      st.node = nd;
+    }
+    return s;
+  }
+
   /** Where to cross `B` near `node`: a marked crossing within reach along the kerb, else `d` from the node. */
   private junctionCrossS(B: GraphEdge, node: number, d: number): number {
     const def = sFromNode(B, node, d);
@@ -1137,7 +1153,7 @@ export class PedSim {
     if (iE < 0 || k < 2) {
       // dead end: turn back, sometimes over to the other side first
       this.resetPlan(p);
-      if (E.kind === 'road' && crossable(E) && this.rng() < 0.4) {
+      if (E.kind === 'road' && crossable(E) && this.rng() < 0.4 && this.sideOk(E, -p.sigma)) {
         this.pushCross(p, E, p.s, p.sigma);
         this.pushLane(p, E, p.s, -p.dir, -p.sigma);
         this.nextStep(p);
@@ -1555,7 +1571,18 @@ export class PedSim {
         } else {
           a.vx = p.vx;
           a.vz = p.vz;
-          a.heading = p.mode === MODE_CROSS ? Math.atan2(p.c1x - p.c0x, -(p.c1z - p.c0z)) : p.yaw;
+          a.heading = p.yaw;
+          if (p.mode === MODE_CROSS) {
+            // intended crossing velocity (cars can tell where they are going from the first step)
+            const dx = p.c1x - p.x;
+            const dz = p.c1z - p.z;
+            const L = Math.sqrt(dx * dx + dz * dz);
+            if (L > 0.05) {
+              a.vx = (dx / L) * p.cSpeed;
+              a.vz = (dz / L) * p.cSpeed;
+            }
+            a.heading = Math.atan2(p.c1x - p.c0x, -(p.c1z - p.c0z));
+          }
         }
       }
     }

@@ -70,6 +70,8 @@ const MAXP = 16;
 /** lookahead samples */
 const MAXS = 64;
 const B_COMF = 2.0;
+/** deceleration planned for slowing before curves / lower limits (tracking keeps headroom up to 2.5) */
+const B_PLAN = 1.6;
 const A_LAT = 2.0;
 const B_MAX = 8;
 /** junction gap acceptance: required margin after we clear, s */
@@ -79,7 +81,7 @@ const STOP_BACK = 1.0;
 /** half width of a marked pedestrian crossing along the road, m */
 const CROSS_HALF = 2.0;
 /** comfortable braking used when stopping at a line (signal, stop sign, crossing), m/s² */
-const B_LINE = 1.8;
+const B_LINE = 1.3;
 /** amber: stop only if it needs no more than this deceleration, m/s² */
 const B_AMBER = 3.0;
 const SPAWN_MIN_HIDDEN = 50;
@@ -143,6 +145,8 @@ export class SimCar {
   /** stop sign: already came to a full stop at the line for the current junction */
   stopDone = false;
   stopTimer = 0;
+  /** waiting because of a rule (red light, stop sign, crossing) or queued behind such a car: not "stuck" */
+  ruleWait = false;
   vLimit = 10;
   // junction
   jp: Piece | null = null;
@@ -363,6 +367,7 @@ export class TrafficSim {
     c.gap = c.stopGap = c.leadDist = c.ruleGap = c.crossGap = Infinity;
     c.stopDone = false;
     c.stopTimer = 0;
+    c.ruleWait = false;
     c.leadV = 0;
     c.thinkAcc = 1;
     c.acc = 0;
@@ -740,7 +745,9 @@ export class TrafficSim {
     for (let i = 0; i < ns; i++) {
       if (j < i) j = i;
       while (j < ns - 1 && SD[j] - SD[i] < 6) j++;
-      const dd = SD[i] > c.hl ? SD[i] - c.hl : 0;
+      // (front bumper reaches the point; 0.4 s earlier to absorb the tracking lag)
+      const dd0 = SD[i] - c.hl - 0.4 * v;
+      const dd = dd0 > 0 ? dd0 : 0;
       let vc = SV[i];
       if (j > i) {
         const cr = STX[i] * STZ[j] - STZ[i] * STX[j];
@@ -752,7 +759,7 @@ export class TrafficSim {
           if (vk < vc) vc = vk;
         }
       }
-      const va = Math.sqrt(vc * vc + 2 * B_COMF * dd);
+      const va = Math.sqrt(vc * vc + 2 * B_PLAN * dd);
       if (va < vl) vl = va;
     }
     if (vl < 1.5) vl = 1.5;
@@ -1003,8 +1010,49 @@ export class TrafficSim {
       }
     }
     c.indicator = c.hit > 0 ? 2 : ind;
-    if (jp && !c.committed) {
-      const gStop = c.jDist - c.hl - STOP_BACK;
+    c.ruleGap = c.crossGap;
+    let ruleWait = c.crossGap < 5;
+    // posted control: stop at red / at a stop sign before any right-of-way reasoning
+    const R = this.rules;
+    const posted = R !== null && jp !== null && jp.control !== 'none';
+    let hold = false;
+    if (posted && !c.committed) {
+      const gR = c.jDist - jp!.stopExtra - c.hl - 0.3; // front bumper → posted line
+      if (jp!.control === 'signal') {
+        const col = R!.signalAt(jp!.node, jp!.inEdge);
+        if (col === 'red' || col === 'redamber') hold = true;
+        else if (col === 'amber') {
+          // dilemma zone: stop only if that is comfortable, otherwise clear the junction
+          hold = gR > 0 && (c.v * c.v) / (2 * Math.max(gR, 0.1)) <= B_AMBER;
+        } else if (col === 'green' && gR > 0) {
+          // about to change before we get there: ease off early instead of braking hard later
+          const tc = R!.signalChangeIn(jp!.node, jp!.inEdge);
+          if (tc < 4 && tc < gR / Math.max(c.v, 1) && (c.v * c.v) / (2 * gR) < 1.5) hold = true;
+        }
+      } else if (jp!.control === 'stop' && !c.stopDone) {
+        hold = true;
+        if (gR < 1.2 && c.v < 0.15) {
+          c.stopTimer += dt;
+          if (c.stopTimer >= 1.0) c.stopDone = true;
+        } else c.stopTimer = 0;
+      }
+      if (hold) {
+        const g = gR > 0 ? gR : 0;
+        if (g < c.ruleGap) c.ruleGap = g;
+        c.holding = false;
+        if (g < 5) ruleWait = true;
+      }
+    }
+    if (!ruleWait && c.blocker > 0 && c.gap < 5) {
+      for (const o of this.cars)
+        if (o.id === c.blocker) {
+          ruleWait = o.ruleWait;
+          break;
+        }
+    }
+    c.ruleWait = ruleWait;
+    if (jp && !c.committed && !hold) {
+      const gStop = posted ? c.jDist - jp.stopExtra - c.hl - 0.3 : c.jDist - c.hl - STOP_BACK;
       if (gStop < 90) {
         let go = this.mayGo(c, jp, gStop, c.jDist);
         if (go && c.jp2) go = this.mayGo(c, c.jp2, gStop, c.jDist2);
@@ -1029,13 +1077,21 @@ export class TrafficSim {
     const r = v / v0;
     const free = 1 - r * r * r * r;
     let acc = a * free;
-    if (acc < -B_COMF * 1.5) acc = -B_COMF * 1.5;
+    // above the look-ahead speed profile (curve, slower road, lower limit ahead): track it
+    if (v > v0) acc = Math.max(-2.5, (v0 - v) / 0.3);
     const sqab = 2 * Math.sqrt(a * B_COMF);
     if (c.gap < Infinity) {
       const s = c.gap > 0.1 ? c.gap : 0.1;
       const ss = c.s0 + Math.max(0, v * c.T + (v * (v - c.leadV)) / sqab);
       const q = ss / s;
-      const al = a * (free - q * q);
+      let al = a * (free - q * q);
+      if (al < -B_COMF) {
+        // IDM over-brakes when closing in on a slowing queue: brake only as hard as needed to stop
+        // s0 behind where the leader will stop (assuming it can brake at 3 m/s²)
+        const room = c.gap - c.s0 + (c.leadV * c.leadV) / 6;
+        const need = room > 0.1 ? (v * v) / (2 * room) : B_MAX;
+        if (-1.1 * need > al) al = -1.1 * need;
+      }
       if (al < acc) acc = al;
     }
     if (c.stopGap < Infinity) {
@@ -1045,8 +1101,20 @@ export class TrafficSim {
       const al = a * (free - q * q);
       if (al < acc) acc = al;
     }
+    if (c.ruleGap < Infinity) {
+      // stop at a line with (nearly) constant comfortable deceleration
+      const s = c.ruleGap - 0.1 > 0.01 ? c.ruleGap - 0.1 : 0.01;
+      const bReq = (v * v) / (2 * s);
+      let al: number;
+      if (bReq >= B_LINE) al = -bReq;
+      else {
+        const vT = Math.sqrt(2 * B_LINE * s);
+        al = Math.min(a * free, vT - v);
+      }
+      if (al < acc) acc = al;
+    }
     if (acc < -B_MAX) acc = -B_MAX;
-    if (c.gap < 0.3 || c.stopGap < 0.05) acc = Math.min(acc, -B_MAX);
+    if (c.gap < 0.3 || c.stopGap < 0.05 || c.ruleGap < 0.05) acc = Math.min(acc, -B_MAX);
     c.acc = acc;
   }
 
@@ -1078,6 +1146,15 @@ export class TrafficSim {
     const isPlayer = e.car === null;
     const sameArm = q.inEdge === p.inEdge && q.inDir === p.inDir;
     if (sameArm && (isPlayer || q.inLane === p.inLane)) return false; // following: car following handles it
+    if (this.rules && q.control === 'signal' && !e.committed) {
+      // traffic held by its red light is no threat (the player only once actually stopping for it)
+      const col = this.rules.signalAt(e.node, q.inEdge);
+      if (col === 'red' || col === 'redamber') {
+        if (!isPlayer) return false;
+        const pl = this.player!;
+        if (Math.hypot(pl.vx, pl.vz) < 2) return false;
+      } else if (col === 'amber' && !isPlayer && e.car!.ruleGap < Infinity) return false;
+    }
     let la: number, lb: number, ehl: number, ev: number;
     if (isPlayer) {
       const pl = this.player!;
@@ -1164,6 +1241,16 @@ export class TrafficSim {
       if (pa.laneChange !== pb.laneChange) return pa.laneChange;
       return this.tie(c, e);
     }
+    if (this.rules) {
+      const ca = pa.control, cb = pb.control;
+      if (ca === 'signal' && cb === 'signal') {
+        // both on green (permissive): a car turning across oncoming traffic gives way
+        return this.oncomingRule(c, pa, e, true);
+      }
+      if (ca === 'signal' || cb === 'signal') return cb === 'signal';
+      const la = level(ca), lb = level(cb);
+      if (la !== lb) return la < lb;
+    }
     if (pb.ring && !pa.ring) return true;
     if (pa.ring && !pb.ring) return false;
     if (pb.rank > pa.rank) return true;
@@ -1179,6 +1266,22 @@ export class TrafficSim {
     if (ang < -0.6 && ang > -2.6) return false;
     if (Math.abs(ang) <= 0.6) {
       // oncoming: the one turning across the other's path gives way
+      const aAcross = pa.turn * sgn < -0.35 || pa.uturn;
+      const bAcross = e.car ? pb.turn * sgn < -0.35 || pb.uturn : false;
+      if (aAcross !== bAcross) return aAcross;
+    }
+    return this.tie(c, e);
+  }
+
+  /** Oncoming (or any) pair without a priority difference: the one turning across gives way, else tie. */
+  private oncomingRule(c: SimCar, pa: Piece, e: Entry, _signal: boolean): boolean {
+    const pb = e.piece;
+    const vx = -pb.ax, vz = -pb.az;
+    const dx = pa.ax, dz = pa.az;
+    const sgn = this.lht ? -1 : 1;
+    const side = (vx * -dz + vz * dx) * sgn;
+    const fwd = vx * dx + vz * dz;
+    if (Math.abs(Math.atan2(side, fwd)) <= 0.6) {
       const aAcross = pa.turn * sgn < -0.35 || pa.uturn;
       const bAcross = e.car ? pb.turn * sgn < -0.35 || pb.uturn : false;
       if (aAcross !== bAcross) return aAcross;
@@ -1223,6 +1326,7 @@ export class TrafficSim {
       e.holding = false;
       pp.inEdge = -1;
       pp.inDir = 0;
+      pp.control = 'none';
       return e;
     }
     let best: GraphEdge | null = null;
@@ -1257,6 +1361,7 @@ export class TrafficSim {
     e.wait = this.playerStop;
     e.id = 0;
     pp.inEdge = best.id;
+    pp.control = this.rules ? this.rules.controlAt(nodeId, best.id) : 'none';
     pp.inDir = best.b === nodeId ? 1 : -1;
     pp.inLane = -1;
     pp.rank = best.rank;
@@ -1280,7 +1385,8 @@ export class TrafficSim {
     } else v += c.acc * dt;
     if (!(v > 0)) v = 0;
     let ds = v * dt;
-    const lim = (c.gap < c.stopGap ? c.gap : c.stopGap) - 0.1;
+    let lim = (c.gap < c.stopGap ? c.gap : c.stopGap) - 0.1;
+    if (c.ruleGap - 0.1 < lim) lim = c.ruleGap - 0.1;
     if (ds > lim) {
       ds = lim > 0 ? lim : 0;
       v = Math.min(v, ds / dt);
@@ -1289,11 +1395,13 @@ export class TrafficSim {
     c.brake = c.acc < -0.7 || v < 0.3 || c.hit > 0;
     c.gap -= ds;
     c.stopGap -= ds;
+    c.ruleGap -= ds;
     c.leadDist -= ds;
     c.jDist -= ds;
     c.jDist2 -= ds;
-    if (v < 0.2) c.stuck += dt;
-    else c.stuck = 0;
+    if (v < 0.2) {
+      if (!c.ruleWait) c.stuck += dt;
+    } else c.stuck = 0;
     this.advance(c, ds);
     if (c.prevActive) {
       c.prevDist += ds;
@@ -1321,6 +1429,7 @@ export class TrafficSim {
     c.backUp -= du;
     c.gap += du;
     c.stopGap += du;
+    c.ruleGap += du;
     c.jDist += du;
     c.jDist2 += du;
     c.leadDist += du;
@@ -1505,6 +1614,11 @@ export class TrafficSim {
   static overlap(a: SimCar, b: SimCar, inflate = 0): boolean {
     return obbOverlap(a.x, a.z, a.tx, a.tz, a.hl + inflate, a.hw + inflate, b.x, b.z, b.tx, b.tz, b.hl, b.hw);
   }
+}
+
+/** Right-of-way level of a posted control: give way / stop < nothing posted < priority road. */
+function level(k: Control): number {
+  return k === 'giveway' || k === 'stop' ? 0 : k === 'priority' ? 2 : 1;
 }
 
 /** extra sideways sweep of a long vehicle's overhangs in a turn, m */

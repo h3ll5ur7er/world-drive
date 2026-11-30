@@ -11,6 +11,8 @@
  *   player=1                put a stationary player car on the main road west of the junction (cars queue behind it)
  *   live=1                  keep simulating in real time (default: frozen after warm-up, for screenshots)
  *   bench=1                 measure update() CPU time over 600 frames
+ *   signals=1               traffic lights at the main-road junction (100,0) (coloured markers = light state),
+ *                           a zebra on the main road at x=60 with a pedestrian waiting (ped=0 to remove), 30 km/h on minor roads
  * Exposes window.__traffic, window.__stats, window.__ready.
  */
 import RAPIER from '@dimforge/rapier3d-compat';
@@ -21,6 +23,9 @@ import type { Density, GroundHit, GroundSampler, Quality, VehicleTelemetry } fro
 import { ActorRegistry, makeActor } from '../src/sim/actors';
 import { Traffic } from '../src/traffic';
 import { buildTown } from '../src/traffic/testgraph';
+import { armDir, trimAt } from '../src/traffic/path';
+import type { Control, RoadRules, SignalColor } from '../src/sim/rules';
+import type { GraphEdge } from '../src/world/graph';
 
 const P = new URLSearchParams(location.search);
 const night = P.get('night') === '1';
@@ -110,6 +115,67 @@ const ground: GroundSampler = {
   scene.add(road);
 }
 
+// ── road rules (signals=1)
+const signals = P.get('signals') === '1';
+let rules: (RoadRules & { time: number }) | undefined;
+const markers: { mesh: THREE.Mesh; node: number; edge: number }[] = [];
+if (signals) {
+  const node = [...graph.nodes.values()].find((n) => Math.hypot(n.x - 100, n.z) < 1)!;
+  const D = { x: 0, z: 0 };
+  const group = new Map<number, number>();
+  for (const id of node.edges) {
+    armDir(graph.edges.get(id)!, node.id, D);
+    group.set(id, Math.abs(D.x) > Math.abs(D.z) ? 0 : 1); // main road (east-west) = group 0
+  }
+  const zebra = graph.nearestEdge(60, 0, 5)!;
+  const phase = (t0: number, g: number): [SignalColor, number] => {
+    const T = 50;
+    const t = (((t0 - g * 25) % T) + T) % T;
+    return t < 20 ? ['green', 20 - t] : t < 23 ? ['amber', 23 - t] : t < 48 ? ['red', 48 - t] : ['redamber', 50 - t];
+  };
+  const R = {
+    version: 1,
+    time: 0,
+    controlAt: (n: number, e: number): Control => (n === node.id && group.has(e) ? 'signal' : 'none'),
+    signalAt: (n: number, e: number): SignalColor => (n === node.id && group.has(e) ? phase(R.time, group.get(e)!)[0] : 'off'),
+    signalChangeIn: (n: number, e: number) => (n === node.id && group.has(e) ? phase(R.time, group.get(e)!)[1] : Infinity),
+    stopDistance: () => 0,
+    speedLimit: (e: GraphEdge) => (e.rank < 4 ? 30 / 3.6 : 0),
+    crossings: (e: GraphEdge) => (e === zebra.edge ? [zebra.s] : []),
+    pedestrianSignal: (): SignalColor => 'off',
+  };
+  rules = R;
+  // light markers: a post with a lamp on the right of each approach, at its stop line
+  for (const id of node.edges) {
+    const e = graph.edges.get(id)!;
+    armDir(e, node.id, D);
+    const d = trimAt(graph, node, e) + 1.5;
+    const x = node.x + D.x * d + -D.z * -(e.halfWidth + 0.6), z = node.z + D.z * d + D.x * -(e.halfWidth + 0.6);
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 3), new THREE.MeshStandardMaterial({ color: 0x333333 }));
+    post.position.set(x, h(x, z) + 1.5, z);
+    const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.35, 12, 8), new THREE.MeshBasicMaterial({ color: 0x00ff00 }));
+    lamp.position.set(x, h(x, z) + 3.2, z);
+    scene.add(post, lamp);
+    markers.push({ mesh: lamp, node: node.id, edge: id });
+  }
+  // zebra stripes
+  const zp = { x: 0, y: 0, z: 0, tx: 0, tz: 0 };
+  graph.pointAt(zebra.edge, zebra.s, 0, zp);
+  const stripes = new THREE.Group();
+  for (let i = -3; i <= 3; i++) {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(3, 0.5), new THREE.MeshBasicMaterial({ color: 0xeeeeee }));
+    m.rotation.x = -Math.PI / 2;
+    m.position.set(zp.x, zp.y + 0.04, zp.z + i * 1.0);
+    stripes.add(m);
+  }
+  scene.add(stripes);
+}
+const COLORS: Record<SignalColor, number> = { off: 0x222222, green: 0x00ff40, amber: 0xffa000, red: 0xff1010, redamber: 0xff5000 };
+function updateMarkers() {
+  if (!rules) return;
+  for (const m of markers) (m.mesh.material as THREE.MeshBasicMaterial).color.setHex(COLORS[rules.signalAt(m.node, m.edge)]);
+}
+
 // ── camera
 const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.5, 3000);
 const VIEWS: Record<string, number[]> = {
@@ -140,6 +206,7 @@ const traffic = new Traffic({
   density: (P.get('density') as Density) ?? 'busy',
   leftHandTraffic: P.get('lht') === '1',
   toast: (t) => toasts.push(t),
+  rules,
 });
 traffic.setNight(night);
 const tel = {
@@ -160,6 +227,23 @@ if (P.get('player') === '1') {
   box.castShadow = true;
   scene.add(box);
 }
+// a pedestrian at the zebra on a 20 s cycle: waits at the south kerb 4 s, walks across, leaves
+let movePed = (_t: number) => {};
+if (signals && P.get('ped') !== '0') {
+  const ped = actors.add(makeActor('pedestrian', 0.3, 0.3));
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.25, 1.75), new THREE.MeshStandardMaterial({ color: 0x2050c0 }));
+  body.castShadow = true;
+  scene.add(body);
+  movePed = (t: number) => {
+    const c = t % 20;
+    ped.x = 60;
+    ped.z = c < 4 ? 4.55 : c < 11 ? 4.55 - (c - 4) * 1.3 : -40;
+    ped.vz = c >= 4 && c < 11 ? -1.3 : 0;
+    ped.heading = 0;
+    body.position.set(ped.x, h(ped.x, ped.z) + 0.9, ped.z);
+    body.visible = c < 11;
+  };
+}
 const W = window as unknown as Record<string, unknown>;
 W.__traffic = traffic;
 
@@ -176,6 +260,8 @@ if (P.get('showroom') === '1') {
 }
 const warm = Number(P.get('t') ?? (P.get('showroom') === '1' ? 0.1 : 40));
 for (let k = 0; k < warm * 30; k++) {
+  if (rules) rules.time = k / 30;
+  movePed(k / 30);
   traffic.update(tel, 1 / 30, camera);
   physics.step();
 }
@@ -192,6 +278,7 @@ if (P.get('bench') === '1') {
   for (let k = 0; k < N; k++) traffic.update(tel, 1 / 60, camera);
   stats.benchMsPerUpdate = Math.round(((performance.now() - t0) / N) * 1000) / 1000;
 }
+updateMarkers();
 renderer.render(scene, camera);
 renderer.info.autoReset = false;
 renderer.info.reset();
@@ -208,6 +295,9 @@ function frame(now: number) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
   if (P.get('live') === '1') {
+    if (rules) rules.time += dt;
+    if (rules) movePed(rules.time);
+    updateMarkers();
     traffic.update(tel, dt, camera);
     physics.step();
   }

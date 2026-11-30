@@ -21,18 +21,12 @@ export interface FillTris {
 export interface DeformParams {
   /** terrain grid cell size */
   cell: number;
-  /** hard zone beyond the ribbon edge (cut side) */
-  mCut: number;
-  /** fully-filled zone beyond the ribbon edge (fill side) */
-  mFill: number;
 }
 
-/** terrain sits this far below road ribbons (roads have skirts) */
-const ROAD_DEPTH = 0.15;
-/** paths / tracks-less strips / rail beds have no skirts: keep the terrain just below */
-const PATH_DEPTH = 0.07;
+/** terrain vertices near a ribbon sit this far below the road surface extended to them */
+const EDGE_EPS = 0.03;
 /** stride of the packed deform segment array */
-const DP = 12;
+const DP = 15;
 
 export class RoadQueries {
   readonly net: RoadNet;
@@ -40,8 +34,8 @@ export class RoadQueries {
   readonly dg: Grid;
   readonly fills: FillTris;
   private readonly nSeg: number;
-  private readonly mCut: number;
-  private readonly mFill: number;
+  /** exact zone beyond the ribbon edge: every terrain triangle touching a ribbon has its vertices in it */
+  private readonly apron: number;
   private readonly cell: number;
   /** per-edge: deform influence beyond the ribbon edge */
   private readonly eInf: Float64Array;
@@ -52,6 +46,8 @@ export class RoadQueries {
   private readonly dDist = new Float64Array(48);
   private readonly dT = new Float64Array(48);
   private readonly dKind = new Float64Array(48);
+  private readonly dFan = new Float64Array(48);
+  private readonly dPrio = new Float64Array(48);
   private dp!: Float64Array;
   private dEdgeOf!: Int32Array;
   private readonly gEdge = new Int32Array(32);
@@ -59,6 +55,8 @@ export class RoadQueries {
   private readonly gD = new Float64Array(32);
   private readonly gItem = new Int32Array(32);
   private readonly dS0 = new Float64Array(48);
+  /** tolerance on caps from ribbons other than the vertex owner (trade-off poke ↔ edge step) */
+  capTol = 0;
   /** diagnostics: when set, deform() appends its candidates here */
   debug: [string, number, number, number][] | null = null;
 
@@ -66,9 +64,8 @@ export class RoadQueries {
     this.net = net;
     this.fills = fills;
     this.nSeg = net.nSeg;
-    this.mCut = p.mCut;
-    this.mFill = p.mFill;
     this.cell = p.cell;
+    this.apron = p.cell * Math.SQRT2 + 0.1;
     const b = net.bounds;
     const M = 45;
     const nS = net.nSeg;
@@ -95,8 +92,8 @@ export class RoadQueries {
     // ── deform grid: segments with their influence radius
     this.eInf = new Float64Array(net.edges.length);
     for (const e of net.edges) {
-      const blend = e.chain === 'tunnel' ? 25 : e.chain ? 3 : 8;
-      this.eInf[e.id] = Math.max(this.mCut, this.mFill, this.cell * 1.42) + blend;
+      const blend = e.chain ? 0.5 : 8;
+      this.eInf[e.id] = this.cell * 1.42 + blend;
     }
     this.eLim = new Float64Array(net.edges.length);
     for (const e of net.edges) this.eLim[e.id] = e.style.hw + this.eInf[e.id];
@@ -118,18 +115,36 @@ export class RoadQueries {
     for (const e of net.edges) {
       if (e.n < 2) continue;
       const ch = e.chain;
-      const depth = ch === 'bridge' ? 0.35 : ch === 'pier' ? 0.8 : e.style.kind === 'road' ? ROAD_DEPTH : PATH_DEPTH;
       const kind = ch === 'bridge' || ch === 'pier' ? 2 : ch === 'tunnel' ? 1 : 0;
-      let hPrev = net.heightOnSeg(e.seg0, e.x[0], e.z[0]);
-      for (let i = 0; i < e.n - 1; i++) {
+      const depth = ch === 'bridge' ? 0.35 : ch === 'pier' ? 0.8 : EDGE_EPS;
+      // blended centreline heights + slack for sags: a terrain triangle (chord ≤ cell·√2)
+      // spanning a concave profile lies above the curve by ≈ κ·chord²/8
+      const n = e.n;
+      const hb = new Float64Array(n);
+      for (let i = 0; i < n; i++) hb[i] = net.heightOnSeg(e.seg0 + Math.min(i, n - 2), e.x[i], e.z[i]);
+      const slack = new Float64Array(n);
+      const chord = this.cell * Math.SQRT2;
+      if (kind !== 2)
+        for (let i = 1; i < n - 1; i++) {
+          const l0 = e.s[i] - e.s[i - 1], l1 = e.s[i + 1] - e.s[i];
+          if (l0 < 1e-6 || l1 < 1e-6) continue;
+          const kap = ((hb[i + 1] - hb[i]) / l1 - (hb[i] - hb[i - 1]) / l0) / ((l0 + l1) / 2);
+          if (kap <= 0) continue;
+          const sl = Math.min(0.3, (kap * chord * chord) / 8);
+          for (let j = i; j >= 0 && e.s[i] - e.s[j] <= chord; j--) if (sl > slack[j]) slack[j] = sl;
+          for (let j = i + 1; j < n && e.s[j] - e.s[i] <= chord; j++) if (sl > slack[j]) slack[j] = sl;
+        }
+      for (let i = 0; i < n - 1; i++) {
         const k = e.seg0 + i;
-        const hNext = net.heightOnSeg(k, e.x[i + 1], e.z[i + 1]);
         const o = k * DP;
+        const hPrev = hb[i], hNext = hb[i + 1];
         dp[o] = net.sx0[k]; dp[o + 1] = net.sz0[k]; dp[o + 2] = net.sdx[k]; dp[o + 3] = net.sdz[k]; dp[o + 4] = net.slen[k];
         dp[o + 5] = e.style.hw + this.eInf[e.id]; dp[o + 6] = e.style.hw;
-        dp[o + 7] = hPrev - depth; dp[o + 8] = hNext - depth; dp[o + 9] = net.ss0[k]; dp[o + 10] = kind;
-        dp[o + 11] = (i === 0 ? 1 : 0) + (i === e.n - 2 ? 2 : 0);
-        hPrev = hNext;
+        dp[o + 7] = hPrev - depth - slack[i]; dp[o + 8] = hNext - depth - slack[i + 1]; dp[o + 9] = net.ss0[k]; dp[o + 10] = kind;
+        dp[o + 11] = (i === 0 ? 1 : 0) + (i === n - 2 ? 2 : 0);
+        dp[o + 12] = e.g0;
+        dp[o + 13] = e.g1;
+        dp[o + 14] = e.style.prio;
       }
     }
   }
@@ -277,15 +292,28 @@ export class RoadQueries {
     return out;
   }
 
+  /**
+   * Terrain height for a terrain vertex.
+   * A ribbon "touches" the vertex when it intersects the vertex's triangle fan (for any diagonal
+   * split, inside the square ±cell around it). Among the ribbons touching it, the most important
+   * one owns the vertex: the vertex goes to that road's surface extended to it (height at the
+   * nearest centreline point, flat cross-section) minus EDGE_EPS, so terrain triangles that span
+   * a ribbon edge lie on the road's own, locally linear surface and meet the edge within a few cm.
+   * Ribbons of equal or higher priority touching the vertex cap it (no poke-through); on steep
+   * segments (> 12 %) the cap is the minimum of the road over the fan (robust on bends). Vertices
+   * touched by no ribbon blend back to the DEM over 3–8 m beyond (car tunnels: no blend at all).
+   * Bridge decks and piers only cap the terrain below them.
+   */
   deform(x: number, z: number, raw: number): number {
     const g = this.dg;
     const c = g.cellOf(x, z);
     if (c < 0) return raw;
     const P = this.dp;
-    const dE = this.dEdge, dD = this.dDist, dT = this.dT, dS0 = this.dS0, dK = this.dKind;
+    const dE = this.dEdge, dD = this.dDist, dT = this.dT, dS0 = this.dS0, dK = this.dKind, dF = this.dFan, dP = this.dPrio;
     const R0 = this.cell + 0.05;
+    const cell = this.cell;
     let m = 0;
-    let cap = Infinity;
+    let deckCap = Infinity;
     for (let q = g.start[c], q1 = g.start[c + 1]; q < q1; q++) {
       const k = g.items[q];
       const o = k * DP;
@@ -299,67 +327,88 @@ export class RoadQueries {
       if (d2 > lim * lim) continue;
       const hw = P[o + 6];
       const T0 = P[o + 7], dTdt = L > 0 ? (P[o + 8] - T0) / L : 0;
-      // Hard cap: the vertex must stay below every ribbon point inside the footprint of the terrain
-      // triangles touching it (for any diagonal split that is the square ±cell, Chebyshev). Clip
-      // the centreline segment to that square grown by the half width; the profile is linear on it.
+      const kind = P[o + 10];
+      // part of this segment whose ribbon may touch the fan: clip to the square ±(cell + hw)
+      let fanMin = Infinity;
       const R = R0 + hw;
       if (d2 < 2 * R * R) {
-        // first / last segment of an edge: the round cap continues the end grade (see heightOnSeg)
+        let ta = 0, tb = L;
         const ext = P[o + 11];
-        let ta = ext === 1 || ext === 3 ? -hw : 0, tb = ext >= 2 ? L + hw : L;
+        if (ext === 1 || ext === 3) ta = -hw;
+        if (ext >= 2) tb = L + hw;
         if (ddx > 1e-12 || ddx < -1e-12) {
           let a = (rx - R) / ddx, b = (rx + R) / ddx;
           if (a > b) { const tt = a; a = b; b = tt; }
           if (a > ta) ta = a;
           if (b < tb) tb = b;
-        } else if (rx > R || rx < -R) tb = -1;
+        } else if (rx > R || rx < -R) tb = -1e9;
         if (ddz > 1e-12 || ddz < -1e-12) {
           let a = (rz - R) / ddz, b = (rz + R) / ddz;
           if (a > b) { const tt = a; a = b; b = tt; }
           if (a > ta) ta = a;
           if (b < tb) tb = b;
-        } else if (rz > R || rz < -R) tb = -1;
+        } else if (rz > R || rz < -R) tb = -1e9;
         if (ta <= tb) {
-          const mh = T0 + dTdt * (dTdt > 0 ? ta : tb);
-          if (mh < cap) cap = mh;
+          const hA = ta < 0 ? T0 + P[o + 12] * ta : T0 + dTdt * Math.min(ta, L);
+          const hB = tb > L ? T0 + dTdt * L + P[o + 13] * (tb - L) : T0 + dTdt * Math.max(tb, 0);
+          fanMin = hA < hB ? hA : hB;
         }
       }
-      const kind = P[o + 10];
-      if (kind === 2) continue; // bridges / piers: cap only
+      if (kind === 2) {
+        if (fanMin < deckCap) deckCap = fanMin;
+        continue;
+      }
+      // profile at the foot point; beyond the ends of an edge (round caps) the end grade continues
+      const ext = P[o + 11];
+      let Tn = T0 + dTdt * t;
+      if (tp < 0 && (ext === 1 || ext === 3)) Tn += P[o + 12] * Math.max(tp, -hw - cell * 1.5);
+      else if (tp > L && ext >= 2) Tn += P[o + 13] * Math.min(tp - L, hw + cell * 1.5);
+      const steep = dTdt > 0.12 || dTdt < -0.12;
       const ei = this.dEdgeOf[k];
       const d = Math.sqrt(d2) - hw;
       const sa = P[o + 9] + t;
       let j = 0;
       while (j < m && !(dE[j] === ei && Math.abs(dS0[j] - sa) < 25)) j++;
       if (j < m) {
-        if (d < dD[j]) { dD[j] = d; dT[j] = T0 + dTdt * t; dS0[j] = sa; }
+        if (d < dD[j]) { dD[j] = d; dT[j] = Tn; dS0[j] = sa; }
+        if (fanMin < Infinity) {
+          if (steep && fanMin < dF[j]) dF[j] = fanMin;
+          dK[j] = kind + 4;
+        }
       } else if (m < dE.length) {
-        dE[m] = ei; dD[m] = d; dT[m] = T0 + dTdt * t; dS0[m] = sa; dK[m] = kind; m++;
+        dE[m] = ei; dD[m] = d; dT[m] = Tn; dS0[m] = sa; dP[m] = P[o + 14];
+        dF[m] = fanMin < Infinity && steep ? fanMin : Infinity;
+        dK[m] = kind + (fanMin < Infinity ? 4 : 0);
+        m++;
       }
     }
     if (this.debug) for (let j = 0; j < m; j++) this.debug.push([this.net.edges[dE[j]].style.key, dE[j], dD[j], dT[j]]);
     let h = raw;
-    if (m > 0) {
-      const mCut = this.mCut, mFill = this.mFill;
+    // owner: nearest ribbon touching the fan (more important one on near-ties); all touching ribbons cap
+    let own = -1;
+    for (let j = 0; j < m; j++) {
+      if (dK[j] < 4) continue;
+      if (own < 0 || dD[j] < dD[own] - 0.5 || (dD[j] < dD[own] + 0.5 && dP[j] > dP[own])) own = j;
+    }
+    if (own >= 0) {
+      h = dT[own];
+      for (let j = 0; j < m; j++) {
+        if (dK[j] < 4) continue;
+        const cj = Math.min(dT[j] + (j === own ? 0 : this.capTol), dF[j]);
+        if (cj < h) h = cj;
+      }
+    } else if (m > 0) {
       let sw = 0, swt = 0;
       for (let j = 0; j < m; j++) {
-        const d = dD[j];
+        if (dK[j] % 4 === 1) continue; // car tunnel: no blend outside the cut
         const T = dT[j];
-        const diff = raw - T;
-        let w: number;
-        if (diff > 0) {
-          const B = dK[j] === 1 ? Math.min(25, Math.max(4, diff * 0.8)) : Math.min(8, Math.max(3, diff * 0.6 + 3));
-          w = fadeW(d, mCut, B);
-        } else {
-          const B = Math.min(8, Math.max(3, -diff * 0.6 + 3));
-          w = fadeW(d, mFill, B);
-        }
+        const w = fadeW(dD[j], cell, Math.min(8, Math.max(3, Math.abs(raw - T) * 0.6 + 3)));
         sw += w;
         swt += w * (T - raw);
       }
       h = raw + (sw > 1 ? swt / sw : swt);
     }
-    return h > cap ? cap : h;
+    return h > deckCap ? deckCap : h;
   }
 
   nearestRoad(

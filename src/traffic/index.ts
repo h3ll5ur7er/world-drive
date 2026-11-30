@@ -93,6 +93,7 @@ export class Traffic {
       leftHandTraffic: ctx.leftHandTraffic,
       styles,
       rng,
+      rules: ctx.rules,
       onSpawn: (c) => this.renderer.add(c, rng()),
       onRemove: (c) => {
         this.renderer.remove(c);

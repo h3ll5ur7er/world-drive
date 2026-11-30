@@ -15,12 +15,16 @@
 import * as THREE from 'three';
 import type { Quality } from '../../core/types';
 import { Surface } from '../../core/types';
-import { CONCRETE_COLOR, deckThickness, RAIL_COLOR, RAILING_COLOR, SKIRT_COLOR } from './classes';
+import { CONCRETE_COLOR, deckThickness, RAIL_COLOR, RAILING_COLOR } from './classes';
 import { N_LAYERS, roadLayerMaterials, structureMaterial } from './material';
 import type { Edge, RoadNet } from './network';
 import type { FillTris, RoadQueries } from './spatial';
 
 const MARK_ROAD = 64;
+/** lower-priority ribbons overlapping a dominant one are pushed this far below it */
+const SINK = 0.01;
+/** depth of the (near-vertical) edge skirts */
+const SKIRT_D = 0.35;
 
 /** Growable typed-array mesh builder. */
 class MB {
@@ -260,7 +264,6 @@ export function buildMeshes(
   for (let l = 0; l < N_LAYERS; l++) layers.push(new MB(ox, oz, true, est[l]));
   const L0 = layers[0];
   const st = new MB(ox, oz, false, 4096);
-  const skirtCol = srgb(SKIRT_COLOR);
   const concrete = srgb(CONCRETE_COLOR);
   const railCol = srgb(RAIL_COLOR);
   const railingCol = srgb(RAILING_COLOR);
@@ -401,7 +404,7 @@ export function buildMeshes(
           let h = H(row.seg, vx, vz);
           if (row.sink) {
             const hd = q.dominantHeight(vx, vz, s.prio, h);
-            if (hd === hd && hd - 0.04 < h) h = hd - 0.04;
+            if (hd === hd && hd - SINK < h) h = hd - SINK;
           }
           normalAt(row.seg, vx, vz, h, row.sink || row.s < r0 || row.s > r1);
           ids.push(L.v(vx, h, vz, nrm[0], nrm[1], nrm[2], col, lat, row.s, s.hw, code, trimA, trimB));
@@ -416,30 +419,24 @@ export function buildMeshes(
       bridgeStructure(e, rows);
       return;
     }
-    // skirts: embankment-like verge strips hiding the gap down to the (deformed) terrain. On
-    // level ground the terrain sits just below the edge and no skirt is needed; on grades the
-    // terrain under a ribbon edge can be up to ~grade × cell lower.
-    const base = s.kind === 'road' ? 0.35 : 0.15;
-    const skDepth = rows.map((r) => {
-      const g = Math.abs(net.sh1[r.seg] - net.sh0[r.seg]) / (net.slen[r.seg] || 1);
-      return Math.min(3, base + g * opts.cell * 1.5);
-    });
-    const SK_MIN = 0.45;
-    for (const side of [-1, 1]) {
-      let pt = -1, pb = -1;
-      for (let k = 0; k < rows.length; k++) {
-        const need = isRoad || skDepth[k] > SK_MIN || (k > 0 && skDepth[k - 1] > SK_MIN) || (k + 1 < rows.length && skDepth[k + 1] > SK_MIN);
-        if (!need) { pt = -1; continue; }
-        const r = rows[k];
-        const ex = r.x + r.lx * s.hw * side, ez = r.z + r.lz * s.hw * side;
-        const h = H(r.seg, ex, ez) - (r.sink ? 0.04 : 0);
-        const ll = Math.hypot(r.lx, r.lz) || 1;
-        const ux = (r.lx / ll) * side, uz = (r.lz / ll) * side;
-        const dd = skDepth[k];
-        const t = L0.v(ex, h, ez, ux * 0.7, 0.7, uz * 0.7, skirtCol);
-        const bt = L0.v(ex + ux * dd * 0.9, h - dd, ez + uz * dd * 0.9, ux * 0.7, 0.7, uz * 0.7, skirtCol);
-        if (pt >= 0) L0.quad(pt, t, pb, bt, ux, 0.5, uz);
-        pt = t; pb = bt;
+    // skirts: short, near-vertical strips in a darkened road tone. The terrain meets the ribbon
+    // edge within a few cm (see RoadQueries.deform), so they only show where a neighbouring,
+    // lower road pulled the terrain down.
+    if (isRoad) {
+      const ecol = srgb(s.color, e.tint * 0.6);
+      for (const side of [-1, 1]) {
+        let pt = -1, pb = -1;
+        for (let k = 0; k < rows.length; k++) {
+          const r = rows[k];
+          const ex = r.x + r.lx * s.hw * side, ez = r.z + r.lz * s.hw * side;
+          const h = H(r.seg, ex, ez) - (r.sink ? SINK : 0);
+          const ll = Math.hypot(r.lx, r.lz) || 1;
+          const ux = (r.lx / ll) * side, uz = (r.lz / ll) * side;
+          const t = L0.v(ex, h, ez, ux, 0.3, uz, ecol);
+          const bt = L0.v(ex + ux * 0.06, h - SKIRT_D, ez + uz * 0.06, ux, 0.3, uz, ecol);
+          if (pt >= 0) L0.quad(pt, t, pb, bt, ux, 0, uz);
+          pt = t; pb = bt;
+        }
       }
     }
     if (tunnelSegs.length) overTrench(e, rows);
@@ -642,14 +639,14 @@ export function buildMeshes(
         const h = H(seg, x, z);
         if (!sink) return h;
         const hd = q.dominantHeight(x, z, e.style.prio, h);
-        return hd === hd && hd - 0.04 < h ? hd - 0.04 : h;
+        return hd === hd && hd - SINK < h ? hd - SINK : h;
       };
       const hc = hAt(nd.x, nd.z);
       normalAt(seg, nd.x, nd.z, hc, true);
       const c0 = L0.v(nd.x, hc, nd.z, nrm[0], nrm[1], nrm[2], col);
-      const capGrade = Math.abs(net.sh1[seg] - net.sh0[seg]) / (net.slen[seg] || 1);
-      const deadEnd = nd.ends.length === 1 && !e.chain && 0.35 + capGrade * opts.cell * 1.5 > 0.45;
-      const capSk = Math.min(3, 0.35 + capGrade * opts.cell * 1.5);
+      const deadEnd = nd.ends.length === 1 && !e.chain && e.style.kind === 'road';
+      const capSk = SKIRT_D;
+      const ecol = srgb(e.style.color, e.tint * 0.6);
       const ring: number[] = [];
       const skT: number[] = [], skB: number[] = [];
       // half disc beyond the end (the ribbon itself covers the other half)
@@ -663,8 +660,8 @@ export function buildMeshes(
         normalAt(seg, x, z, h, true);
         ring.push(L0.v(x, h, z, nrm[0], nrm[1], nrm[2], col));
         if (deadEnd) {
-          skT.push(L0.v(x, h, z, ca * 0.8, 0.6, sa * 0.8, skirtCol));
-          skB.push(L0.v(x + ca * capSk * 0.9, h - capSk, z + sa * capSk * 0.9, ca * 0.8, 0.6, sa * 0.8, skirtCol));
+          skT.push(L0.v(x, h, z, ca, 0.3, sa, ecol));
+          skB.push(L0.v(x + ca * 0.06, h - capSk, z + sa * 0.06, ca, 0.3, sa, ecol));
         }
       }
       for (let k = 0; k < hs; k++) {
@@ -682,6 +679,7 @@ export function buildMeshes(
     if (!p.inside) continue;
     const e = edges[p.edge];
     const col = srgb(e.style.color, e.tint);
+    const fcol = srgb(e.style.color, e.tint * 0.6);
     const m = p.pts.length / 6;
     const P = p.pts;
     const ids: number[] = [];
@@ -694,8 +692,8 @@ export function buildMeshes(
       let ux = x - cx, uz = z - cz;
       const l = Math.hypot(ux, uz) || 1;
       ux /= l; uz /= l;
-      const t = L0.v(x, h, z, ux * 0.8, 0.6, uz * 0.8, skirtCol);
-      const bt = L0.v(x + ux * 0.5, h - 1.3, z + uz * 0.5, ux * 0.8, 0.6, uz * 0.8, skirtCol);
+      const t = L0.v(x, h, z, ux, 0.3, uz, fcol);
+      const bt = L0.v(x + ux * 0.06, h - SKIRT_D, z + uz * 0.06, ux, 0.3, uz, fcol);
       if (pt >= 0) L0.quad(pt, t, pb, bt, ux, 0, uz);
       pt = t; pb = bt;
     }

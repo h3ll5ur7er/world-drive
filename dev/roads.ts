@@ -67,12 +67,14 @@ async function main() {
     if (!vc) throw new Error('vector chunk failed');
     // warm-up build (JIT), then measured builds
     let rc = buildRoadChunk(vc, elev, { terrainCellSize: cell, quality });
+    (rc as any).queries.capTol = Number(P.get('captol') ?? 0);
     const times: number[] = [];
     const nb = Number(P.get('builds') ?? 6);
     let best: any = null;
     for (let i = 0; i < nb; i++) {
       rc.dispose();
       rc = buildRoadChunk(vc, elev, { terrainCellSize: cell, quality });
+      (rc as any).queries.capTol = Number(P.get('captol') ?? 0);
       const s = (rc as any).stats;
       times.push(s.ms);
       if (!best || s.ms < best.ms) best = { ...s };
@@ -369,8 +371,100 @@ function placeCamera(view: string, nth: number, built: Built[], cam: THREE.Persp
 
 // ───────────────────────────── checks ─────────────────────────────
 
+function reliefChecks(built: Built[], elev: ElevationSource) {
+  const hit = makeGroundHit();
+  for (const bt of built) {
+    // (a) exported centrelines vs smoothed DEM (as scripts/diag/pits.js)
+    const by: Record<string, number> = {};
+    let plainNear = 0;
+    const worst: string[] = [];
+    const ends: [number, number][] = [];
+    for (const e of bt.net.edges) if (e.chain && !e.hidden) ends.push([e.x[0], e.z[0]], [e.x[e.n - 1], e.z[e.n - 1]]);
+    for (const ge of (bt.rc as any).graphEdges()) {
+      const p = ge.points as Float32Array;
+      let mx = 0, at = 0;
+      for (let i = 0; i < p.length; i += 3) {
+        const d = p[i + 1] - elev.sampleSmooth(p[i], p[i + 2], 5);
+        if (Math.abs(d) > Math.abs(mx)) { mx = d; at = i; }
+      }
+      if (Math.abs(mx) <= 0.8) continue;
+      const k = `${ge.kind}/${ge.brunnel}/${mx > 0 ? 'above' : 'below'}`;
+      by[k] = (by[k] ?? 0) + 1;
+      if (ge.brunnel === 'none') {
+        const x = p[at], z = p[at + 2];
+        if (ends.some(([ex, ez]) => Math.hypot(ex - x, ez - z) < 10)) plainNear++;
+        else if (worst.length < 8) worst.push(`${ge.cls} "${ge.name}" ${mx.toFixed(2)}@${x.toFixed(0)},${z.toFixed(0)}`);
+      }
+    }
+    log(`CHECK dem-deviation ${bt.vc.ty}: ${JSON.stringify(by)} (plain edges within 10 m of a bridge/tunnel end: ${plainNear}); plain worst: ${worst.join('; ')}`);
+    // (b) terrain vs raw DEM on a 10 m grid
+    const b = bt.vc.bounds;
+    let n = 0, deep = 0, high = 0;
+    for (let z = b.minZ + 5; z < b.maxZ; z += 10)
+      for (let x = b.minX + 5; x < b.maxX; x += 10) {
+        const r = elev.sampleRaw(x, z);
+        const d = terrainAt(bt, x, z) - r;
+        n++;
+        if (d < -1.5) deep++;
+        if (d > 0.5) high++;
+      }
+    log(`CHECK terrain-vs-raw ${bt.vc.ty}: ${n} samples, ${deep} > 1.5 m below raw, ${high} > 0.5 m above raw`);
+    // (c) road edge step: road surface 5 cm inside the ribbon edge vs terrain 5 cm outside
+    const steps: number[] = [];
+    const slopes: number[] = [];
+    const stepAt: string[] = [];
+    const byCls: Record<string, number[]> = {};
+    const isoSteps: number[] = [];
+    const isoAt: string[] = [];
+    for (const e of bt.net.edges) {
+      if (e.style.kind !== 'road' || e.chain || e.hidden) continue;
+      for (let i = 0; i + 1 < e.n; i += 2) {
+        if (!e.inside[i]) continue;
+        const dx = e.x[i + 1] - e.x[i], dz = e.z[i + 1] - e.z[i];
+        const l = Math.hypot(dx, dz) || 1;
+        const nx = -dz / l, nz = dx / l;
+        for (const sd of [-1, 1]) {
+          const ix = e.x[i] + nx * sd * (e.style.hw - 0.05), iz = e.z[i] + nz * sd * (e.style.hw - 0.05);
+          const ox = e.x[i] + nx * sd * (e.style.hw + 0.05), oz = e.z[i] + nz * sd * (e.style.hw + 0.05);
+          if (!bt.rc.sample(ix, iz, hit)) continue;
+          const hr = hit.height;
+          if (bt.rc.sample(ox, oz, hit)) continue; // another ribbon continues there
+          const t0 = terrainAt(bt, ox, oz);
+          // isolated: no other ribbon within one terrain-cell diagonal of this edge point, no junction blend
+          let alone = !(e.b0 && e.s[i] < e.b0.reach + 10) && !(e.b1 && e.len - e.s[i] < e.b1.reach + 10);
+          const cl = (bt.size / bt.N) * 1.5 + 1;
+          for (let a = 0; a < 8 && alone; a++) {
+            const px = ox + Math.cos(a * Math.PI / 4) * cl, pz = oz + Math.sin(a * Math.PI / 4) * cl;
+            if (bt.rc.sample(px, pz, hit)) { const q = (bt.rc as any).queries.debugAt(px, pz); if (q.some((d: any) => d[1] !== e.id)) alone = false; }
+          }
+          if (alone) {
+            isoSteps.push(hr - t0);
+            if (isoAt.length < 6 && ((hr - t0 > 0.06 && hr - t0 < 0.2 && isoAt.length < 3) || (hr - t0 > 0.5 && isoAt.length >= 3)) && Math.random() < 0.05) isoAt.push(`${ox.toFixed(1)},${oz.toFixed(1)}:${((hr - t0) * 100).toFixed(0)}cm ${e.style.key}`);
+          }
+          steps.push(hr - t0);
+          const ck = e.style.key.split(':')[0];
+          const bc = (byCls[ck] ??= [0, 0]);
+          bc[0]++;
+          if (Math.abs(hr - t0) <= 0.04) bc[1]++;
+          if (hr - t0 > 0.08 && hr - t0 < 0.3 && stepAt.length < 6 && Math.random() < 0.02) stepAt.push(`${ox.toFixed(1)},${oz.toFixed(1)}:${((hr - t0) * 100).toFixed(0)}cm`);
+          const t1 = terrainAt(bt, e.x[i] + nx * sd * (e.style.hw + 1.05), e.z[i] + nz * sd * (e.style.hw + 1.05));
+          slopes.push(Math.abs(t1 - t0));
+        }
+      }
+    }
+    steps.sort((a, c) => a - c);
+    slopes.sort((a, c) => a - c);
+    isoSteps.sort((a, c) => a - c);
+    const pci = (q: number) => (isoSteps[Math.min(isoSteps.length - 1, Math.floor(isoSteps.length * q))] * 100).toFixed(1);
+    log(`CHECK edge-step isolated ${bt.vc.ty}: ${isoSteps.length} points; p10 ${pci(0.1)} p50 ${pci(0.5)} p90 ${pci(0.9)} p99 ${pci(0.99)} cm; ≤ 4 cm: ${(isoSteps.filter((v) => Math.abs(v) <= 0.04).length / Math.max(1, isoSteps.length) * 100).toFixed(0)}%; e.g. ${isoAt.join(' | ')}`);
+    const pc = (a: number[], q: number) => a[Math.min(a.length - 1, Math.floor(a.length * q))];
+    log(`CHECK edge-step ${bt.vc.ty}: ${steps.length} road edge points; road − terrain just outside: p50 ${(pc(steps, 0.5) * 100).toFixed(1)} cm, p90 ${(pc(steps, 0.9) * 100).toFixed(1)} cm, p99 ${(pc(steps, 0.99) * 100).toFixed(1)} cm, p10 ${(pc(steps, 0.1) * 100).toFixed(1)} cm, p25 ${(pc(steps, 0.25) * 100).toFixed(1)} cm; ≤ 4 cm: ${(steps.filter((v) => Math.abs(v) <= 0.04).length / steps.length * 100).toFixed(0)}%, ≤ 10 cm: ${(steps.filter((v) => Math.abs(v) <= 0.1).length / steps.length * 100).toFixed(0)}%; by class ${JSON.stringify(byCls)}; shoulder slope over first metre p50 ${(pc(slopes, 0.5) * 100).toFixed(1)}%, p99 ${(pc(slopes, 0.99) * 100).toFixed(1)}%; e.g. ${stepAt.join(' ')}`);
+  }
+}
+
 function runChecks(built: Built[], elev: ElevationSource) {
   const hit = makeGroundHit(), hit2 = makeGroundHit();
+  reliefChecks(built, elev);
   // 1) chunk border consistency
   if (built.length > 1) {
     const [A, B] = built;
