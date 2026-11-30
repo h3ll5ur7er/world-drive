@@ -864,7 +864,7 @@ export class RoadNet {
   /**
    * Terrain cross-slope along at-grade edges; paths and tracks on steep ground (> ~20 %) get a
    * cross-section tilted with the terrain instead of a flat bench cut into the slope (they are not
-   * driven by cars). The tilt fades out near junction ends.
+   * driven by cars; tilt from ~10 %, full from 20 %). The tilt fades out near junction ends.
    */
   private crossSlopes(): void {
     const hf = this.hf;
@@ -890,7 +890,7 @@ export class RoadNet {
       let any = false;
       for (let i = 0; i < n; i++) {
         const a = Math.abs(cs[i]);
-        const w = a <= 0.15 ? 0 : a >= 0.25 ? 1 : ((a - 0.15) / 0.1) ** 2 * (3 - 2 * (a - 0.15) / 0.1);
+        const w = a <= 0.1 ? 0 : a >= 0.2 ? 1 : ((a - 0.1) / 0.1) ** 2 * (3 - 2 * (a - 0.1) / 0.1);
         tilt[i] = Math.sign(cs[i]) * Math.min(0.8, a) * w;
         if (tilt[i] !== 0) any = true;
       }

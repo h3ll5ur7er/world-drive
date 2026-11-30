@@ -183,7 +183,8 @@ export class RoadQueries {
         dp[o + 17] = e.tilt ? e.tilt[i] : 0;
         dp[o + 18] = e.tilt ? e.tilt[i + 1] : 0;
         // residual cross-slope the flat (or tilted) cross-section cuts into
-        dp[o + 19] = e.cs ? Math.abs((e.cs[i] + e.cs[i + 1]) / 2 - (dp[o + 17] + dp[o + 18]) / 2) : 0;
+        // (car roads only relax from 16 % cross-slope on; paths / tracks from 12 % residual)
+        dp[o + 19] = e.cs ? Math.max(0, Math.abs((e.cs[i] + e.cs[i + 1]) / 2 - (dp[o + 17] + dp[o + 18]) / 2) - (e.tilt || e.style.prio <= 1 ? 0 : 0.04)) : 0;
         const sm = net.ss0[k], se = sm + net.slen[k];
         const inBlend = (e.b0 !== null && sm < e.b0.reach + 1) || (e.b1 !== null && e.len - se < e.b1.reach + 1);
         plain[k] = slack[i] < 0.004 && slack[i + 1] < 0.004 && !inBlend && kind !== 2 ? 1 : 0;
@@ -536,7 +537,7 @@ export class RoadQueries {
           if (d > 0 && rs > RELAX_FROM) {
             const raw = this.net.es.sampleRaw(vx, vz);
             if (raw === raw) {
-              const dev = (rs - RELAX_FROM) * 1.3 * (d + 0.5);
+              const dev = (rs - RELAX_FROM) * 1.7 * (d + 0.5);
               val = v + Math.max(-dev, Math.min(dev, raw - v));
             }
           }
@@ -552,6 +553,7 @@ export class RoadQueries {
     const plain = this.plainSeg;
     const sEdge = this.net.sEdge;
     // test a point on a ribbon: terrain of the lattice triangle under it (split as terrain/grid.ts)
+    const WS = new Float64Array(3), VS = new Int32Array(3);
     const test = (x: number, z: number) => {
       const fi = (x - X0) / cell, fj = (z - Z0) / cell;
       const i = Math.floor(fi), j = Math.floor(fj);
@@ -570,7 +572,8 @@ export class RoadQueries {
       const wa = uu >= vv ? 1 - uu : 1 - vv, w1 = uu >= vv ? uu - vv : vv - uu, w2 = uu >= vv ? vv : uu;
       // all three vertices on the same plain stretch of one road: exactly its plane − ε, no poke
       const sa = os[a], sb = os[v1], sc = os[v2];
-      if (sa >= 0 && sb >= 0 && sc >= 0 && sEdge[sa] === sEdge[sb] && sEdge[sa] === sEdge[sc]) {
+      if (sa >= 0 && sb >= 0 && sc >= 0 && sEdge[sa] === sEdge[sb] && sEdge[sa] === sEdge[sc] &&
+        u[a] === up[a] && u[v1] === up[v1] && u[v2] === up[v2]) {
         const k0 = Math.min(sa, sb, sc), k1 = Math.max(sa, sb, sc);
         let ok = k1 - k0 < 12;
         for (let k = k0; ok && k <= k1; k++) if (!plain[k]) ok = false;
@@ -582,7 +585,9 @@ export class RoadQueries {
       if (ht <= top - 0.02) return;
       let need = ht - top + 0.02;
       // first take back the relaxation of raised vertices (u above their plane), then lower all
-      const ws = [wa, w1, w2], vs = [a, v1, v2];
+      const ws = WS, vs = VS;
+      ws[0] = wa; ws[1] = w1; ws[2] = w2;
+      vs[0] = a; vs[1] = v1; vs[2] = v2;
       let sw = 0;
       for (let q = 0; q < 3; q++) if (u[vs[q]] - low[vs[q]] > up[vs[q]] + 1e-4 && ws[q] > 0.05) sw += ws[q];
       if (sw > 0) {
@@ -597,7 +602,7 @@ export class RoadQueries {
         const ht2 = (u[a] - low[a]) * wa + (u[v1] - low[v1]) * w1 + (u[v2] - low[v2]) * w2;
         need = ht2 - top + 0.02;
         if (need <= 0) return;
-        for (const vq of vs) low[vq] += need;
+        low[a] += need; low[v1] += need; low[v2] += need;
         return;
       }
       if (need > low[a]) low[a] = need;
@@ -629,24 +634,23 @@ export class RoadQueries {
       if (e.hidden || e.n < 2) continue;
       const hw = Math.max(0, e.style.hw - 0.02);
       for (let k = e.seg0; k < e.seg0 + e.n - 1; k++) {
-        const L = net.slen[k];
         const nx = -net.sdz[k], nz = net.sdx[k];
-        // denser where the terrain can change quickly (grades, junction blends)
-        const grade = Math.abs(net.sh1[k] - net.sh0[k]) / (L || 1);
-        const blended = e.b0 !== null || e.b1 !== null;
-        const sp = 2 / (1 + 12 * grade + (blended ? 0.5 : 0));
-        const steps = Math.max(1, Math.ceil(L / sp));
-        const dense = grade > 0.06 || blended;
-        for (let q = 0; q < steps; q++) {
-          const t = (q / steps) * L;
-          const x = net.sx0[k] + net.sdx[k] * t, z = net.sz0[k] + net.sdz[k] * t;
-          test(x + nx * hw, z + nz * hw);
-          test(x - nx * hw, z - nz * hw);
-          if (dense) {
-            test(x + nx * hw * 0.5, z + nz * hw * 0.5);
-            test(x - nx * hw * 0.5, z - nz * hw * 0.5);
+        const x0 = net.sx0[k], z0 = net.sz0[k], x1 = net.sx1[k], z1 = net.sz1[k];
+        lineTest(x0 + nx * hw, z0 + nz * hw, x1 + nx * hw, z1 + nz * hw);
+        lineTest(x0 - nx * hw, z0 - nz * hw, x1 - nx * hw, z1 - nz * hw);
+        // flat cross-sections peak at the edges; tilted ones (and kinks) also get the centre / cross line
+        if (e.tilt !== null) lineTest(x0, z0, x1, z1);
+        lineTest(x0 + nx * hw, z0 + nz * hw, x0 - nx * hw, z0 - nz * hw); // cross-section (profile kink)
+        const sm = net.ss0[k];
+        if ((e.b0 !== null && sm < e.b0.reach + 2) || (e.b1 !== null && e.len - sm < e.b1.reach + 2)) {
+          // junction blends are not linear: sample them densely as well
+          const L = net.slen[k];
+          const steps = Math.max(1, Math.ceil(L / 0.8));
+          for (let q = 1; q < steps; q++) {
+            const t = (q / steps) * L;
+            const x = x0 + net.sdx[k] * t, z = z0 + net.sdz[k] * t;
+            lineTest(x + nx * hw, z + nz * hw, x - nx * hw, z - nz * hw);
           }
-          if (dense) test(x, z);
         }
       }
       // round caps beyond the ends
