@@ -6,12 +6,13 @@
   const g = window.__game, s = g.session, w = s.world, G = w.graph;
   const hit = { height: 0, nx: 0, ny: 1, nz: 0, surface: 0, onRoad: false };
   const P = { x: 0, y: 0, z: 0, tx: 0, tz: 0 }, Q0 = { ...P }, Q1 = { ...P };
-  let km = 0; const steps = []; const low = []; let offRoad = 0, n = 0, rawSteps = 0;
+  let km = 0; const steps = []; const kink1 = [], kink4 = []; const low = []; let offRoad = 0, n = 0, rawSteps = 0;
   for (const e of G.edges.values()) {
     if (e.kind !== 'road' || e.rank < 2) continue;
     km += e.length / 1000;
     for (const lat of [-1.2, 1.2]) {
       let prev = NaN, prevDh = NaN;
+      const hist = []; // heights every 0.25 m along this track (NaN where no surface)
       for (let d = 0; d <= e.length; d += 0.25) {
         // wheel track: lateral offset along the chord tangent over ±1.5 m (a car's heading turns
         // continuously; the per-segment normal would make the track jump sideways at vertices)
@@ -20,7 +21,19 @@
         G.pointAt(e, d, 0, P);
         { let tx = Q1.x - Q0.x, tz = Q1.z - Q0.z; const l = Math.hypot(tx, tz) || 1; tx /= l; tz /= l; P.x -= tz * lat; P.z += tx * lat; }
         const hint = prev === prev ? prev + 0.4 : P.y + 0.4;
-        if (!w.sample(P.x, P.z, hit, hint)) { prev = NaN; prevDh = NaN; continue; }
+        if (!w.sample(P.x, P.z, hit, hint)) { prev = NaN; prevDh = NaN; hist.push(NaN); continue; }
+        hist.push(hit.height);
+        // vertical curvature: grade change per metre over a 1 m and a 4 m baseline
+        for (const [B, arr] of [[4, kink1], [16, kink4]]) {
+          const k = hist.length - 1;
+          if (k >= 2 * B) {
+            const a = hist[k - 2 * B], b = hist[k - B], c = hist[k];
+            if (a === a && b === b && c === c) {
+              const L = B * 0.25, kk = Math.abs((c - b) / L - (b - a) / L) / L;
+              if (kk > 0.015) arr.push({ k: +kk.toFixed(3), x: Math.round(P.x), z: Math.round(P.z), br: e.brunnel, cls: e.cls, name: e.name, d: Math.round(d), len: Math.round(e.length) });
+            }
+          }
+        }
         n++;
         if (!hit.onRoad) offRoad++;
         const h = hit.height;
@@ -73,5 +86,5 @@
   const bucket = (arr, key) => { const m = {}; for (const o of arr) { const k = key(o); m[k] = (m[k] || 0) + 1; } return m; };
   const cluster = (arr, val) => { const m = new Map(); for (const o of arr) { const k = `${Math.round(o.x / 15) * 15},${Math.round(o.z / 15) * 15}`; const c = m.get(k) || { n: 0, max: 0, o }; c.n++; if (Math.abs(val(o)) > Math.abs(c.max)) { c.max = val(o); c.o = o; } m.set(k, c); } return [...m.entries()].sort((a, b) => Math.abs(b[1].max) - Math.abs(a[1].max)).slice(0, 18).map(([k, c]) => `${k} n=${c.n} max=${c.max} ${c.o.cls}/${c.o.br} "${c.o.name}" d=${c.o.d ?? ''}/${c.o.len ?? ''}`); };
   const lowA = low.filter((o) => o.gap < 2.2), lowB = low.filter((o) => o.gap >= 2.2);
-  return { roadKm: +km.toFixed(1), samples: n, offRoadFrac: +(offRoad / n).toFixed(4), rawStepsOver6cm: rawSteps, steps: steps.length, stepsAtEdgeEnds: steps.filter((o) => o.end).length, lowUnder2_2: lowA.length, low2_2to4_1: lowB.length, lowUnder2_2Clusters: cluster(lowA, (o) => o.gap), stepsBySize: bucket(steps, (o) => Math.abs(o.dh) > 1 ? '>1m' : Math.abs(o.dh) > 0.3 ? '0.3-1m' : Math.abs(o.dh) > 0.12 ? '12-30cm' : '6-12cm'), stepsByBrunnel: bucket(steps, (o) => o.br), stepClusters: cluster(steps, (o) => o.dh), lowClearance: low.length, lowByBrunnel: bucket(low, (o) => o.br), lowClusters: cluster(low, (o) => o.gap), edgePoints: edgePts, edgeStepsOver12cm: edgeSteps.length, edgeStepsBySize: bucket(edgeSteps, (o) => Math.abs(o.dh) > 1 ? '>1m' : Math.abs(o.dh) > 0.3 ? '0.3-1m' : '12-30cm'), edgeStepsByBrunnel: bucket(edgeSteps, (o) => o.br), edgeStepsUp: edgeSteps.filter((o) => o.dh > 0).length, edgeStepClusters: cluster(edgeSteps, (o) => o.dh) };
+  return { roadKm: +km.toFixed(1), samples: n, offRoadFrac: +(offRoad / n).toFixed(4), rawStepsOver6cm: rawSteps, steps: steps.length, stepsAtEdgeEnds: steps.filter((o) => o.end).length, lowUnder2_2: lowA.length, low2_2to4_1: lowB.length, lowUnder2_2Clusters: cluster(lowA, (o) => o.gap), stepsBySize: bucket(steps, (o) => Math.abs(o.dh) > 1 ? '>1m' : Math.abs(o.dh) > 0.3 ? '0.3-1m' : Math.abs(o.dh) > 0.12 ? '12-30cm' : '6-12cm'), stepsByBrunnel: bucket(steps, (o) => o.br), stepClusters: cluster(steps, (o) => o.dh), lowClearance: low.length, lowByBrunnel: bucket(low, (o) => o.br), lowClusters: cluster(low, (o) => o.gap), kink1m: { over1_5: kink1.length, over3: kink1.filter((o) => o.k > 0.03).length, over6: kink1.filter((o) => o.k > 0.06).length }, kink4m: { over1_5: kink4.length, over3: kink4.filter((o) => o.k > 0.03).length, over6: kink4.filter((o) => o.k > 0.06).length }, kink1mClusters: cluster(kink1.filter((o) => o.k > 0.06), (o) => o.k), kink4mClusters: cluster(kink4.filter((o) => o.k > 0.03), (o) => o.k), edgePoints: edgePts, edgeStepsOver12cm: edgeSteps.length, edgeStepsBySize: bucket(edgeSteps, (o) => Math.abs(o.dh) > 1 ? '>1m' : Math.abs(o.dh) > 0.3 ? '0.3-1m' : '12-30cm'), edgeStepsByBrunnel: bucket(edgeSteps, (o) => o.br), edgeStepsUp: edgeSteps.filter((o) => o.dh > 0).length, edgeStepClusters: cluster(edgeSteps, (o) => o.dh) };
 })()

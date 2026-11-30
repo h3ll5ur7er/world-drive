@@ -126,6 +126,8 @@ export interface BuildOpts {
 }
 
 const SMALL = 0.05;
+/** half-width of the along-road low-pass for car-road vertical curves (m) */
+const SMOOTH_W = 14;
 /** car tunnels deeper than this below the DEM are not carved (dropped or routed over the surface) */
 export const TUNNEL_MAX_COVER = 7;
 /** max grade for routing a deep tunnel's road over the surface instead */
@@ -202,6 +204,12 @@ export class RoadNet {
     // every node gets one height shared by all its edges
     if (!skip.includes('cont')) this.contacts();
     if (!skip.includes('agree')) this.agreeNodes();
+    // curvature limit: car-road profiles smoothed as through-chains across nodes, then the nodes
+    // agreed again (branches follow the smoothed through-road with their ramps)
+    if (!skip.includes('smooth')) {
+      this.smoothChains(SMOOTH_W);
+      this.agreeNodes();
+    }
     this.msContacts = performance.now() - tc0;
     this.syncSegHeights();
     t.push(performance.now());
@@ -1562,6 +1570,89 @@ export class RoadNet {
       if (H[e.n0] === H[e.n0]) e.h[0] = H[e.n0];
       if (H[e.n1] === H[e.n1]) e.h[e.n - 1] = H[e.n1];
     }
+  }
+
+  /**
+   * Vertical curves for car roads: at every node the two most important, most collinear plain
+   * car-road ends are linked; the profiles along each resulting chain are low-passed together
+   * (triangle kernel of half-width W, chain ends kept exact), so grades carry on through nodes and
+   * short edges instead of kinking. Decks / tunnels are not changed (chains end at them).
+   */
+  private smoothChains(W: number): void {
+    const nodes = this.nodes, edges = this.edges;
+    const ok = (e: Edge) => !e.hidden && !e.chain && e.n >= 2 && e.style.kind === 'road' && e.style.drivable;
+    const link = new Map<number, number>(); // endRef → endRef continuing it
+    for (const nd of nodes) {
+      if (nd.clip) continue;
+      const ends = nd.ends.filter((r) => ok(edges[r >> 1]));
+      if (ends.length < 2) continue;
+      // a deck / tunnel end at the node fixes its height: chains end there
+      if (nd.ends.some((r) => { const f = edges[r >> 1]; return !f.hidden && (f.chain === 'bridge' || f.chain === 'tunnel'); })) continue;
+      const dir = ends.map((r) => this.branchDir(r));
+      let best = -Infinity, pa = -1, pb = -1;
+      for (let i = 0; i < ends.length; i++)
+        for (let j = i + 1; j < ends.length; j++) {
+          const d = dir[i].dx * dir[j].dx + dir[i].dz * dir[j].dz;
+          if (d > -0.6) continue;
+          const ei = edges[ends[i] >> 1], ej = edges[ends[j] >> 1];
+          const sc = Math.min(ei.style.prio, ej.style.prio) * 10 - d;
+          if (sc > best) { best = sc; pa = ends[i]; pb = ends[j]; }
+        }
+      if (pa < 0 || (pa >> 1) === (pb >> 1)) continue;
+      link.set(pa, pb);
+      link.set(pb, pa);
+    }
+    const done = new Uint8Array(edges.length);
+    for (const e0 of edges) {
+      if (!ok(e0) || done[e0.id]) continue;
+      // walk back to the chain start
+      let cur = e0.id * 2; // start end of e0
+      for (let guard = 0; guard < 1000 && link.has(cur); guard++) {
+        const o = link.get(cur)!;
+        const nxt = (o >> 1) * 2 + (1 - (o & 1)); // the far end of the linked edge
+        if ((nxt >> 1) === e0.id) break; // loop
+        cur = nxt;
+      }
+      // cur = an end where the chain starts; walk forward
+      const seq: [Edge, boolean][] = [];
+      let r = cur;
+      for (let guard = 0; guard < 1000; guard++) {
+        const e = edges[r >> 1];
+        if (done[e.id]) break;
+        done[e.id] = 1;
+        const rev = (r & 1) === 1; // entering at its end: traverse reversed
+        seq.push([e, rev]);
+        const far = (e.id * 2) + (rev ? 0 : 1);
+        const o = link.get(far);
+        if (o === undefined) break;
+        r = o;
+      }
+      // concatenated profile
+      const S: number[] = [], Hh: number[] = [];
+      let off = 0;
+      for (const [e, rev] of seq) {
+        for (let k = 0; k < e.n; k++) {
+          const i = rev ? e.n - 1 - k : k;
+          const sv = off + (rev ? e.len - e.s[i] : e.s[i]);
+          if (k === 0 && S.length) continue; // shared node sample
+          S.push(sv); Hh.push(e.h[i]);
+        }
+        off += e.len;
+      }
+      if (S.length < 3 || off < 2) continue;
+      const fake = { n: S.length, s: Float64Array.from(S), h: Float64Array.from(Hh), len: off } as unknown as Edge;
+      smoothProfile(fake, W);
+      // write back
+      let q = 0;
+      for (const [e, rev] of seq) {
+        for (let k = 0; k < e.n; k++) {
+          const i = rev ? e.n - 1 - k : k;
+          if (k === 0 && q > 0) { e.h[i] = fake.h[q - 1]; continue; }
+          e.h[i] = fake.h[q++];
+        }
+      }
+    }
+    this.syncSegHeights();
   }
 
   /** Branch direction of an edge end, pointing away from the node (over the first ~5 m). */
