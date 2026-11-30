@@ -11,6 +11,7 @@ import { VectorTileSource } from '../src/data/vectorTiles';
 import { buildRoadChunk, type RoadChunk } from '../src/world/roads';
 import type { RoadNet } from '../src/world/roads/network';
 import { stitchRoads } from '../src/world/roads/stitch';
+import { edgeScan } from './edgescan';
 
 const P = new URLSearchParams(location.search);
 const logEl = document.getElementById('log')!;
@@ -23,6 +24,9 @@ async function main() {
   if (P.get('dxz')) (globalThis as any).__roadsDbgXZ = P.get('dxz')!.split(',').map(Number);
   if (P.get('rounds')) (globalThis as any).__roadsRounds = Number(P.get('rounds'));
   if (P.get('skip')) (globalThis as any).__roadsSkip = P.get('skip');
+  if (P.get('wf')) (globalThis as any).__wf = Number(P.get('wf'));
+  if (P.get('noshoulders')) (globalThis as any).__roadsNoShoulders = true;
+  if (P.get('shdbg')) (globalThis as any).__roadsShDbg = true;
   if (P.get('dbg')) (globalThis as any).__roadsDbg = P.get('dbg')!.split(',').map(Number);
   const frame = new GeoFrame(DEFAULT_START.lat, DEFAULT_START.lon);
   const elev = new ElevationSource(frame);
@@ -106,6 +110,7 @@ async function main() {
     scene.add(rc.group);
     log('  net timing [graph, geometry, segs+grid, chains, junctions]: ' + JSON.stringify((rc as any).net.timing) + ' (contacts+nodes ' + (rc as any).net.msContacts.toFixed(1) + ', detect ' + (rc as any).net.msContactDetect.toFixed(1) + ', n ' + (rc as any).net.nContacts + ')');
     log('  lattice: ' + JSON.stringify((rc as any).queries.latStats));
+    log(`  shoulders: ${st.shoulderTris} tris, ${st.railRuns} rail runs, ${st.barriers} barrier prisms, ${st.msShoulders.toFixed(1)} ms`);
     log('  meshes: ' + rc.group.children.map((m: any) => `${m.name}:${m.geometry.attributes.position.count}`).join(' '));
     const td0 = performance.now();
     const terr = buildTerrain(vc, rc, elev, cell);
@@ -182,6 +187,28 @@ async function main() {
       const items = (bt.rc as any).queries.debugAt(tmp.x, tmp.z).map((d: any) => `${d[1]}:${d[2].toFixed(2)}`).join(' ');
       log(`  s ${s.toFixed(0)} (${tmp.x.toFixed(1)},${tmp.z.toFixed(1)}) hc ${tmp.h.toFixed(2)} sample ${ok ? hit.height.toFixed(2) : '-'} | ${items}`);
     }
+  }
+  if (P.get('eprof')) {
+    // net edge (car road) nearest (x,z) in the chunk containing it: blends, ends, sample heights / grades
+    const [px, pz] = P.get('eprof')!.split(',').map(Number);
+    const bt = built.find((b) => px >= b.vc.bounds.minX && px < b.vc.bounds.maxX && pz >= b.vc.bounds.minZ && pz < b.vc.bounds.maxZ) ?? built[0];
+    const net = bt.net;
+    let be: any = null, bd = Infinity;
+    for (const e of net.edges) {
+      if (!e.style.drivable || e.hidden) continue;
+      for (let i = 0; i < e.n; i++) { const d = Math.hypot(e.x[i] - px, e.z[i] - pz); if (d < bd) { bd = d; be = e; } }
+    }
+    const bl = (b: any) => (b ? `{dExit ${b.dExit.toFixed(1)} wf ${b.wf.toFixed(1)} reach ${b.reach.toFixed(1)} delta ${b.delta.toFixed(2)}}` : '-');
+    const ends = (nid: number) => net.nodes[nid].ends.map((r: number) => { const f = net.edges[r >> 1]; return `#${f.id}${r & 1 ? 'e' : 's'}:${f.style.key.split(':')[0]}${f.chain ? '/' + f.chain : ''}${(r & 1 ? f.b1 : f.b0) ? 'B' : ''}`; }).join(',');
+    log(`eprof edge #${be.id} ${be.style.key} ${be.chain ?? '-'} len ${be.len.toFixed(1)} n ${be.n} b0 ${bl(be.b0)} b1 ${bl(be.b1)} c0 ${be.c0} c1 ${be.c1} | n0 ${be.n0}${net.nodes[be.n0].clip ? 'c' : ''} [${ends(be.n0)}] n1 ${be.n1}${net.nodes[be.n1].clip ? 'c' : ''} [${ends(be.n1)}]`);
+    const hit = makeGroundHit();
+    const rows: string[] = [];
+    for (let i = 0; i < be.n; i++) {
+      const g = i < be.n - 1 ? (be.h[i + 1] - be.h[i]) / (be.s[i + 1] - be.s[i]) : NaN;
+      const ok = bt.rc.sample(be.x[i], be.z[i], hit, be.h[i] + 0.5);
+      rows.push(`${be.s[i].toFixed(1)}:${be.h[i].toFixed(2)}${ok ? (Math.abs(hit.height - be.h[i]) > 0.01 ? '(' + hit.height.toFixed(2) + ')' : '') : '(-)'} g${(g * 100).toFixed(1)}`);
+    }
+    log('  ' + rows.join(' | '));
   }
   if (P.get('samples')) {
     const [sx, sz, sr] = P.get('samples')!.split(',').map(Number);
@@ -277,8 +304,26 @@ async function main() {
     }
   }
   if (P.get('scan')) wheelScan(built);
+  if (P.get('scan') || P.get('edgescan')) {
+    // edge scan: roads (ribbons + shoulders) first, then the terrain lattice the terrain module would build
+    const r = edgeScan(built.flatMap((bt) => (bt.rc as any).graphEdges()), (x, z, out, hint) => {
+      for (const bt of built) {
+        const b = bt.vc.bounds;
+        if (x >= b.minX && x < b.maxX && z >= b.minZ && z < b.maxZ) {
+          if (bt.rc.sample(x, z, out, hint)) return;
+          out.height = (bt.rc as any).queries.groundAt(x, z);
+          out.onRoad = false;
+          return;
+        }
+      }
+      out.height = NaN; out.onRoad = false;
+    }, built.flatMap((bt) => bt.rc.barriers ?? []));
+    log('CHECK edge-scan: ' + JSON.stringify(r));
+    (window as any).__edgeScan = r;
+  }
   if (P.get('checks')) runChecks(built, elev);
   renderer.render(scene, camera);
+  (window as any).__built = built;
   (window as any).__ready = true;
 }
 
@@ -631,6 +676,8 @@ function wheelScan(built: Built[]) {
   let n = 0, km = 0;
   const steps: { dh: number; x: number; z: number; br: string; cls: string; name: string; d: number; len: number; end: boolean; border: boolean; px: number; pz: number; ph: number; h: number }[] = [];
   const low: { gap: number; x: number; z: number; br: string; cls: string; name: string }[] = [];
+  type Kink = { k: number; x: number; z: number; br: string; cls: string; name: string; d: number; len: number };
+  const kink1: Kink[] = [], kink4: Kink[] = [];
   for (const bt of built)
     for (const ge of (bt.rc as any).graphEdges()) {
       if (ge.kind !== 'road' || ge.rank < 2) continue;
@@ -642,6 +689,7 @@ function wheelScan(built: Built[]) {
       km += len / 1000;
       for (const lat of [-1.2, 1.2]) {
         let prev = NaN, k = 0, prevDh = NaN;
+        const hist: number[] = [];
         for (let d = 0; d <= len; d += 0.25) {
           while (k + 2 < m && cum[k + 1] < d) k++;
           const L = cum[k + 1] - cum[k] || 1;
@@ -650,9 +698,19 @@ function wheelScan(built: Built[]) {
           const x = p[k * 3] + (p[k * 3 + 3] - p[k * 3]) * t - dz * lat, z = p[k * 3 + 2] + (p[k * 3 + 5] - p[k * 3 + 2]) * t + dx * lat;
           const y = p[k * 3 + 1] + (p[k * 3 + 4] - p[k * 3 + 1]) * t;
           const hint = prev === prev ? prev + 0.4 : y + 0.4;
-          if (!smp(x, z, hint)) { prev = NaN; prevDh = NaN; continue; }
+          if (!smp(x, z, hint)) { prev = NaN; prevDh = NaN; hist.push(NaN); continue; }
           n++;
           const h = hit.height;
+          hist.push(h);
+          // vertical curvature (as roadsteps.js): grade change per metre over 1 m / 4 m baselines
+          for (const [B, arr] of [[4, kink1], [16, kink4]] as const) {
+            const kk = hist.length - 1;
+            if (kk < 2 * B) continue;
+            const a = hist[kk - 2 * B], b = hist[kk - B], c = h;
+            if (a !== a || b !== b) continue;
+            const Lb = B * 0.25, kv = Math.abs((c - b) / Lb - (b - a) / Lb) / Lb;
+            if (kv > 0.015) arr.push({ k: +kv.toFixed(3), x: Math.round(x), z: Math.round(z), br: ge.brunnel, cls: ge.cls, name: ge.name, d: Math.round(d), len: Math.round(len) });
+          }
           const atBorder = chunkSwitch > 0;
           chunkSwitch--;
           // discontinuity = change of the per-step rise (a steady grade is not a step)
@@ -669,7 +727,7 @@ function wheelScan(built: Built[]) {
   const cl = <T extends { x: number; z: number }>(arr: T[], val: (o: T) => number, lab: (o: T) => string) => {
     const mm = new Map<string, { n: number; v: number; o: T }>();
     for (const o of arr) { const kk = `${Math.round(o.x / 15) * 15},${Math.round(o.z / 15) * 15}`; const c = mm.get(kk) ?? { n: 0, v: 0, o }; c.n++; if (Math.abs(val(o)) > Math.abs(c.v)) { c.v = val(o); c.o = o; } mm.set(kk, c); }
-    return [...mm.entries()].sort((a, b) => Math.abs(b[1].v) - Math.abs(a[1].v)).slice(0, 10).map(([kk, c]) => `${kk} n=${c.n} ${c.v} ${lab(c.o)}`).join(' | ');
+    return [...mm.entries()].sort((a, b) => Math.abs(b[1].v) - Math.abs(a[1].v)).slice(0, Number(P.get("ncl") ?? 10)).map(([kk, c]) => `${kk} n=${c.n} ${c.v} ${lab(c.o)}`).join(' | ');
   };
   log(`CHECK wheel-scan: ${km.toFixed(1)} km, ${n} samples; steps>6cm ${steps.length} ${JSON.stringify(bucket(steps, (o) => Math.abs(o.dh) > 1 ? '>1m' : Math.abs(o.dh) > 0.3 ? '0.3-1m' : Math.abs(o.dh) > 0.12 ? '12-30cm' : '6-12cm'))} by brunnel ${JSON.stringify(bucket(steps, (o) => o.br))} at edge ends ${steps.filter((o) => o.end).length}, at chunk borders ${steps.filter((o) => o.border).length}`);
   const ex = steps.filter((o) => o.br === 'none' && Math.abs(o.dh) <= 0.3 && (P.get('ends') ? o.end : !o.end));
@@ -689,6 +747,16 @@ function wheelScan(built: Built[]) {
     }
   }
   log(`  step clusters: ${cl(steps, (o) => o.dh, (o) => `${o.cls}/${o.br} "${o.name}" d=${o.d}/${o.len}`)}`);
+  const kc = (arr: Kink[]) => `${arr.length}/${arr.filter((o) => o.k > 0.03).length}/${arr.filter((o) => o.k > 0.06).length}`;
+  log(`CHECK kinks (>1.5/3/6 %/m): kink1m ${kc(kink1)} kink4m ${kc(kink4)}; kink4m non-service >1.5 ${kink4.filter((o) => o.cls !== 'service').length} >3 ${kink4.filter((o) => o.cls !== 'service' && o.k > 0.03).length}`);
+  const endD = (o: Kink) => Math.min(o.d, o.len - o.d);
+  log(`  kink4m>1.5 by end distance: ${JSON.stringify(bucket(kink4, (o) => endD(o) < 5 ? '<5' : endD(o) < 15 ? '5-15' : endD(o) < 30 ? '15-30' : '>30'))} by class ${JSON.stringify(bucket(kink4, (o) => o.cls))} by brunnel ${JSON.stringify(bucket(kink4, (o) => o.br))} >3 ${JSON.stringify(bucket(kink4.filter((o) => o.k > 0.03), (o) => o.br))}; >3 by end ${JSON.stringify(bucket(kink4.filter((o) => o.k > 0.03), (o) => endD(o) < 5 ? '<5' : endD(o) < 15 ? '5-15' : endD(o) < 30 ? '15-30' : '>30'))}`);
+  const kl = (o: Kink) => `${o.cls} "${o.name}" d=${o.d}/${o.len}`;
+  log(`  kink1m>6 clusters: ${cl(kink1.filter((o) => o.k > 0.06), (o) => o.k, kl)}`);
+  log(`  kink4m>3 clusters: ${cl(kink4.filter((o) => o.k > 0.03), (o) => o.k, kl)}`);
+  log(`  kink4m>3 non-service clusters: ${cl(kink4.filter((o) => o.k > 0.03 && o.cls !== 'service'), (o) => o.k, kl)}`);
+  { const mid = kink4.filter((o) => o.k <= 0.03); log(`  kink4m 1.5-3 examples: ${mid.filter((_, i) => i % Math.max(1, Math.floor(mid.length / 12)) === 0).slice(0, 12).map((o) => `${o.x},${o.z} ${o.k} ${kl(o)}`).join(' | ')}`); }
+  log(`  kink4m>1.5 non-service clusters: ${cl(kink4.filter((o) => o.cls !== 'service'), (o) => o.k, kl)}`);
   log(`CHECK low-clearance: ${low.filter((o) => o.gap < 2.2).length} within 0.3–2.2 m, ${low.filter((o) => o.gap >= 2.2).length} within 2.2–4.1 m; ${cl(low.filter((o) => o.gap < 2.2), (o) => o.gap, (o) => `${o.cls}/${o.br} "${o.name}"`)}`);
 }
 

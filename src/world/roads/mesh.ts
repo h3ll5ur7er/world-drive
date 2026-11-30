@@ -13,19 +13,26 @@
  * top of a major road.
  */
 import * as THREE from 'three';
-import type { Quality } from '../../core/types';
+import type { PrismCollider, Quality } from '../../core/types';
 import { Surface } from '../../core/types';
 import { CONCRETE_COLOR, deckThickness, RAIL_COLOR, RAILING_COLOR } from './classes';
 import { N_LAYERS, roadLayerMaterials, structureMaterial, tunnelLightMaterial, tunnelMaterial } from './material';
 import { TUBE_H } from './spatial';
 import type { Edge, RoadNet } from './network';
 import type { FillTris, RoadQueries } from './spatial';
+import { buildShoulders } from './shoulders';
 
 const MARK_ROAD = 64;
 /** lower-priority ribbons overlapping a dominant one are pushed this far below it */
 const SINK = 0.01;
 /** depth of the (near-vertical) edge skirts */
 const SKIRT_D = 0.35;
+/** shoulder (verge strip) colour: muted gravel / dry-grass tone */
+const VERGE_COLOR = 0x7a7562;
+/** guard rail (galvanised steel) */
+const GUARD_COLOR = 0xa9adb0;
+/** barrier prisms are cut into pieces of at most this length (one y0 / y1 per piece) */
+const PRISM_LEN = 6;
 
 /** Growable typed-array mesh builder. */
 class MB {
@@ -251,7 +258,11 @@ export function buildMeshes(
   q: RoadQueries,
   fil: { polys: FilletPoly[] },
   opts: MeshOpts,
-): { group: THREE.Group; stats: { vertices: number; triangles: number } } {
+): {
+  group: THREE.Group;
+  stats: { vertices: number; triangles: number; shoulderTris: number; railRuns: number; msShoulders: number };
+  barriers: PrismCollider[];
+} {
   const b = net.bounds;
   const ox = (b.minX + b.maxX) / 2, oz = (b.minZ + b.maxZ) / 2;
   const layers: MB[] = [];
@@ -273,6 +284,46 @@ export function buildMeshes(
   const railingCol = srgb(RAILING_COLOR);
   const edges = net.edges;
   const discSteps = opts.quality === 'low' ? 8 : opts.quality === 'medium' ? 12 : 16;
+  const barriers: PrismCollider[] = [];
+  /**
+   * Barrier prisms along rows: the band lat0..lat1 (× the mitred lateral, like loft) in pieces of
+   * ≤ PRISM_LEN m; y0 = lowest row height + dy0, y1 = highest + dy1.
+   */
+  function rowPrisms(rows: { x: number; z: number; lx: number; lz: number; h: number }[], lat0: number, lat1: number, dy0: number, dy1: number) {
+    let k = 0;
+    while (k + 1 < rows.length) {
+      // rows k..j1: as many as fit in PRISM_LEN (at least one step)
+      let j1 = k + 1, len = Math.hypot(rows[k + 1].x - rows[k].x, rows[k + 1].z - rows[k].z);
+      while (j1 + 1 < rows.length) {
+        const l2 = len + Math.hypot(rows[j1 + 1].x - rows[j1].x, rows[j1 + 1].z - rows[j1].z);
+        if (l2 > PRISM_LEN) break;
+        len = l2;
+        j1++;
+      }
+      const ring = new Float32Array((j1 - k + 1) * 4);
+      let lo = Infinity, hi = -Infinity, o = 0;
+      for (let r = k; r <= j1; r++) {
+        const w = rows[r];
+        ring[o++] = w.x + w.lx * lat0; ring[o++] = w.z + w.lz * lat0;
+        lo = Math.min(lo, w.h); hi = Math.max(hi, w.h);
+      }
+      for (let r = j1; r >= k; r--) { const w = rows[r]; ring[o++] = w.x + w.lx * lat1; ring[o++] = w.z + w.lz * lat1; }
+      barriers.push({ ring, y0: lo + dy0, y1: hi + dy1 });
+      k = j1;
+    }
+  }
+  /** box() that is also solid */
+  function solidBox(mb: MB, x: number, z: number, ux: number, uz: number, wl: number, wa: number, y0: number, y1: number, col: THREE.Color) {
+    box(mb, x, z, ux, uz, wl, wa, y0, y1, col);
+    const ax = -uz, az = ux, hl = wl / 2, ha = wa / 2;
+    barriers.push({
+      ring: Float32Array.from([
+        x - ux * hl - ax * ha, z - uz * hl - az * ha, x + ux * hl - ax * ha, z + uz * hl - az * ha,
+        x + ux * hl + ax * ha, z + uz * hl + az * ha, x - ux * hl + ax * ha, z - uz * hl + az * ha,
+      ]),
+      y0, y1,
+    });
+  }
 
   // tunnel segments (for decks of roads crossing over trenches)
   const tunnelSegs: number[] = [];
@@ -485,6 +536,9 @@ export function buildMeshes(
       [W + T, CH + T, -W - T, CH + T, 0, 1],
       [-W - T, CH + T, -W - T, 0, -1, 0],
     ], white);
+    // solid tube walls (the car cannot leave the tube sideways into the cutting)
+    rowPrisms(rows, W, W + T, -0.5, TUBE_H);
+    rowPrisms(rows, -W - T, -W, -0.5, TUBE_H);
     // lights every 8 m along the centre of the roof
     let next = Math.ceil(rows[0].s / 8) * 8;
     for (let k = 0; k + 1 < rows.length; k++) {
@@ -508,8 +562,8 @@ export function buildMeshes(
       const r = end ? rows[rows.length - 1] : rows[0];
       if (Math.abs(r.s - (end ? e.len : 0)) > 0.5) continue;
       const ll = Math.hypot(r.lx, r.lz) || 1, ux = r.lx / ll, uz = r.lz / ll;
-      box(tb, r.x + ux * (W + T + 0.3), r.z + uz * (W + T + 0.3), ux, uz, 0.6, 0.8, r.h - 0.2, r.h + CH + T + 0.8, white);
-      box(tb, r.x - ux * (W + T + 0.3), r.z - uz * (W + T + 0.3), ux, uz, 0.6, 0.8, r.h - 0.2, r.h + CH + T + 0.8, white);
+      solidBox(tb, r.x + ux * (W + T + 0.3), r.z + uz * (W + T + 0.3), ux, uz, 0.6, 0.8, r.h - 0.2, r.h + CH + T + 0.8, white);
+      solidBox(tb, r.x - ux * (W + T + 0.3), r.z - uz * (W + T + 0.3), ux, uz, 0.6, 0.8, r.h - 0.2, r.h + CH + T + 0.8, white);
       box(tb, r.x, r.z, ux, uz, 2 * (W + T + 0.6), 0.8, r.h + CH + T, r.h + CH + T + 0.8, white);
     }
     if (!cov) return;
@@ -529,8 +583,8 @@ export function buildMeshes(
         if (hh === hh) top = Math.max(top, hh + 0.4);
       }
       const side = (W + T + Wc) / 2;
-      box(tb, r.x + ux * side, r.z + uz * side, ux, uz, Wc - W - T, 0.6, r.h - 0.5, top, white);
-      box(tb, r.x - ux * side, r.z - uz * side, ux, uz, Wc - W - T, 0.6, r.h - 0.5, top, white);
+      solidBox(tb, r.x + ux * side, r.z + uz * side, ux, uz, Wc - W - T, 0.6, r.h - 0.5, top, white);
+      solidBox(tb, r.x - ux * side, r.z - uz * side, ux, uz, Wc - W - T, 0.6, r.h - 0.5, top, white);
       box(tb, r.x, r.z, ux, uz, 2 * (W + T), 0.6, r.h + CH + T, top, white);
     }
   }
@@ -570,6 +624,8 @@ export function buildMeshes(
         [hw + pw, ph, hw, ph, 0, 1],
         [hw, ph, hw, 0, -1, 0],
       ], concrete);
+      rowPrisms(rows, hw, hw + pw, -0.4, ph);
+      rowPrisms(rows, -hw - pw, -hw, -0.4, ph);
     } else {
       const t2 = th;
       loft(st, rows, [
@@ -584,6 +640,8 @@ export function buildMeshes(
         [hw - 0.03, 0.97, hw - 0.03, 1.05, -1, 0],
       ], railingCol);
       posts(e, rows, 2, 0.05, railingCol, false);
+      rowPrisms(rows, hw - 0.04, hw + 0.1, -0.3, 1.05);
+      rowPrisms(rows, -hw - 0.1, -hw + 0.04, -0.3, 1.05);
     }
     pillars(e, rows, th);
   }
@@ -771,6 +829,86 @@ export function buildMeshes(
     }
   }
 
+  // ───────────── shoulders (verge strips) + guard rails ─────────────
+  // (the terrain lattice pass otherwise runs on the first deform(); shoulders end on its terrain)
+  const tLat = performance.now();
+  q.ensureLattice();
+  const msLattice = performance.now() - tLat;
+  const sh = (globalThis as { __roadsNoShoulders?: boolean }).__roadsNoShoulders
+    ? { tris: new Float32Array(0), n: 0, rails: [], ms: 0, msProbe: 0, probes: 0 }
+    : buildShoulders(net, q, { cell: opts.cell, discSteps, rowsOf: (e) => makeRows(e, 0, e.n - 1), fillets: fil.polys });
+  q.setShoulders(sh.tris, sh.n);
+  {
+    // shared vertices (exactly equal coordinates), smooth normals
+    const vc = srgb(VERGE_COLOR);
+    const T = sh.tris;
+    const nT = sh.n;
+    const vid = new Int32Array(nT * 3);
+    const map = new Map<number, number>();
+    const vp: number[] = [];
+    for (let k = 0; k < nT * 3; k++) {
+      const x = T[k * 3], z = T[k * 3 + 1], h = T[k * 3 + 2];
+      const key = (Math.round(x * 512) * 73856093) ^ (Math.round(z * 512) * 19349663) ^ (Math.round(h * 512) * 83492791);
+      const j = map.get(key);
+      if (j !== undefined && vp[j * 3] === x && vp[j * 3 + 1] === z && vp[j * 3 + 2] === h) { vid[k] = j; continue; }
+      const nj = vp.length / 3;
+      vp.push(x, z, h);
+      map.set(key, nj);
+      vid[k] = nj;
+    }
+    const vn = new Float64Array(vp.length);
+    const keep = new Uint8Array(nT);
+    for (let t = 0; t < nT; t++) {
+      const o = t * 9;
+      const ux = T[o + 3] - T[o], uy = T[o + 5] - T[o + 2], uz = T[o + 4] - T[o + 1];
+      const wx = T[o + 6] - T[o], wy = T[o + 8] - T[o + 2], wz = T[o + 7] - T[o + 1];
+      let nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+      if (Math.hypot(nx, ny, nz) < 1e-6) continue;
+      if (ny < 0) { nx = -nx; ny = -ny; nz = -nz; }
+      keep[t] = 1;
+      for (let c = 0; c < 3; c++) { const v = vid[t * 3 + c]; vn[v * 3] += nx; vn[v * 3 + 1] += ny; vn[v * 3 + 2] += nz; }
+    }
+    const base = L0.nv;
+    for (let v = 0; v < vp.length / 3; v++) {
+      const nx = vn[v * 3], ny = vn[v * 3 + 1], nz = vn[v * 3 + 2];
+      const l = Math.hypot(nx, ny, nz) || 1;
+      L0.v(vp[v * 3], vp[v * 3 + 2], vp[v * 3 + 1], nx / l, l > 1e-9 ? ny / l : 1, nz / l, vc);
+    }
+    for (let t = 0; t < nT; t++) if (keep[t]) L0.tri(base + vid[t * 3], base + vid[t * 3 + 1], base + vid[t * 3 + 2], 0, 1, 0);
+    // guard rails: W-beam (a bent plate) on posts every 4 m, 0.35–0.5 m beside the edge
+    const gc = srgb(GUARD_COLOR);
+    const inB = (x: number, z: number) => x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ;
+    for (const run of sh.rails) {
+      const P = run.pts, m = P.length / 6;
+      // keep the part inside the chunk core
+      const rr: (Row & { g: number })[] = [];
+      const flush = () => {
+        if (rr.length < 2) { rr.length = 0; return; }
+        rowPrisms(rr, 0.3, 0.5, -1.0, 0.8);
+        // beam: front + back faces and a top lip
+        loft(st, rr, [[0.36, 0.5, 0.36, 0.75, -1, 0], [0.36, 0.75, 0.42, 0.75, 0, 1], [0.42, 0.75, 0.42, 0.5, 1, 0], [0.42, 0.5, 0.36, 0.5, 0, -1]], gc);
+        let acc = 0;
+        for (let k = 0; k < rr.length; k++) {
+          if (k > 0) acc += Math.hypot(rr[k].x - rr[k - 1].x, rr[k].z - rr[k - 1].z);
+          if (k === 0 || k === rr.length - 1 || acc >= 4) {
+            acc = 0;
+            const r = rr[k];
+            box(st, r.x + r.lx * 0.46, r.z + r.lz * 0.46, r.lx, r.lz, 0.1, 0.1, r.g - 0.3, r.h + 0.7, gc);
+          }
+        }
+        rr.length = 0;
+      };
+      // (one point beyond the core on either side: the neighbour chunk continues the rail, no gap)
+      const inK = (k: number) => k >= 0 && k < m && inB(P[k * 6], P[k * 6 + 1]);
+      for (let k = 0; k < m; k++) {
+        const x = P[k * 6], z = P[k * 6 + 1];
+        if (!inK(k) && !inK(k - 1) && !inK(k + 1)) { flush(); continue; }
+        rr.push({ x, z, h: P[k * 6 + 2], lx: P[k * 6 + 3], lz: P[k * 6 + 4], g: P[k * 6 + 5], s: 0, seg: 0, sink: false });
+      }
+      flush();
+    }
+  }
+
   // ───────────── assemble ─────────────
   const group = new THREE.Group();
   group.name = 'roads';
@@ -818,5 +956,6 @@ export function buildMeshes(
     group.add(mesh);
   }
   group.updateMatrixWorld(true);
-  return { group, stats: { vertices, triangles } };
+  if ((globalThis as { __roadsShDbg?: boolean }).__roadsShDbg) console.log(`shoulders: ${sh.probes} probes ${sh.msProbe.toFixed(1)} ms of ${sh.ms.toFixed(1)} ms; lattice ${msLattice.toFixed(1)} ms`);
+  return { group, stats: { vertices, triangles, shoulderTris: sh.n, railRuns: sh.rails.length, msShoulders: sh.ms }, barriers };
 }

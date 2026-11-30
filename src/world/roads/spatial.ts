@@ -364,7 +364,7 @@ export class RoadQueries {
         return true;
       }
     }
-    if (best < 0) return false;
+    if (best < 0) return this.shT !== null && this.shoulderAt(x, z, out, yHint, -Infinity);
     const e = 0.25;
     const hx = this.itemHeightLoose(best, x + e, z) - this.itemHeightLoose(best, x - e, z);
     const hz = this.itemHeightLoose(best, x, z + e) - this.itemHeightLoose(best, x, z - e);
@@ -373,6 +373,8 @@ export class RoadQueries {
     nx *= inv;
     nz *= inv;
     const st = edges[this.itemEdge(best)].style;
+    // a shoulder above a lower minor ribbon (footway at the foot of an embankment) is the surface
+    if (this.shT !== null && !(st.kind === 'road' && st.drivable) && this.shoulderAt(x, z, out, yHint, bestH + 0.05)) return true;
     out.height = bestH;
     out.nx = nx;
     out.ny = inv;
@@ -938,6 +940,115 @@ export class RoadQueries {
         }
       }
     return bk < 0 ? null : { k: bk, t: bt, d: best };
+  }
+
+  // ───────────── shoulders (verge strips beside car roads, built by shoulders.ts) ─────────────
+
+  /** shoulder triangles x,z,h × 3 (null = none) */
+  private shT: Float32Array | null = null;
+  private shGrid: Grid | null = null;
+
+  /** Register the shoulder triangles (world x,z,h per vertex, 3 vertices per triangle) for sample(). */
+  setShoulders(tris: Float32Array, n: number): void {
+    if (n === 0) { this.shT = null; this.shGrid = null; return; }
+    const b = this.net.bounds;
+    const g = new Grid(b.minX - 1, b.minZ - 1, b.maxX + 1, b.maxZ + 1, 8);
+    const boxes = new Float64Array(n * 4);
+    for (let t = 0; t < n; t++) {
+      const o = t * 9, q = t * 4;
+      boxes[q] = Math.min(tris[o], tris[o + 3], tris[o + 6]);
+      boxes[q + 1] = Math.min(tris[o + 1], tris[o + 4], tris[o + 7]);
+      boxes[q + 2] = Math.max(tris[o], tris[o + 3], tris[o + 6]);
+      boxes[q + 3] = Math.max(tris[o + 1], tris[o + 4], tris[o + 7]);
+    }
+    g.build(boxes, n);
+    this.shT = tris;
+    this.shGrid = g;
+  }
+
+  /**
+   * Shoulder surface at (x,z) (same stacking rule as sample(): the highest one at most CLIMB above
+   * yHint, else the lowest within yHint + 1.5; topmost without a hint), only if it is higher than
+   * `above`. Fills `out` (Gravel, onRoad = false) and returns true when found.
+   */
+  private shoulderAt(x: number, z: number, out: GroundHit, yHint: number | undefined, above: number): boolean {
+    const g = this.shGrid!, T = this.shT!;
+    const c = g.cellOf(x, z);
+    if (c < 0) return false;
+    const hiLim = yHint === undefined ? Infinity : yHint + CLIMB, loLim = yHint === undefined ? Infinity : yHint + 1.5;
+    let bestHi = -Infinity, tHi = -1, bestLo = Infinity, tLo = -1;
+    for (let q = g.start[c], q1 = g.start[c + 1]; q < q1; q++) {
+      const t = g.items[q], o = t * 9;
+      const x0 = T[o], z0 = T[o + 1], x1 = T[o + 3], z1 = T[o + 4], x2 = T[o + 6], z2 = T[o + 7];
+      const d = (z1 - z2) * (x0 - x2) + (x2 - x1) * (z0 - z2);
+      if (d === 0) continue;
+      const a = ((z1 - z2) * (x - x2) + (x2 - x1) * (z - z2)) / d;
+      if (a < -1e-7) continue;
+      const bb = ((z2 - z0) * (x - x2) + (x0 - x2) * (z - z2)) / d;
+      if (bb < -1e-7 || a + bb > 1 + 1e-7) continue;
+      const h = a * T[o + 2] + bb * T[o + 5] + (1 - a - bb) * T[o + 8];
+      if (h <= hiLim) { if (h > bestHi) { bestHi = h; tHi = t; } }
+      else if (h <= loLim && h < bestLo) { bestLo = h; tLo = t; }
+    }
+    const t = tHi >= 0 ? tHi : tLo;
+    if (t < 0) return false;
+    const o = t * 9;
+    const h = tHi >= 0 ? bestHi : bestLo;
+    if (h <= above) return false;
+    // plane normal
+    const ux = T[o + 3] - T[o], uy = T[o + 5] - T[o + 2], uz = T[o + 4] - T[o + 1];
+    const vx = T[o + 6] - T[o], vy = T[o + 8] - T[o + 2], vz = T[o + 7] - T[o + 1];
+    let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    if (ny < 0) { nx = -nx; ny = -ny; nz = -nz; }
+    const inv = 1 / Math.sqrt(nx * nx + ny * ny + nz * nz);
+    out.height = h;
+    out.nx = nx * inv;
+    out.ny = ny * inv;
+    out.nz = nz * inv;
+    out.surface = Surface.Gravel;
+    out.onRoad = false;
+    return true;
+  }
+
+  /** final terrain values on the lattice (deform of the raw DEM), filled on demand */
+  private gLat: Float32Array | null = null;
+
+  /**
+   * Height of the terrain surface the terrain module builds from deform() (same lattice, same
+   * triangle split), without the water module's carving; NaN outside the lattice.
+   */
+  groundAt(x: number, z: number): number {
+    this.ensureLattice();
+    const W = this.latW;
+    if (W === 0) return this.net.es.sampleRaw(x, z);
+    if (!this.gLat) this.gLat = new Float32Array(W * W).fill(NaN);
+    const cell = this.cell;
+    const fi = (x - this.latX0) / cell, fj = (z - this.latZ0) / cell;
+    const i = Math.floor(fi), j = Math.floor(fj);
+    if (i < 0 || j < 0 || i + 1 >= W || j + 1 >= W) return NaN;
+    const uu = fi - i, vv = fj - j;
+    const a = j * W + i;
+    const ha = this.gv(a), hd = this.gv(a + W + 1);
+    if (uu >= vv) { const hb = this.gv(a + 1); return ha + (hb - ha) * uu + (hd - hb) * vv; }
+    const hc = this.gv(a + W);
+    return ha + (hc - ha) * vv + (hd - hc) * uu;
+  }
+
+  private gv(k: number): number {
+    const G = this.gLat!;
+    let v = G[k];
+    if (v !== v) {
+      const W = this.latW, i = k % W, j = (k - i) / W;
+      const b = this.net.bounds, N = W - 5;
+      // terrain vertices on the chunk border use the exact bounds (terrain/nearChunk.ts)
+      const ii = i - 2, jj = j - 2;
+      const x = ii === 0 ? b.minX : ii === N ? b.maxX : this.latX0 + i * this.cell;
+      const z = jj === 0 ? b.minZ : jj === N ? b.maxZ : this.latZ0 + j * this.cell;
+      let raw = this.net.es.sampleRaw(x, z);
+      if (raw !== raw) raw = 0;
+      v = G[k] = this.deform(x, z, raw);
+    }
+    return v;
   }
 }
 

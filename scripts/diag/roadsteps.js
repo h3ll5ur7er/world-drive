@@ -61,6 +61,35 @@
   // wheel would hit when it leaves the road sideways.
   const edgeSteps = [];
   let edgePts = 0;
+  // barriers (RoadChunk.barriers prisms) in a 10 m hash: an edge whose outward probe line (hw − 0.4 …
+  // hw + 1.2) crosses one at wheel height is "behind a barrier"
+  const BH = new Map();
+  for (const c of w.chunks.values()) for (const p of c.roads.barriers || []) {
+    const r = p.ring, nn = r.length / 2;
+    for (let i = 0; i < nn; i++) {
+      const j = (i + 1) % nn, x0 = r[i * 2], z0 = r[i * 2 + 1], x1 = r[j * 2], z1 = r[j * 2 + 1];
+      for (let cx = Math.floor(Math.min(x0, x1) / 10); cx <= Math.floor(Math.max(x0, x1) / 10); cx++)
+        for (let cz = Math.floor(Math.min(z0, z1) / 10); cz <= Math.floor(Math.max(z0, z1) / 10); cz++) {
+          const k = cx + ',' + cz; let a = BH.get(k); if (!a) BH.set(k, (a = [])); a.push(x0, z0, x1, z1, p.y0, p.y1);
+        }
+    }
+  }
+  let nBarriers = 0; for (const c of w.chunks.values()) nBarriers += (c.roads.barriers || []).length;
+  const crosses = (ax, az, bx, bz, y) => {
+    for (let cx = Math.floor(Math.min(ax, bx) / 10); cx <= Math.floor(Math.max(ax, bx) / 10); cx++)
+      for (let cz = Math.floor(Math.min(az, bz) / 10); cz <= Math.floor(Math.max(az, bz) / 10); cz++) {
+        const a = BH.get(cx + ',' + cz); if (!a) continue;
+        for (let i = 0; i < a.length; i += 6) {
+          if (a[i + 4] > y + 0.5 || a[i + 5] < y + 0.5) continue;
+          const d1x = bx - ax, d1z = bz - az, d2x = a[i + 2] - a[i], d2z = a[i + 3] - a[i + 1];
+          const den = d1x * d2z - d1z * d2x; if (Math.abs(den) < 1e-12) continue;
+          const t = ((a[i] - ax) * d2z - (a[i + 1] - az) * d2x) / den, u = ((a[i] - ax) * d1z - (a[i + 1] - az) * d1x) / den;
+          if (t >= 0 && t <= 1 && u >= 0 && u <= 1) return true;
+        }
+      }
+    return false;
+  };
+  let edgeProt = 0, edgeOuter = 0; const unprot = {}, edgeUnprot = [];
   for (const e of G.edges.values()) {
     if (e.kind !== 'road' || e.rank < 2) continue;
     const hw = e.halfWidth;
@@ -70,21 +99,33 @@
       G.pointAt(e, d, 0, P);
       let tx = Q1.x - Q0.x, tz = Q1.z - Q0.z; const l = Math.hypot(tx, tz) || 1; tx /= l; tz /= l;
       for (const sd of [-1, 1]) {
-        let prev = NaN, prevOn = true, worst = 0;
-        for (let o = hw - 0.4; o <= hw + 0.61; o += 0.1) {
+        let prev = NaN, prevOn = true, worst = 0, ow = 0;
+        for (let o = hw - 0.4; o <= hw + 4.61; o += 0.1) {
           const x = P.x - tz * o * sd, z = P.z + tx * o * sd;
           w.sample(x, z, hit, prev === prev ? prev + 0.2 : P.y + 0.2);
           const h = hit.height;
-          if (prev === prev && prevOn !== hit.onRoad && Math.abs(h - prev) > Math.abs(worst)) worst = h - prev;
+          if (o <= hw + 0.61) { if (prev === prev && prevOn !== hit.onRoad && Math.abs(h - prev) > Math.abs(worst)) worst = h - prev; }
+          else if (prev === prev && Math.abs(h - prev) > Math.abs(ow)) ow = h - prev; // shoulder → ground beyond
           prev = h; prevOn = hit.onRoad;
         }
         edgePts++;
-        if (Math.abs(worst) > 0.12) edgeSteps.push({ dh: +worst.toFixed(2), x: Math.round(P.x), z: Math.round(P.z), br: e.brunnel, cls: e.cls, name: e.name, d: Math.round(d), len: Math.round(e.length) });
+        const o = { dh: +worst.toFixed(2), x: Math.round(P.x), z: Math.round(P.z), br: e.brunnel, cls: e.cls, name: e.name, d: Math.round(d), len: Math.round(e.length) };
+        if (Math.abs(worst) > 0.12) edgeSteps.push(o);
+        if (crosses(P.x - tz * (hw - 0.4) * sd, P.z + tx * (hw - 0.4) * sd, P.x - tz * (hw + 1.2) * sd, P.z + tx * (hw + 1.2) * sd, P.y)) { edgeProt++; continue; }
+        (unprot[e.brunnel] = unprot[e.brunnel] || []).push(Math.abs(worst));
+        if (Math.abs(ow) > 0.12) edgeOuter++;
+        if (Math.abs(worst) > 0.12) edgeUnprot.push(o);
       }
     }
   }
+  const pcs = (a) => { if (!a.length) return '-'; const s = a.slice().sort((x, y) => x - y); const q = (f) => +(s[Math.min(s.length - 1, Math.floor(f * s.length))] * 100).toFixed(1); return `p50 ${q(0.5)} p90 ${q(0.9)} p99 ${q(0.99)} cm`; };
   const bucket = (arr, key) => { const m = {}; for (const o of arr) { const k = key(o); m[k] = (m[k] || 0) + 1; } return m; };
   const cluster = (arr, val) => { const m = new Map(); for (const o of arr) { const k = `${Math.round(o.x / 15) * 15},${Math.round(o.z / 15) * 15}`; const c = m.get(k) || { n: 0, max: 0, o }; c.n++; if (Math.abs(val(o)) > Math.abs(c.max)) { c.max = val(o); c.o = o; } m.set(k, c); } return [...m.entries()].sort((a, b) => Math.abs(b[1].max) - Math.abs(a[1].max)).slice(0, 18).map(([k, c]) => `${k} n=${c.n} max=${c.max} ${c.o.cls}/${c.o.br} "${c.o.name}" d=${c.o.d ?? ''}/${c.o.len ?? ''}`); };
   const lowA = low.filter((o) => o.gap < 2.2), lowB = low.filter((o) => o.gap >= 2.2);
-  return { roadKm: +km.toFixed(1), samples: n, offRoadFrac: +(offRoad / n).toFixed(4), rawStepsOver6cm: rawSteps, steps: steps.length, stepsAtEdgeEnds: steps.filter((o) => o.end).length, lowUnder2_2: lowA.length, low2_2to4_1: lowB.length, lowUnder2_2Clusters: cluster(lowA, (o) => o.gap), stepsBySize: bucket(steps, (o) => Math.abs(o.dh) > 1 ? '>1m' : Math.abs(o.dh) > 0.3 ? '0.3-1m' : Math.abs(o.dh) > 0.12 ? '12-30cm' : '6-12cm'), stepsByBrunnel: bucket(steps, (o) => o.br), stepClusters: cluster(steps, (o) => o.dh), lowClearance: low.length, lowByBrunnel: bucket(low, (o) => o.br), lowClusters: cluster(low, (o) => o.gap), kink1m: { over1_5: kink1.length, over3: kink1.filter((o) => o.k > 0.03).length, over6: kink1.filter((o) => o.k > 0.06).length }, kink4m: { over1_5: kink4.length, over3: kink4.filter((o) => o.k > 0.03).length, over6: kink4.filter((o) => o.k > 0.06).length }, kink1mClusters: cluster(kink1.filter((o) => o.k > 0.06), (o) => o.k), kink4mClusters: cluster(kink4.filter((o) => o.k > 0.03), (o) => o.k), edgePoints: edgePts, edgeStepsOver12cm: edgeSteps.length, edgeStepsBySize: bucket(edgeSteps, (o) => Math.abs(o.dh) > 1 ? '>1m' : Math.abs(o.dh) > 0.3 ? '0.3-1m' : '12-30cm'), edgeStepsByBrunnel: bucket(edgeSteps, (o) => o.br), edgeStepsUp: edgeSteps.filter((o) => o.dh > 0).length, edgeStepClusters: cluster(edgeSteps, (o) => o.dh) };
+  return { roadKm: +km.toFixed(1), samples: n, offRoadFrac: +(offRoad / n).toFixed(4), rawStepsOver6cm: rawSteps, steps: steps.length, stepsAtEdgeEnds: steps.filter((o) => o.end).length, lowUnder2_2: lowA.length, low2_2to4_1: lowB.length, lowUnder2_2Clusters: cluster(lowA, (o) => o.gap), stepsBySize: bucket(steps, (o) => Math.abs(o.dh) > 1 ? '>1m' : Math.abs(o.dh) > 0.3 ? '0.3-1m' : Math.abs(o.dh) > 0.12 ? '12-30cm' : '6-12cm'), stepsByBrunnel: bucket(steps, (o) => o.br), stepClusters: cluster(steps, (o) => o.dh), lowClearance: low.length, lowByBrunnel: bucket(low, (o) => o.br), lowClusters: cluster(low, (o) => o.gap), kink1m: { over1_5: kink1.length, over3: kink1.filter((o) => o.k > 0.03).length, over6: kink1.filter((o) => o.k > 0.06).length }, kink4m: { over1_5: kink4.length, over3: kink4.filter((o) => o.k > 0.03).length, over6: kink4.filter((o) => o.k > 0.06).length }, kink1mClusters: cluster(kink1.filter((o) => o.k > 0.06), (o) => o.k), kink4mClusters: cluster(kink4.filter((o) => o.k > 0.03), (o) => o.k), edgePoints: edgePts, edgeStepsOver12cm: edgeSteps.length, edgeStepsBySize: bucket(edgeSteps, (o) => Math.abs(o.dh) > 1 ? '>1m' : Math.abs(o.dh) > 0.3 ? '0.3-1m' : '12-30cm'), edgeStepsByBrunnel: bucket(edgeSteps, (o) => o.br), edgeStepsUp: edgeSteps.filter((o) => o.dh > 0).length, edgeStepClusters: cluster(edgeSteps, (o) => o.dh),
+    // barrier-aware edge classification (behind a barrier / unprotected drop / upward step) + |Δ| percentiles
+    barriers: nBarriers, edgeBehindBarrier: edgeProt, edgeUnprotOver12cm: edgeUnprot.length, edgeUnprotFrac: +(edgeUnprot.length / Math.max(1, edgePts)).toFixed(4),
+    edgeUnprotOver40cm: edgeUnprot.filter((o) => Math.abs(o.dh) > 0.4).length, edgeUnprotDrops: edgeUnprot.filter((o) => o.dh < 0).length, edgeUnprotUp: edgeUnprot.filter((o) => o.dh > 0).length,
+    edgeUnprotAbs: pcs(Object.values(unprot).flat()), edgeUnprotByKind: Object.fromEntries(Object.entries(unprot).map(([k, a]) => [k, 'n=' + a.length + ' ' + pcs(a)])),
+    edgeOuterStepsOver12cm: edgeOuter, edgeUnprotClusters: cluster(edgeUnprot, (o) => o.dh) };
 })()

@@ -10,7 +10,7 @@
  *   → fillets → RoadQueries (spatial grids) → meshes.
  */
 import type * as THREE from 'three';
-import { makeGroundHit, type GroundHit, type Quality, type RoadClass, type VectorChunk } from '../../core/types';
+import { makeGroundHit, type GroundHit, type PrismCollider, type Quality, type RoadClass, type VectorChunk } from '../../core/types';
 import type { ElevationSource } from '../../data/elevation';
 import type { EdgeInput } from '../graph';
 import { buildGraphEdges } from './graphExport';
@@ -70,6 +70,11 @@ export interface RoadBuildStats {
   segments: number;
   vertices: number;
   triangles: number;
+  /** shoulder (verge strip) triangles, guard-rail runs, barrier prisms, ms in the shoulder pass (part of msMesh) */
+  shoulderTris: number;
+  railRuns: number;
+  barriers: number;
+  msShoulders: number;
 }
 
 /** Std-dev of the 2D DEM low-pass for road profiles, in DEM pixels (~3.3 m at z14, 47°N); profiles are additionally smoothed along the road (±8 m). */
@@ -91,6 +96,8 @@ class RoadChunkImpl implements RoadChunk {
   private graphCache: EdgeInput[] | null = null;
   /** ms spent in the last graphEdges() build (diagnostics) */
   graphMs = 0;
+  /** bridge parapets / railings, guard rails, tunnel walls + portals (see mesh.ts) */
+  barriers: PrismCollider[] = [];
 
   constructor(group: THREE.Group, net: RoadNet, q: RoadQueries, stats: RoadBuildStats, classOf: RoadClass[]) {
     this.group = group;
@@ -196,7 +203,7 @@ export function buildRoadChunk(
   const cell = opts.terrainCellSize;
   const q = new RoadQueries(net, fil.tris, { cell });
   const t3 = performance.now();
-  const { group, stats } = buildMeshes(net, q, fil, { quality: opts.quality, cell });
+  const { group, stats, barriers } = buildMeshes(net, q, fil, { quality: opts.quality, cell });
   const t4 = performance.now();
   // class per edge (for RoadSpawn)
   const classOf: RoadClass[] = net.edges.map((e) => edgeClass(e.style.key));
@@ -211,9 +218,14 @@ export function buildRoadChunk(
     segments: net.nSeg,
     vertices: stats.vertices,
     triangles: stats.triangles,
+    shoulderTris: stats.shoulderTris,
+    railRuns: stats.railRuns,
+    barriers: barriers.length,
+    msShoulders: stats.msShoulders,
   };
   const rc = new RoadChunkImpl(group, net, q, st, classOf);
   rc.leftHandTraffic = opts.leftHandTraffic === true;
+  rc.barriers = barriers;
   return rc;
 }
 

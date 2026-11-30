@@ -30,6 +30,9 @@ export interface Blend {
   reach: number;
   /** global segment ids of the master road near the node */
   master: Int32Array;
+  /** baked into the branch profile (bakeBlends): the master weight only carries the master's
+   *  lateral surface offset from the branch centreline (the centreline is the profile itself) */
+  lat?: boolean;
 }
 
 export interface Edge {
@@ -132,6 +135,16 @@ const SMOOTH_W = 14;
 export const TUNNEL_MAX_COVER = 7;
 /** max grade for routing a deep tunnel's road over the surface instead */
 const SURFACE_MAX_GRADE = 0.18;
+/** junction-blend bake: target max vertical curvature (grade change per metre) and spline length scale (m) */
+const BLEND_KMAX = 0.012;
+const BLEND_ELL = 5;
+/** junction-blend bake: how far beyond the master footprint the branch profile may be refitted (m) */
+const RUN_L = 40;
+/** through-chain profiles: max vertical curvature (grade change per metre) */
+const CHAIN_KMAX = 0.01;
+/** car-road sample spacing (max chord, m) within DENSE_R of a junction / end node */
+const DENSE_L = 2;
+const DENSE_R = 16;
 
 export class RoadNet {
   readonly bounds: Bounds2;
@@ -524,12 +537,17 @@ export class RoadNet {
       }
       X.push(x); Z.push(z); B.push(br); Hs.push(h);
     };
+    // car roads: denser samples near junction / end nodes, where the junction blend bends the
+    // profile into the master surface (vertical curves need short chords there)
+    const dense = e.style.kind === 'road' && e.style.drivable && !e.chain && !((globalThis as { __roadsSkip?: string }).__roadsSkip ?? '').includes('dense');
+    const ex0 = src[0], ez0 = src[1], ex1 = src[2 * m - 2], ez1 = src[2 * m - 1];
+    const nearEnd = (x: number, z: number) => dense && ((!clip0 && Math.hypot(x - ex0, z - ez0) < DENSE_R) || (!clip1 && Math.hypot(x - ex1, z - ez1) < DENSE_R));
     const subdiv = (ax: number, az: number, ah: number, bx: number, bz: number, bh: number, depth: number) => {
       const L = Math.hypot(bx - ax, bz - az);
       if (L <= spMin || depth > 6) return;
       const mx = (ax + bx) / 2, mz = (az + bz) / 2;
       const mh = hf.at(mx, mz);
-      if (L <= G * 1.5 && Math.abs(mh - (ah + bh) / 2) < 0.01) return;
+      if (L <= G * 1.5 && Math.abs(mh - (ah + bh) / 2) < 0.01 && (L <= DENSE_L || !nearEnd(mx, mz))) return;
       subdiv(ax, az, ah, mx, mz, mh, depth + 1);
       push(mx, mz, 0, mh);
       subdiv(mx, mz, mh, bx, bz, bh, depth + 1);
@@ -1642,6 +1660,13 @@ export class RoadNet {
       if (S.length < 3 || off < 2) continue;
       const fake = { n: S.length, s: Float64Array.from(S), h: Float64Array.from(Hh), len: off } as unknown as Edge;
       smoothProfile(fake, W);
+      // then curvature-limited: what the low-pass leaves above CHAIN_KMAX (wavy DEM on steep
+      // slopes, hairpins) is spread into longer vertical curves; chain ends (decks, tunnels,
+      // clips, branch ends) keep height and grade
+      const pin = new Uint8Array(fake.n);
+      for (let i = 0; i < fake.n; i++) if (fake.s[i] <= 1 || fake.s[i] >= off - 1) pin[i] = 1;
+      pin[0] = 1; pin[fake.n - 1] = 1;
+      if (!((globalThis as { __roadsSkip?: string }).__roadsSkip ?? '').includes('cfit')) fitCurve(fake.s, Float64Array.from(fake.h), pin, fake.h, CHAIN_KMAX, BLEND_ELL);
       // write back
       let q = 0;
       for (const [e, rev] of seq) {
@@ -1875,7 +1900,137 @@ export class RoadNet {
       for (const b of br) if (!master.includes(b) && !edges[b.end >> 1].chain) this.addBlend(b, mseg, mdx, mdz, hwM);
     }
     this.fitBlends();
+    if (!((globalThis as { __roadsSkip?: string }).__roadsSkip ?? '').includes('bake')) this.bakeBlends();
     this.markSinks(grid);
+  }
+
+  /**
+   * Junction blends baked into the branch profiles: along the branch centreline the part on the
+   * master's footprint (s ≤ dExit) becomes the master surface itself, and the rest of the branch is
+   * refitted to its own profile with a curvature-limited smoothing spline (see fitCurve), so the
+   * branch leaves the master tangentially and bends into its own grade as a vertical curve instead
+   * of the sample-time height offset (delta) fade, which is then 0. Masters are baked before their
+   * branches (a branch onto a branch meets the baked surface).
+   */
+  private bakeBlends(): void {
+    const edges = this.edges, nodes = this.nodes;
+    const rank = (e: Edge) => e.style.prio * 100 + e.style.hw - e.style.surface * 0.5;
+    const plain = (e: Edge) => !e.hidden && !e.chain && e.n >= 2 && e.style.kind === 'road';
+    // a master that turns back on itself near the node (hairpin): its nearest-segment surface is
+    // not smooth along the branch, those branches keep the sample-time blend
+    const hairpin = (b: Blend | null) => {
+      if (b === null) return false;
+      const m = b.master;
+      for (let i = 0; i < m.length; i++)
+        for (let j = i + 1; j < m.length; j++)
+          if (this.sEdge[m[i]] === this.sEdge[m[j]] && this.sdx[m[i]] * this.sdx[m[j]] + this.sdz[m[i]] * this.sdz[m[j]] < -0.3) return true;
+      return false;
+    };
+    const list = edges.filter((e) => (e.b0 !== null || e.b1 !== null) && plain(e) && !hairpin(e.b0) && !hairpin(e.b1));
+    list.sort((a, b) => rank(b) - rank(a) || cmpEdge(a, b));
+    const baked = new Uint8Array(edges.length);
+    for (const e of list) {
+      // the run: e, traversed away from its blended end, continued through nodes where it carries
+      // straight on (cap pair) as long as the other ends there still follow the run's surface
+      // (blends not baked yet): the vertical curve out of the junction may take the next edges too
+      const run: [Edge, boolean][] = [[e, e.b0 === null]];
+      const both = e.b0 !== null && e.b1 !== null;
+      const exit0 = e.b0 ? e.b0.dExit : e.b1!.dExit;
+      let acc = e.len;
+      while (!both && acc < exit0 + RUN_L) {
+        const [q, rev] = run[run.length - 1];
+        const far = rev ? 0 : 1;
+        if ((far ? q.b1 : q.b0) !== null) break;
+        const nd = nodes[far ? q.n1 : q.n0];
+        const pr = far ? q.c1 : q.c0;
+        if (nd.clip || pr < 0) break;
+        const f = edges[pr >> 1];
+        if (!plain(f) || run.some(([g]) => g === f)) break;
+        const my = q.id * 2 + far;
+        if (!nd.ends.every((r) => {
+          const g = edges[r >> 1];
+          return r === my || r === pr || g.hidden || ((r & 1 ? g.b1 : g.b0) !== null && !baked[g.id]);
+        })) break;
+        run.push([f, (pr & 1) === 1]);
+        acc += f.len;
+      }
+      if (!this.fitRun(run, both ? Infinity : exit0 + RUN_L)) continue;
+      baked[e.id] = 1;
+      const WF = Number((globalThis as { __wf?: number }).__wf ?? 4);
+      if (e.b0) { e.b0.delta = 0; e.b0.lat = true; e.b0.wf = Math.min(e.b0.reach - e.b0.dExit, WF); }
+      if (e.b1) { e.b1.delta = 0; e.b1.lat = true; e.b1.wf = Math.min(e.b1.reach - e.b1.dExit, WF); }
+    }
+    // a branch baked before a later run changed its master's surface: refit it alone
+    for (let it = 0; it < 3; it++) {
+      let changed = false;
+      for (const e of list) {
+        if (!baked[e.id]) continue;
+        let off = 0;
+        for (const end of [0, 1]) {
+          const b = end ? e.b1 : e.b0;
+          if (b === null) continue;
+          for (let i = 0; i < e.n; i++) {
+            if ((end ? e.len - e.s[i] : e.s[i]) > b.dExit + 1e-6) continue;
+            const hm = this.masterH(b.master, e.x[i], e.z[i]);
+            if (hm === hm) off = Math.max(off, Math.abs(hm - e.h[i]));
+          }
+        }
+        if (off > 1e-3) { this.fitRun([[e, e.b0 === null]], Infinity); changed = true; }
+      }
+      if (!changed) break;
+    }
+  }
+
+  /**
+   * Refit the profile of a run of edges (edge, traversed reversed) with fitCurve: pinned to the
+   * master surface on blended ends' master footprints, to its own height and grade over the last
+   * 1.5 m at an unblended far end, and unchanged beyond `maxS` along the run.
+   */
+  private fitRun(run: [Edge, boolean][], maxS: number): boolean {
+    const S: number[] = [], T: number[] = [], pin: number[] = [], ref: number[] = [];
+    let off = 0;
+    for (let k = 0; k < run.length; k++) {
+      const [e, rev] = run[k];
+      const bStart = rev ? e.b1 : e.b0, bEnd = rev ? e.b0 : e.b1;
+      const last = k === run.length - 1;
+      const farClip = this.nodes[rev ? e.n0 : e.n1].clip;
+      for (let j = 0; j < e.n; j++) {
+        const i = rev ? e.n - 1 - j : j;
+        if (j === 0 && k > 0) continue; // shared node sample
+        const d = rev ? e.len - e.s[i] : e.s[i];
+        const sv = off + d;
+        let t = e.h[i], p = sv > maxS ? 1 : 0;
+        const b = d <= (bStart ? bStart.dExit : -1) + 1e-6 && k === 0 ? bStart : e.len - d <= (bEnd ? bEnd.dExit : -1) + 1e-6 && last ? bEnd : null;
+        if (b !== null) {
+          const hm = this.masterH(b.master, e.x[i], e.z[i]);
+          if (hm === hm) { t = hm; p = 1; }
+        } else if (last && (farClip ? e.len - d <= 1e-6 : e.len - d <= 1.5)) p = 1;
+        else if (k === 0 && j === 0) p = 1;
+        S.push(sv); T.push(t); pin.push(p); ref.push(e.id * 65536 + i);
+      }
+      off += e.len;
+    }
+    // the master surface along a pinned zone must itself be smooth (a hairpin master whose
+    // nearest segment flips between its arms is not): otherwise leave the run to the old blend
+    for (let q = 1; q < S.length - 1; q++) {
+      if (!pin[q - 1] || !pin[q] || !pin[q + 1] || S[q + 1] > maxS) continue;
+      const g0 = (T[q] - T[q - 1]) / Math.max(1e-3, S[q] - S[q - 1]), g1 = (T[q + 1] - T[q]) / Math.max(1e-3, S[q + 1] - S[q]);
+      if (Math.abs(g1 - g0) > 0.1) return false;
+    }
+    const out = new Float64Array(S.length);
+    fitCurve(S, T, pin, out, BLEND_KMAX, BLEND_ELL);
+    for (let q = 0; q < S.length; q++) {
+      const e = this.edges[Math.floor(ref[q] / 65536)], i = ref[q] % 65536;
+      e.h[i] = out[q];
+    }
+    // shared node samples between consecutive run edges
+    for (let k = 1; k < run.length; k++) {
+      const [a, ra] = run[k - 1], [b, rb] = run[k];
+      const h = ra ? a.h[0] : a.h[a.n - 1];
+      if (rb) b.h[b.n - 1] = h; else b.h[0] = h;
+    }
+    for (const [e] of run) this.syncEdge(e);
+    return true;
   }
 
   /**
@@ -1969,11 +2124,17 @@ export class RoadNet {
     }
     if (w0 > 0) {
       const hm = this.masterH(b0!.master, x, z, depth);
-      if (hm === hm) h += (hm - h) * w0;
+      if (b0!.lat) {
+        const hc = this.masterH(b0!.master, this.sx0[k] + (this.sx1[k] - this.sx0[k]) * t, this.sz0[k] + (this.sz1[k] - this.sz0[k]) * t, depth);
+        if (hm === hm && hc === hc) h += (hm - hc) * w0;
+      } else if (hm === hm) h += (hm - h) * w0;
     }
     if (w1 > 0) {
       const hm = this.masterH(b1!.master, x, z, depth);
-      if (hm === hm) h += (hm - h) * w1;
+      if (b1!.lat) {
+        const hc = this.masterH(b1!.master, this.sx0[k] + (this.sx1[k] - this.sx0[k]) * t, this.sz0[k] + (this.sz1[k] - this.sz0[k]) * t, depth);
+        if (hm === hm && hc === hc) h += (hm - hc) * w1;
+      } else if (hm === hm) h += (hm - h) * w1;
     }
     return h;
   }
@@ -2077,4 +2238,65 @@ function smoothProfile(e: Edge, W: number): void {
     const a = Math.max(0, 1 - s[i] / W), b = Math.max(0, 1 - (e.len - s[i]) / W);
     h[i] = out[i] + d0 * a * a * (3 - 2 * a) + d1 * b * b * (3 - 2 * b);
   }
+}
+
+/**
+ * Curvature-limited smoothing spline on a non-uniform profile: minimises
+ *   Σ ds_i (h_i − T_i)² + Σ λ_j ds_j (h''_j)²     (pinned samples: h_i = T_i)
+ * with λ = ell⁴, re-weighted where |h''| exceeds kmax (a few passes), so bends spread out until
+ * they respect the limit where the pins allow. Pentadiagonal SPD system, O(n) per pass.
+ */
+export function fitCurve(s: ArrayLike<number>, T: ArrayLike<number>, pin: ArrayLike<number>, out: Float64Array, kmax: number, ell: number): void {
+  const n = s.length;
+  if (n < 3) { for (let i = 0; i < n; i++) out[i] = T[i]; return; }
+  const lam = new Float64Array(n).fill(ell ** 4);
+  const A0 = new Float64Array(n), A1 = new Float64Array(n), A2 = new Float64Array(n), rhs = new Float64Array(n);
+  const al = new Float64Array(n), be = new Float64Array(n), ga = new Float64Array(n), cw = new Float64Array(n);
+  for (let j = 1; j < n - 1; j++) {
+    const h0 = Math.max(1e-3, s[j] - s[j - 1]), h1 = Math.max(1e-3, s[j + 1] - s[j]), H = h0 + h1;
+    al[j] = 2 / (H * h0); ga[j] = 2 / (H * h1); be[j] = -(al[j] + ga[j]); cw[j] = H / 2;
+  }
+  for (let pass = 0; pass < 6; pass++) {
+    A0.fill(0); A1.fill(0); A2.fill(0);
+    for (let i = 0; i < n; i++) {
+      const ds = ((i > 0 ? s[i] - s[i - 1] : 0) + (i < n - 1 ? s[i + 1] - s[i] : 0)) / 2 + 1e-3;
+      const a = pin[i] ? 1e9 : ds;
+      A0[i] = a; rhs[i] = a * T[i];
+    }
+    for (let j = 1; j < n - 1; j++) {
+      const w = lam[j] * cw[j], a = al[j], b = be[j], c = ga[j];
+      A0[j - 1] += w * a * a; A0[j] += w * b * b; A0[j + 1] += w * c * c;
+      A1[j - 1] += w * a * b; A1[j] += w * b * c; A2[j - 1] += w * a * c;
+    }
+    // LDLᵀ of the symmetric pentadiagonal matrix (diag A0, first / second off-diagonals A1 / A2)
+    const D = A0, L1 = A1, L2 = A2;
+    for (let i = 0; i < n; i++) {
+      if (i >= 1) D[i] -= L1[i - 1] * L1[i - 1] * D[i - 1];
+      if (i >= 2) D[i] -= L2[i - 2] * L2[i - 2] * D[i - 2];
+      if (i < n - 1) {
+        let v = A1[i];
+        if (i >= 1) v -= L2[i - 1] * L1[i - 1] * D[i - 1];
+        L1[i] = v / D[i];
+      }
+      if (i < n - 2) L2[i] = A2[i] / D[i];
+    }
+    for (let i = 0; i < n; i++) {
+      if (i >= 1) rhs[i] -= L1[i - 1] * rhs[i - 1];
+      if (i >= 2) rhs[i] -= L2[i - 2] * rhs[i - 2];
+    }
+    for (let i = 0; i < n; i++) rhs[i] /= D[i];
+    for (let i = n - 1; i >= 0; i--) {
+      if (i < n - 1) rhs[i] -= L1[i] * rhs[i + 1];
+      if (i < n - 2) rhs[i] -= L2[i] * rhs[i + 2];
+    }
+    for (let i = 0; i < n; i++) out[i] = rhs[i];
+    if (pass === 5) break;
+    let worse = false;
+    for (let j = 1; j < n - 1; j++) {
+      const k = Math.abs(al[j] * out[j - 1] + be[j] * out[j] + ga[j] * out[j + 1]);
+      if (k > kmax) { lam[j] *= Math.min(100, (k / kmax) ** 2 * 1.5); worse = true; }
+    }
+    if (!worse) break;
+  }
+  for (let i = 0; i < n; i++) if (pin[i]) out[i] = T[i];
 }
