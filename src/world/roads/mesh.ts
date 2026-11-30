@@ -406,7 +406,7 @@ export function buildMeshes(
             const hd = q.dominantHeight(vx, vz, s.prio, h);
             if (hd === hd && hd - SINK < h) h = hd - SINK;
           }
-          normalAt(row.seg, vx, vz, h, row.sink || row.s < r0 || row.s > r1);
+          normalAt(row.seg, vx, vz, h, row.sink || row.s < r0 || row.s > r1 || e.tilt !== null);
           ids.push(L.v(vx, h, vz, nrm[0], nrm[1], nrm[2], col, lat, row.s, s.hw, code, trimA, trimB));
         }
         if (prev) for (let m = 0; m + 1 < ids.length; m++) L.quad(prev[m], prev[m + 1], ids[m], ids[m + 1], 0, 1, 0);

@@ -72,6 +72,10 @@ export interface Edge {
   /** profile grade (dh/ds) at the start / end, used to continue the profile over round caps */
   g0: number;
   g1: number;
+  /** terrain cross-slope (dh per metre to the left of travel) per sample, at-grade edges */
+  cs: Float64Array | null;
+  /** cross-section tilt per sample (steep paths / tracks follow the terrain), or null = flat */
+  tilt: Float64Array | null;
 }
 
 export interface NetNode {
@@ -105,6 +109,10 @@ export interface BuildOpts {
 }
 
 const SMALL = 0.05;
+/** car tunnels deeper than this below the DEM are not carved (dropped or routed over the surface) */
+export const TUNNEL_MAX_COVER = 7;
+/** max grade for routing a deep tunnel's road over the surface instead */
+const SURFACE_MAX_GRADE = 0.18;
 
 export class RoadNet {
   readonly bounds: Bounds2;
@@ -131,6 +139,9 @@ export class RoadNet {
   sdx!: Float64Array;
   sdz!: Float64Array;
   sEdge!: Int32Array;
+  /** cross-section tilt at segment start / end (0 for flat ribbons) */
+  st0!: Float64Array;
+  st1!: Float64Array;
 
   constructor(vc: VectorChunk, es: ElevationSource, hf: HeightField, opts: BuildOpts) {
     this.bounds = vc.bounds;
@@ -139,7 +150,7 @@ export class RoadNet {
     const t: number[] = [performance.now()];
     this.buildGraph(vc.roads, opts);
     // pedestrian / cycle tunnels: not built, no terrain effect, not exported
-    for (const e of this.edges) if (e.chain === 'tunnel' && e.style.kind === 'path') e.hidden = true;
+    for (const e of this.edges) if (e.chain === 'tunnel' && e.style.kind === 'path') this.hide(e);
     t.push(performance.now());
     for (const e of this.edges) this.processGeometry(e, opts);
     t.push(performance.now());
@@ -151,6 +162,7 @@ export class RoadNet {
     this.companions();
     t.push(performance.now());
     this.junctions();
+    this.crossSlopes();
     t.push(performance.now());
     this.timing = t.slice(1).map((v, i) => +(v - t[i]).toFixed(1));
     // end grades (over ≥ 3 m, robust against sliver end segments) for the round caps
@@ -351,6 +363,8 @@ export class RoadNet {
         ring: w.ring,
         g0: 0,
         g1: 0,
+        cs: null,
+        tilt: null,
       });
     }
     // rebuild node ends for edges
@@ -572,7 +586,7 @@ export class RoadNet {
     const isAnchorNode = (nid: number, type: ChainType): boolean => {
       const nd = nodes[nid];
       if (nd.clip) return false;
-      if (nd.ends.length === 1) return true; // dangling end
+      if (nd.ends.length === 1) return type !== 'tunnel'; // dangling end (a tunnel's inner end is no portal)
       for (const r of nd.ends) if (edges[r >> 1].chain !== type) return true;
       return false;
     };
@@ -646,6 +660,7 @@ export class RoadNet {
       const st = stopsOf.get(e.id)!;
       let k = 0;
       let minRaw = Infinity;
+      const surfaceH = e.chain === 'tunnel' ? e.h.slice() : null; // smoothed-DEM profile (for surface routing)
       for (let i = 0; i < e.n; i++) {
         const s = e.s[i];
         while (k + 2 < st.length && st[k + 1].s <= s) k++;
@@ -675,9 +690,56 @@ export class RoadNet {
       // so decks and tunnel floors are plain interpolations. Only when a car would otherwise be
       // caught by the other surface (sample() picks the highest surface ≤ wheel + 1.5 m) is the
       // profile bent, inside the span only.
+      if (e.chain === 'tunnel' && surfaceH && this.deepTunnel(e, surfaceH)) continue;
       if (e.chain === 'bridge' || e.chain === 'tunnel') this.clearance(e);
     }
     this.syncSegHeights();
+  }
+
+  /**
+   * Car tunnels under more than TUNNEL_MAX_COVER of ground are not carved (that would be a
+   * canyon). Service / dead-end tunnels are dropped (the approach ends at the portal); through
+   * roads are routed over the surface along the tunnel polyline if that stays drivable
+   * (grade ≤ SURFACE_MAX_GRADE after along-road smoothing), otherwise dropped too.
+   * Returns true if the edge was converted or hidden.
+   */
+  private deepTunnel(e: Edge, surfaceH: Float64Array): boolean {
+    let cover = 0;
+    for (let i = 0; i < e.n; i++) {
+      const r = this.es.sampleRaw(e.x[i], e.z[i]);
+      const c = Math.max(r === r ? r : -Infinity, surfaceH[i]) - e.h[i];
+      if (c > cover) cover = c;
+    }
+    if (cover <= TUNNEL_MAX_COVER) return false;
+    const nodes = this.nodes;
+    const others = (nid: number) => nodes[nid].ends.filter((r) => (r >> 1) !== e.id && !this.edges[r >> 1].hidden).length;
+    const deadEnd = (!nodes[e.n0].clip && others(e.n0) === 0) || (!nodes[e.n1].clip && others(e.n1) === 0);
+    if (!e.style.key.startsWith('service') && !deadEnd) {
+      const h = e.h;
+      h.set(surfaceH);
+      smoothProfile(e, 8);
+      let ok = true;
+      for (let i = 0; i + 1 < e.n && ok; i++) {
+        const L = e.s[i + 1] - e.s[i];
+        if (L > 0.5 && Math.abs(h[i + 1] - h[i]) / L > SURFACE_MAX_GRADE) ok = false;
+      }
+      if (ok) {
+        e.chain = null;
+        e.brunnel = 'none';
+        return true;
+      }
+    }
+    this.hide(e);
+    return true;
+  }
+
+  /** Remove an edge from the network (no ribbon, no deform, not exported, not a junction branch). */
+  hide(e: Edge): void {
+    e.hidden = true;
+    for (const nid of [e.n0, e.n1]) {
+      const nd = this.nodes[nid];
+      nd.ends = nd.ends.filter((r) => (r >> 1) !== e.id);
+    }
   }
 
   /**
@@ -799,6 +861,60 @@ export class RoadNet {
     }
   }
 
+  /**
+   * Terrain cross-slope along at-grade edges; paths and tracks on steep ground (> ~20 %) get a
+   * cross-section tilted with the terrain instead of a flat bench cut into the slope (they are not
+   * driven by cars). The tilt fades out near junction ends.
+   */
+  private crossSlopes(): void {
+    const hf = this.hf;
+    const n0 = this.nSeg;
+    this.st0 = new Float64Array(n0);
+    this.st1 = new Float64Array(n0);
+    for (const e of this.edges) {
+      if (e.chain || e.hidden || e.n < 2) continue;
+      const n = e.n;
+      const cs = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        const j0 = Math.max(0, i - 1), j1 = Math.min(n - 1, i + 1);
+        let tx = e.x[j1] - e.x[j0], tz = e.z[j1] - e.z[j0];
+        const l = Math.hypot(tx, tz) || 1;
+        tx /= l; tz /= l;
+        const nx = -tz, nz = tx;
+        cs[i] = (hf.at(e.x[i] + nx * 4, e.z[i] + nz * 4) - hf.at(e.x[i] - nx * 4, e.z[i] - nz * 4)) / 8;
+      }
+      e.cs = cs;
+      const k = e.style.key;
+      if (!(k.startsWith('path') || k.startsWith('track'))) continue;
+      const tilt = new Float64Array(n);
+      let any = false;
+      for (let i = 0; i < n; i++) {
+        const a = Math.abs(cs[i]);
+        const w = a <= 0.15 ? 0 : a >= 0.25 ? 1 : ((a - 0.15) / 0.1) ** 2 * (3 - 2 * (a - 0.15) / 0.1);
+        tilt[i] = Math.sign(cs[i]) * Math.min(0.8, a) * w;
+        if (tilt[i] !== 0) any = true;
+      }
+      if (!any) continue;
+      // smooth along the edge, fade near junction ends (blends) and dead-end / partner joins
+      for (let pass = 0; pass < 2; pass++) {
+        const c = tilt.slice();
+        for (let i = 1; i < n - 1; i++) tilt[i] = 0.25 * c[i - 1] + 0.5 * c[i] + 0.25 * c[i + 1];
+      }
+      for (let i = 0; i < n; i++) {
+        const d0 = e.s[i], d1 = e.len - e.s[i];
+        let f = 1;
+        if (!this.nodes[e.n0].clip) f = Math.min(f, d0 / 6);
+        if (!this.nodes[e.n1].clip) f = Math.min(f, d1 / 6);
+        tilt[i] *= Math.max(0, Math.min(1, f));
+      }
+      e.tilt = tilt;
+      for (let i = 0; i < n - 1; i++) {
+        this.st0[e.seg0 + i] = tilt[i];
+        this.st1[e.seg0 + i] = tilt[i + 1];
+      }
+    }
+  }
+
   /** Branch direction of an edge end, pointing away from the node (over the first ~5 m). */
   branchDir(endRef: number): Branch {
     const e = this.edges[endRef >> 1];
@@ -887,9 +1003,12 @@ export class RoadNet {
         for (let q = grid.start[c]; q < grid.start[c + 1]; q++) {
           const k = grid.items[q];
           const f = edges[this.sEdge[k]];
-          if (f === e || f.chain || rank(f) < rank(e) - 1.01 || (f.style.kind === 'rail') !== (e.style.kind === 'rail')) continue;
+          if (f === e || f.chain || f.hidden || rank(f) < rank(e) - 1.01 || (f.style.kind === 'rail') !== (e.style.kind === 'rail')) continue;
           const d = distSeg(nd.x, nd.z, this.sx0[k], this.sz0[k], this.sx1[k], this.sz1[k]);
-          if (d < f.style.hw + 0.3 && d < bd) { bd = d; best = k; }
+          if (d >= f.style.hw + 0.3 || d >= bd) continue;
+          const hEnd = (b.end & 1) ? e.h[e.n - 1] : e.h[0];
+          if (Math.abs(Math.min(this.sh0[k], this.sh1[k]) - hEnd) > 1.5 && Math.abs(Math.max(this.sh0[k], this.sh1[k]) - hEnd) > 1.5) continue; // other level
+          bd = d; best = k;
         }
         if (best < 0) continue;
         const f = edges[this.sEdge[best]];
@@ -1025,6 +1144,10 @@ export class RoadNet {
     // beyond the ends of the edge (round caps) the profile continues with the end grade
     if (tu < 0 && k === e.seg0) h += e.g0 * tu * L;
     else if (tu > 1 && k === e.seg0 + e.n - 2) h += e.g1 * (tu - 1) * L;
+    if (e.tilt !== null) {
+      const lat = (z - this.sz0[k]) * this.sdx[k] - (x - this.sx0[k]) * this.sdz[k];
+      h += (this.st0[k] + (this.st1[k] - this.st0[k]) * t) * lat;
+    }
     if (e.b0 === null && e.b1 === null) return h;
     const s = this.ss0[k] + t * L;
     const b0 = e.b0, b1 = e.b1;

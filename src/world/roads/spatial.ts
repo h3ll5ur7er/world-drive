@@ -26,11 +26,13 @@ export interface DeformParams {
 /** terrain vertices near a ribbon sit this far below the road surface extended to them */
 const EDGE_EPS = 0.03;
 /** stride of the packed deform segment array */
-const DP = 17;
+const DP = 20;
 /** share of the analytic sag / bend slack kept on the terrain lattice (the exact check catches the rest) */
 const LATTICE_SLACK = 0;
 /** fill above the DEM tolerated next to a ribbon before the shoulder starts to fall away */
 const FILL_FREE = 0.5;
+/** residual cross-slope above which terrain next to a ribbon keeps part of the natural slope */
+const RELAX_FROM = 0.12;
 /** max slope of that shoulder */
 const FILL_SLOPE = 0.3;
 
@@ -55,6 +57,8 @@ export class RoadQueries {
   private readonly dFan = new Float64Array(48);
   private readonly dPrio = new Float64Array(48);
   private readonly dSegK = new Int32Array(48);
+  private readonly dCs = new Float64Array(48);
+  private lastOwnCs = 0;
   private lastOwnSeg = -1;
   /** per segment: plain linear surface (no sag / bend slack, no junction blend) */
   private plainSeg = new Uint8Array(0);
@@ -176,6 +180,10 @@ export class RoadQueries {
         dp[o + 5] = e.style.hw + this.eInf[e.id]; dp[o + 6] = e.style.hw;
         dp[o + 7] = hPrev - depth; dp[o + 8] = hNext - depth; dp[o + 9] = net.ss0[k]; dp[o + 10] = kind;
         dp[o + 15] = slack[i]; dp[o + 16] = slack[i + 1];
+        dp[o + 17] = e.tilt ? e.tilt[i] : 0;
+        dp[o + 18] = e.tilt ? e.tilt[i + 1] : 0;
+        // residual cross-slope the flat (or tilted) cross-section cuts into
+        dp[o + 19] = e.cs ? Math.abs((e.cs[i] + e.cs[i + 1]) / 2 - (dp[o + 17] + dp[o + 18]) / 2) : 0;
         const sm = net.ss0[k], se = sm + net.slen[k];
         const inBlend = (e.b0 !== null && sm < e.b0.reach + 1) || (e.b1 !== null && e.len - se < e.b1.reach + 1);
         plain[k] = slack[i] < 0.004 && slack[i + 1] < 0.004 && !inBlend && kind !== 2 ? 1 : 0;
@@ -383,7 +391,7 @@ export class RoadQueries {
     const c = g.cellOf(x, z);
     if (c < 0) return raw;
     const P = this.dp;
-    const dE = this.dEdge, dD = this.dDist, dT = this.dT, dS0 = this.dS0, dK = this.dKind, dF = this.dFan, dP = this.dPrio, dKs = this.dSegK;
+    const dE = this.dEdge, dD = this.dDist, dT = this.dT, dS0 = this.dS0, dK = this.dKind, dF = this.dFan, dP = this.dPrio, dKs = this.dSegK, dCs = this.dCs;
     const R0 = this.cell + 0.05;
     const cell = this.cell;
     let m = 0;
@@ -435,6 +443,8 @@ export class RoadQueries {
       // profile at the foot point; beyond the ends of an edge (round caps) the end grade continues
       const ext = P[o + 11];
       let Tn = T0 + dTdt * t;
+      const t0 = P[o + 17], t1 = P[o + 18];
+      if (t0 !== 0 || t1 !== 0) Tn += (t0 + ((t1 - t0) * t) / (L || 1)) * (rz * ddx - rx * ddz);
       if (tp < 0 && (ext === 1 || ext === 3)) Tn += P[o + 12] * Math.max(tp, -hw - cell * 1.5);
       else if (tp > L && ext >= 2) Tn += P[o + 13] * Math.min(tp - L, hw + cell * 1.5);
       const steep = false; // (bend + sag slack in the packed targets make the plain cap safe)
@@ -444,13 +454,13 @@ export class RoadQueries {
       let j = 0;
       while (j < m && !(dE[j] === ei && Math.abs(dS0[j] - sa) < 25)) j++;
       if (j < m) {
-        if (d < dD[j]) { dD[j] = d; dT[j] = Tn; dS0[j] = sa; dKs[j] = k; }
+        if (d < dD[j]) { dD[j] = d; dT[j] = Tn; dS0[j] = sa; dKs[j] = k; dCs[j] = P[o + 19]; }
         if (fanMin < Infinity) {
           if (steep && fanMin < dF[j]) dF[j] = fanMin;
           dK[j] = kind + 4;
         }
       } else if (m < dE.length) {
-        dE[m] = ei; dD[m] = d; dT[m] = Tn; dS0[m] = sa; dP[m] = P[o + 14]; dKs[m] = k;
+        dE[m] = ei; dD[m] = d; dT[m] = Tn; dS0[m] = sa; dP[m] = P[o + 14]; dKs[m] = k; dCs[m] = P[o + 19];
         dF[m] = fanMin < Infinity && steep ? fanMin : Infinity;
         dK[m] = kind + (fanMin < Infinity ? 4 : 0);
         m++;
@@ -467,6 +477,7 @@ export class RoadQueries {
     if (own >= 0) {
       this.lastOwned = true;
       this.lastOwnD = dD[own];
+      this.lastOwnCs = dCs[own];
       // a single plain owner whose plane is not undercut by another ribbon's cap
       h = dT[own];
       for (let j = 0; j < m; j++) {
@@ -511,11 +522,25 @@ export class RoadQueries {
     const u = new Float32Array(W * W).fill(NaN);
     const dd = (this.latD = new Float32Array(W * W));
     const os = new Int32Array(W * W).fill(-1);
+    const up = new Float32Array(W * W).fill(NaN); // plane values (before relaxing)
     for (let j = 0; j < W; j++)
       for (let i = 0; i < W; i++) {
-        const v = this.deformAt(this.latX0 + i * cell, this.latZ0 + j * cell, 0, LATTICE_SLACK);
+        const vx = this.latX0 + i * cell, vz = this.latZ0 + j * cell;
+        const v = this.deformAt(vx, vz, 0, LATTICE_SLACK);
         if (this.lastOwned) {
-          u[j * W + i] = v;
+          up[j * W + i] = v;
+          // steep cross-slope: a vertex outside the ribbon keeps part of the natural slope (no
+          // wide bench); the poke check below lowers it again only as far as a ribbon needs
+          const rs = this.lastOwnCs, d = this.lastOwnD;
+          let val = v;
+          if (d > 0 && rs > RELAX_FROM) {
+            const raw = this.net.es.sampleRaw(vx, vz);
+            if (raw === raw) {
+              const dev = (rs - RELAX_FROM) * 1.3 * (d + 0.5);
+              val = v + Math.max(-dev, Math.min(dev, raw - v));
+            }
+          }
+          u[j * W + i] = val;
           dd[j * W + i] = this.lastOwnD;
           os[j * W + i] = this.lastOwnSeg;
         }
@@ -542,6 +567,7 @@ export class RoadQueries {
         ht = u[a] * (1 - vv) + u[c] * (vv - uu) + u[d] * uu;
       }
       if (ht !== ht) return; // a vertex not owned: the triangle does not reach a ribbon
+      const wa = uu >= vv ? 1 - uu : 1 - vv, w1 = uu >= vv ? uu - vv : vv - uu, w2 = uu >= vv ? vv : uu;
       // all three vertices on the same plain stretch of one road: exactly its plane − ε, no poke
       const sa = os[a], sb = os[v1], sc = os[v2];
       if (sa >= 0 && sb >= 0 && sc >= 0 && sEdge[sa] === sEdge[sb] && sEdge[sa] === sEdge[sc]) {
@@ -554,12 +580,51 @@ export class RoadQueries {
       if (this.core(x, z, ht + 1.5) < 0) return;
       const top = this.coreH;
       if (ht <= top - 0.02) return;
-      const need = ht - top + 0.02;
+      let need = ht - top + 0.02;
+      // first take back the relaxation of raised vertices (u above their plane), then lower all
+      const ws = [wa, w1, w2], vs = [a, v1, v2];
+      let sw = 0;
+      for (let q = 0; q < 3; q++) if (u[vs[q]] - low[vs[q]] > up[vs[q]] + 1e-4 && ws[q] > 0.05) sw += ws[q];
+      if (sw > 0) {
+        for (let q = 0; q < 3; q++) {
+          const vq = vs[q];
+          const ex = u[vq] - low[vq] - up[vq];
+          if (ex <= 1e-4 || ws[q] <= 0.05) continue;
+          const x = Math.min(ex, need / sw);
+          low[vq] += x;
+        }
+        // re-evaluate what is left
+        const ht2 = (u[a] - low[a]) * wa + (u[v1] - low[v1]) * w1 + (u[v2] - low[v2]) * w2;
+        need = ht2 - top + 0.02;
+        if (need <= 0) return;
+        for (const vq of vs) low[vq] += need;
+        return;
+      }
       if (need > low[a]) low[a] = need;
       if (need > low[v1]) low[v1] = need;
       if (need > low[v2]) low[v2] = need;
     };
     const net = this.net;
+    // the terrain is linear inside each lattice triangle and a ribbon edge is a straight line per
+    // segment, so (terrain − road) along it peaks where it crosses lattice lines (x = const,
+    // z = const and the triangle diagonals x − z = const): test exactly there
+    const ts: number[] = [];
+    const lineTest = (ax: number, az: number, bx: number, bz: number) => {
+      ts.length = 0;
+      ts.push(0, 1);
+      const dx = bx - ax, dz = bz - az;
+      const fa = (ax - X0) / cell, fb = (bx - X0) / cell;
+      const ga = (az - Z0) / cell, gb = (bz - Z0) / cell;
+      if (Math.abs(dx) > 1e-9) for (let i = Math.ceil(Math.min(fa, fb)); i <= Math.max(fa, fb); i++) ts.push((i - fa) / (fb - fa));
+      if (Math.abs(dz) > 1e-9) for (let j = Math.ceil(Math.min(ga, gb)); j <= Math.max(ga, gb); j++) ts.push((j - ga) / (gb - ga));
+      const ha = fa - ga, hb = fb - gb;
+      if (Math.abs(hb - ha) > 1e-9) for (let k = Math.ceil(Math.min(ha, hb)); k <= Math.max(ha, hb); k++) ts.push((k - ha) / (hb - ha));
+      for (const t of ts) {
+        if (t < 0 || t > 1) continue;
+        const tt = Math.min(1 - 1e-6, Math.max(1e-6, t));
+        test(ax + dx * tt, az + dz * tt);
+      }
+    };
     for (const e of net.edges) {
       if (e.hidden || e.n < 2) continue;
       const hw = Math.max(0, e.style.hw - 0.02);

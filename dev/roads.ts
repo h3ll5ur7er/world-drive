@@ -160,7 +160,7 @@ async function main() {
     for (const bt of built) for (const e of bt.net.edges) {
       const rows: string[] = [];
       for (let i = 0; i < e.n; i++) if (Math.hypot(e.x[i] - sx, e.z[i] - sz) < sr) rows.push(`${e.x[i].toFixed(2)},${e.z[i].toFixed(2)}:${e.h[i].toFixed(3)}${e.border[i] ? 'B' : ''}`);
-      if (rows.length) log(`${bt.vc.ty} edge ${e.id} ${e.style.key} n0=${e.n0}${bt.net.nodes[e.n0].clip ? 'c' : ''} n1=${e.n1}${bt.net.nodes[e.n1].clip ? 'c' : ''}: ${rows.join(' ')}`);
+      if (rows.length) log(`${bt.vc.ty} edge ${e.id} ${e.style.key} ${e.chain ?? "-"}${e.hidden ? " HIDDEN" : ""} n0=${e.n0}${bt.net.nodes[e.n0].clip ? 'c' : ''} n1=${e.n1}${bt.net.nodes[e.n1].clip ? 'c' : ''}: ${rows.join(' ')}`);
     }
   }
   if (P.get('checks')) runChecks(built, elev);
