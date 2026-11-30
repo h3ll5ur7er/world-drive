@@ -61,8 +61,8 @@ export interface RoadBuildStats {
   triangles: number;
 }
 
-/** Std-dev of the DEM low-pass for road profiles, in DEM pixels (~3.3 m at z14, 47°N). */
-const SIGMA_PX = Number((globalThis as any).__roadSigma ?? 0.9);
+/** Std-dev of the 2D DEM low-pass for road profiles, in DEM pixels (~3.3 m at z14, 47°N); profiles are additionally smoothed along the road (±8 m). */
+const SIGMA_PX = 0.9;
 /** Height-field margin around the chunk (covers the tile buffer + junction / deform reach). */
 const HF_MARGIN = 75;
 

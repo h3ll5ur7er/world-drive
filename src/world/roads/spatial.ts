@@ -29,6 +29,10 @@ const EDGE_EPS = 0.03;
 const DP = 17;
 /** share of the analytic sag / bend slack kept on the terrain lattice (the exact check catches the rest) */
 const LATTICE_SLACK = 0;
+/** fill above the DEM tolerated next to a ribbon before the shoulder starts to fall away */
+const FILL_FREE = 0.5;
+/** max slope of that shoulder */
+const FILL_SLOPE = 0.3;
 
 export class RoadQueries {
   readonly net: RoadNet;
@@ -356,10 +360,10 @@ export class RoadQueries {
         const k = j * this.latW + i;
         const v = lat[k];
         if (v === v) {
-          // deep fill (embankment / river bank): let the ground fall away from the ribbon edge at
-          // up to 60 % instead of building an apron more than 1 m above the DEM (only lowers)
+          // fill (embankment / river bank): let the ground fall away from the ribbon edge (shoulder)
+          // instead of building an apron more than FILL_FREE above the DEM (only lowers → no poke)
           const d = this.latD[k];
-          if (d > 0.3 && raw < v - 1) return Math.min(v, Math.max(raw + 1, v - 0.6 * d));
+          if (d > 0.3 && raw < v - FILL_FREE) return Math.min(v, Math.max(raw + FILL_FREE, v - FILL_SLOPE * (d - 0.3)));
           return v;
         }
       }

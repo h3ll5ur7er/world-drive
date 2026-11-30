@@ -778,12 +778,16 @@ export class RoadNet {
           const gap = Math.sqrt(px * px + pz * pz) - hw - f.style.hw;
           const w = fadeW(gap, 2.5, 2.5);
           if (w > bestW) {
+            const hh = this.sh0[k] + ((this.sh1[k] - this.sh0[k]) * tp) / (L || 1);
+            if (Math.abs(hh - e.h[i]) > 0.4) return; // a road on another level, not a companion
             bestW = w;
-            bestH = this.sh0[k] + ((this.sh1[k] - this.sh0[k]) * tp) / (L || 1);
+            bestH = hh;
           }
         });
         if (bestW > 0) {
-          e.h[i] += (bestH - e.h[i]) * bestW;
+          // keep node heights shared with bridges / tunnels / other roads: fade out within 6 m of the ends
+          const endW = Math.min(1, Math.min(e.s[i], e.len - e.s[i]) / 6);
+          e.h[i] += (bestH - e.h[i]) * bestW * endW;
           changed = true;
         }
       }

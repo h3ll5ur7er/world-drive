@@ -3,7 +3,6 @@
 //   ?view=top|junction|roundabout|bridge|tunnel|hill|border|driver   &n=<k-th candidate>
 //   &cam=x,y,z&look=x,y,z (override)   &checks=1   &q=low|medium|high   &one=1 (single chunk)
 import * as THREE from 'three';
-if (new URLSearchParams(location.search).get('sigma')) (globalThis as any).__roadSigma = Number(new URLSearchParams(location.search).get('sigma'));
 import { DEFAULT_START } from '../src/core/config';
 import { CHUNK_ZOOM, GeoFrame } from '../src/core/geo';
 import { makeGroundHit, type VectorChunk, type Quality } from '../src/core/types';
@@ -24,7 +23,9 @@ async function main() {
   const elev = new ElevationSource(frame);
   const vec = new VectorTileSource(frame);
   const quality = (P.get('q') as Quality) ?? 'medium';
-  const t = frame.tileAt(0, 0, CHUNK_ZOOM);
+  const tOff = (P.get('tile') ?? '0,0').split(',').map(Number);
+  const t0 = frame.tileAt(0, 0, CHUNK_ZOOM);
+  const t = { z: t0.z, x: t0.x + tOff[0], y: t0.y + tOff[1] };
   const tiles: [number, number][] = P.get('one') ? [[t.x, t.y]] : [[t.x, t.y], [t.x, t.y - 1]];
   const b0 = frame.tileBounds(CHUNK_ZOOM, t.x, t.y);
   const size = b0.maxX - b0.minX;

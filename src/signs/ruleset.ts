@@ -158,15 +158,7 @@ export function buildRules(inp: BuildInput): RuleSet {
   const side = inp.leftHand ? -1 : 1;
 
   // ── road arms per node
-  const arms = new Map<number, GraphEdge[]>();
-  for (const e of graph.edges.values()) {
-    if (!e.alive || e.kind !== 'road' || e.a === e.b) continue;
-    for (const n of [e.a, e.b]) {
-      let l = arms.get(n);
-      if (!l) arms.set(n, (l = []));
-      l.push(e);
-    }
-  }
+  const arms = buildArms(graph);
   const deg = (n: number) => arms.get(n)?.length ?? 0;
   const isJunction = (n: number) => deg(n) >= 3;
   const canArrive = (e: GraphEdge, n: number) => e.b === n || (e.a === n && !e.oneway);
@@ -217,15 +209,8 @@ export function buildRules(inp: BuildInput): RuleSet {
   const ringAt = (n: number) => (arms.get(n) ?? []).some((f) => f.roundabout);
 
   // ── urban density (road length per 100 m cell)
-  const dens = new Map<number, number>();
-  const ck = (i: number, j: number) => (i + 32768) * 65536 + (j + 32768);
-  for (const e of graph.edges.values()) {
-    if (!e.alive || e.kind !== 'road') continue;
-    for (let i = 0; i + 1 < e.n; i++) {
-      const k = ck(Math.floor(e.x[i] / 100), Math.floor(e.z[i] / 100));
-      dens.set(k, (dens.get(k) ?? 0) + (e.s[i + 1] - e.s[i]));
-    }
-  }
+  const dens = buildDensity(graph);
+  const ck = cellKey;
   const urbanAt = (x: number, z: number) => {
     const ci = Math.floor(x / 100), cj = Math.floor(z / 100);
     let sum = 0;
@@ -603,7 +588,7 @@ export function buildRules(inp: BuildInput): RuleSet {
     let nearSig = false;
     for (const n of [e.a, e.b]) {
       const d = n === e.a ? c.s : e.length - c.s;
-      if (R.signalNodes.has(n) && d < 25) {
+      if (R.signalNodes.has(n) && d < 18) {
         nearSig = true;
         armCross.set(key(n, e.id), d);
       }
@@ -677,7 +662,7 @@ export function buildRules(inp: BuildInput): RuleSet {
       if (!ps)
         for (const n of [e.a, e.b]) {
           const d = n === e.a ? c : e.length - c;
-          const p = d < 25 ? R.peds.get(key(n, eid)) : undefined;
+          const p = d < 18 ? R.peds.get(key(n, eid)) : undefined;
           if (p) ps = p;
         }
       r.crossSig.push(ps);
@@ -738,7 +723,7 @@ export function buildRules(inp: BuildInput): RuleSet {
   };
   const near = (list: { x: number; z: number; f: string; yaw: number }[], x: number, z: number, f: string, yaw: number, r: number) =>
     list.some((p) => p.f === f && Math.abs(Math.cos(p.yaw - yaw) - 1) < 0.3 && (p.x - x) ** 2 + (p.z - z) ** 2 < r * r);
-  const placed: { x: number; z: number; f: string; yaw: number }[] = [];
+  const placed = new Dedupe(60);
 
   // markings
   const M = R.marks;
@@ -882,8 +867,8 @@ export function buildRules(inp: BuildInput): RuleSet {
       const kp = kerb(e, s, dir, 0.8);
       const yaw = yawFacing(kp.tx, kp.tz);
       const f = `limit:${num}`;
-      if (near(placed, kp.x, kp.z, f, yaw, 60)) continue;
-      placed.push({ x: kp.x, z: kp.z, f, yaw });
+      if (placed.has(kp.x, kp.z, f, yaw)) continue;
+      placed.add(kp.x, kp.z, f, yaw);
       addPost(e, s, dir, [f]);
     }
   }
@@ -993,4 +978,64 @@ function voteLimits(e: GraphEdge, ways: readonly OsmWay[], wgrid: Map<number, nu
       voted += ds;
     }
   return voted;
+}
+
+function buildArms(graph: WorldGraph): Map<number, GraphEdge[]> {
+  const arms = new Map<number, GraphEdge[]>();
+  const add = (n: number, e: GraphEdge) => {
+    const l = arms.get(n);
+    if (l) l.push(e);
+    else arms.set(n, [e]);
+  };
+  for (const e of graph.edges.values()) {
+    if (!e.alive || e.kind !== 'road' || e.a === e.b) continue;
+    add(e.a, e);
+    add(e.b, e);
+  }
+  return arms;
+}
+
+/** road length per 100 m cell */
+function buildDensity(graph: WorldGraph): Map<number, number> {
+  const dens = new Map<number, number>();
+  for (const e of graph.edges.values()) {
+    if (!e.alive || e.kind !== 'road') continue;
+    // one entry per ~25 m is plenty for a density estimate
+    let acc = 0;
+    let k0 = cellKey(Math.floor(e.x[0] / 100), Math.floor(e.z[0] / 100));
+    for (let i = 0; i + 1 < e.n; i++) {
+      acc += e.s[i + 1] - e.s[i];
+      const k = cellKey(Math.floor(e.x[i + 1] / 100), Math.floor(e.z[i + 1] / 100));
+      if (k !== k0 || i + 2 === e.n) {
+        dens.set(k0, (dens.get(k0) ?? 0) + acc);
+        acc = 0;
+        k0 = k;
+      }
+    }
+  }
+  return dens;
+}
+
+/** "same face, same facing, within r" lookups on a hash grid */
+class Dedupe {
+  private cells = new Map<number, { x: number; z: number; f: string; yaw: number }[]>();
+  constructor(private r: number) {}
+  add(x: number, z: number, f: string, yaw: number): void {
+    const k = cellKey(Math.floor(x / this.r), Math.floor(z / this.r));
+    const l = this.cells.get(k);
+    const p = { x, z, f, yaw };
+    if (l) l.push(p);
+    else this.cells.set(k, [p]);
+  }
+  has(x: number, z: number, f: string, yaw: number): boolean {
+    const ci = Math.floor(x / this.r), cj = Math.floor(z / this.r);
+    const r2 = this.r * this.r;
+    for (let j = -1; j <= 1; j++)
+      for (let i = -1; i <= 1; i++) {
+        const l = this.cells.get(cellKey(ci + i, cj + j));
+        if (!l) continue;
+        for (const p of l) if (p.f === f && Math.cos(p.yaw - yaw) > 0.7 && (p.x - x) ** 2 + (p.z - z) ** 2 < r2) return true;
+      }
+    return false;
+  }
 }
