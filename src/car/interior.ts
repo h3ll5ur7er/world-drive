@@ -78,7 +78,7 @@ export class Interior {
     // ── dashboard (profile in d/Y extruded across the cabin) ──
     {
       const prof: [number, number][] = [
-        [1.18, 0.905], [1.4, 0.94], [1.6, 0.945], [1.68, 0.925], [1.71, 0.86], [1.72, 0.78], [1.7, 0.66], [1.62, 0.56], [1.5, 0.5], [1.32, 0.46], [1.18, 0.46],
+        [1.18, 0.9], [1.4, 0.925], [1.56, 0.922], [1.64, 0.9], [1.68, 0.85], [1.695, 0.77], [1.68, 0.65], [1.6, 0.55], [1.48, 0.5], [1.32, 0.46], [1.18, 0.46],
       ];
       const s = new THREE.Shape();
       prof.forEach(([d, Y], i) => {
@@ -94,15 +94,12 @@ export class Interior {
     }
     // binnacle hood over the cluster
     {
-      const c = P(-0.37, 0.9, 1.67);
-      const g = new THREE.CylinderGeometry(0.135, 0.145, 0.16, 20, 1, true, -Math.PI / 2, Math.PI);
-      g.scale(1, 1, 0.5);
-      g.rotateX(Math.PI / 2);
-      g.rotateZ(Math.PI / 2);
-      g.rotateY(Math.PI / 2);
-      add('trim', g, c.clone().add(_v.set(0, 0.015, 0)));
-      const back = rbox(0.3, 0.13, 0.03, 0.02);
-      add('trim', back, P(-0.37, 0.885, 1.665), -0.35);
+      const g = new THREE.CylinderGeometry(0.15, 0.15, 0.17, 20, 1, true, -Math.PI / 2, Math.PI);
+      g.rotateX(-Math.PI / 2);
+      g.scale(1, 0.42, 1);
+      add('trim', g, P(-0.37, 0.872, 1.7));
+      const back = rbox(0.3, 0.12, 0.03, 0.02);
+      add('trim', back, P(-0.37, 0.86, 1.7), -0.3);
     }
     // centre stack + screen + vents
     add('trim', rbox(0.3, 0.32, 0.12, 0.02), P(0, 0.66, 1.68));
@@ -140,7 +137,7 @@ export class Interior {
     for (const hx of [-0.42, 0, 0.42]) add('fabric', rbox(0.24, 0.14, 0.08, 0.035), P(hx, 1.13, 3.64), 0.25);
     add('trim', rbox(1.34, 0.018, 0.42, 0.006), P(0, 0.99, 3.88));
     // interior mirror stem + housing (the glass is in mirrors.ts)
-    add('trim', new THREE.CylinderGeometry(0.008, 0.008, 0.07, 6), P(0, 1.31, 2.0), 0.4);
+    add('trim', new THREE.CylinderGeometry(0.008, 0.008, 0.07, 6), P(0, 1.3, 1.95), 0.4);
 
     for (const key of b.keys()) {
       const g = b.build(key)!;
@@ -193,7 +190,7 @@ export class Interior {
     // ── instrument cluster (detail group) ──
     {
       const cl = new THREE.Group();
-      cl.position.copy(P(-0.37, 0.885, 1.682));
+      cl.position.copy(P(-0.37, 0.862, 1.722));
       cl.lookAt(_v.copy(this.eye));
       // lookAt points +Z towards the eye for non-camera objects
       this.group.add(cl);

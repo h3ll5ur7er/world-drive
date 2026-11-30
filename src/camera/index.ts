@@ -228,7 +228,7 @@ export class CameraRig {
     else this.head.step(this.headTarget, dt);
 
     let yawT = -input.lookX * 2.62 - THREE.MathUtils.clamp(tel.steer, -1, 1) * 0.12;
-    let pitchT = input.lookY * 1.1 - 0.06;
+    let pitchT = input.lookY * 1.1 - 0.04;
     if (input.lookBack) {
       yawT = -(Math.PI - 0.22); // turn over the right shoulder to the rear window
       pitchT = -0.06;
