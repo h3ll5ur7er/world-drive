@@ -44,6 +44,9 @@ export interface HudFrame {
   placeName: string;
   fps: number;
   hint: string;
+  /** speed limit at the car in m/s (0 or undefined = unknown) and whether the driver is over it */
+  speedLimit?: number;
+  speeding?: boolean;
 }
 
 type PauseView = 'main' | 'settings' | 'controls' | 'location' | 'navigate';

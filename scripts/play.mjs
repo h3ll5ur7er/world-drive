@@ -5,10 +5,11 @@
  *   node scripts/play.mjs <url> "<step>;;<step>;;…" [--w=960] [--h=540] [--timeout=180000]
  *
  * Steps:  wait:<ms> | shot:<file.png> | key:<Code> | down:<Code> | up:<Code> | hold:<Code>:<ms>
- *         | eval:<js expression> (result printed) | ready (wait for window.__ready)
+ *         | eval:<js expression> (result printed) | evalfile:<path to a .js file holding one expression>
+ *         | ready (wait for window.__ready)
  */
 import { createRequire } from 'node:module';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 const require = createRequire(import.meta.url);
 let chromium;
@@ -58,6 +59,7 @@ for (const step of script.split(';;').map((s) => s.trim()).filter(Boolean)) {
       await page.waitForTimeout(Number(ms));
       await page.keyboard.up(code);
     } else if (cmd === 'eval') console.log(`[eval] ${JSON.stringify(await page.evaluate(arg))}`);
+    else if (cmd === 'evalfile') console.log(`[eval] ${JSON.stringify(await page.evaluate(readFileSync(arg, 'utf8')))}`);
     else console.log(`[play] unknown step ${step}`);
   } catch (e) {
     console.log(`[play] step "${step}" failed: ${e.message}`);

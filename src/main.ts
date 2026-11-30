@@ -15,6 +15,7 @@ import { makeGroundHit, type Settings, type TransmissionMode } from './core/type
 import { InputManager } from './input';
 import { Navigator, type NavUi } from './nav';
 import { Pedestrians } from './pedestrians';
+import { RoadSigns } from './signs';
 import { ActorRegistry, makeActor, type Actor } from './sim/actors';
 import { Traffic } from './traffic';
 import { UI, loadSettings, saveSettings, type HudFrame, type Place } from './ui';
@@ -45,6 +46,7 @@ interface Session {
   traffic: Traffic;
   pedestrians: Pedestrians;
   nav: Navigator;
+  signs: RoadSigns;
   ready: boolean;
 }
 
@@ -143,6 +145,7 @@ class Game {
     if (!s) return;
     this.session = null;
     s.nav.dispose();
+    s.signs.dispose();
     s.traffic.dispose();
     s.pedestrians.dispose();
     s.parking.dispose();
@@ -192,6 +195,17 @@ class Game {
       const toast = (text: string, ms?: number, kind?: 'info' | 'warn') => this.ui.toast(text, ms, kind);
       const actors = new ActorRegistry();
       const player = actors.add(makeActor('player', DEFAULT_CAR.length / 2, DEFAULT_CAR.width / 2));
+      const signs = new RoadSigns({
+        scene,
+        frame,
+        graph: world.graph,
+        ground: world,
+        actors,
+        quality: settings.quality,
+        leftHandTraffic: world.leftHandTraffic,
+        toast,
+      });
+      signs.setNight(env.isNight);
       const traffic = new Traffic({
         scene,
         rapier: RAPIER,
@@ -202,6 +216,7 @@ class Game {
         quality: settings.quality,
         density: settings.traffic,
         leftHandTraffic: world.leftHandTraffic,
+        rules: signs,
         toast,
       });
       const pedestrians = new Pedestrians({
@@ -214,6 +229,7 @@ class Game {
         quality: settings.quality,
         density: settings.pedestrians,
         leftHandTraffic: world.leftHandTraffic,
+        rules: signs,
         toast,
       });
       traffic.setNight(env.isNight);
@@ -245,6 +261,7 @@ class Game {
         traffic,
         pedestrians,
         nav,
+        signs,
         ready: false,
       };
       this.session = session;
@@ -311,6 +328,7 @@ class Game {
     if (snapCamera) s.rig.reset(s.vehicle.telemetry);
     s.traffic?.clear();
     s.pedestrians?.clear();
+    s.signs?.resetPlayer();
     this.waterTime = 0;
     this.notLoadedTime = 0;
   }
@@ -371,6 +389,7 @@ class Game {
           s.car.setNight(s.env.isNight);
           s.traffic.setNight(s.env.isNight);
           s.pedestrians.setNight(s.env.isNight);
+          s.signs.setNight(s.env.isNight);
         }
         break;
       case 'mirrors':
@@ -485,6 +504,7 @@ class Game {
     s.car.setInteriorView(s.rig.interior);
     // after the camera moved, so "out of sight" spawn checks use this frame's view
     if (!paused) {
+      s.signs.update(tel, dt, this.camera);
       s.traffic.update(tel, dt, this.camera);
       s.pedestrians.update(tel, dt, this.camera);
     }
@@ -578,6 +598,8 @@ class Game {
     f.roadName = this.roadName;
     f.placeName = this.placeName;
     f.fps = this.fps;
+    f.speedLimit = s.signs.player.speedLimit;
+    f.speeding = s.signs.player.speeding;
     f.hint = now < this.hintUntil ? this.hint : s.parking.hint;
     this.ui.update(f, dt);
   }

@@ -27,6 +27,8 @@ export interface PedestrianContext {
   density: Density;
   leftHandTraffic: boolean;
   toast(text: string, ms?: number, kind?: 'info' | 'warn'): void;
+  /** signals, signs, speed limits and marked crossings (absent = none posted) */
+  rules?: import('../sim/rules').RoadRules;
 }
 
 /** Target number of pedestrians within ~200 m of the player. */

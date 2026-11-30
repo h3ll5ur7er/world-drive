@@ -29,6 +29,8 @@ export interface TrafficContext {
   /** traffic drives on the left here */
   leftHandTraffic: boolean;
   toast(text: string, ms?: number, kind?: 'info' | 'warn'): void;
+  /** signals, signs, speed limits and marked crossings (absent = none posted) */
+  rules?: import('../sim/rules').RoadRules;
 }
 
 /** Cars kept alive around the player per density setting. */
