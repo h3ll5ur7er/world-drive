@@ -174,7 +174,7 @@ export class World implements GroundSampler {
   // ───────────── queries ─────────────
 
   /** Nearest drivable road point over the loaded chunks around (x,z). */
-  nearestRoad(x: number, z: number, maxDist: number): RoadSpawn | null {
+  nearestRoad(x: number, z: number, maxDist: number, streetsOnly = false): RoadSpawn | null {
     let best: RoadSpawn | null = null;
     const tx = this.tileX(x);
     const ty = this.tileY(z);
@@ -189,7 +189,7 @@ export class World implements GroundSampler {
         const ddz = Math.max(b.minZ - z, 0, z - b.maxZ);
         const lim = best ? best.dist : maxDist;
         if (ddx * ddx + ddz * ddz > lim * lim) continue;
-        const s = c.roads.nearestRoad(x, z, lim);
+        const s = c.roads.nearestRoad(x, z, lim, streetsOnly);
         if (s && (!best || s.dist < best.dist)) best = s;
       }
     return best;

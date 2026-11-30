@@ -366,6 +366,7 @@ export class RoadQueries {
     x: number,
     z: number,
     maxDist: number,
+    streetsOnly = false,
   ): { k: number; t: number; d: number } | null {
     const g = this.sg;
     const net = this.net;
@@ -381,7 +382,7 @@ export class RoadQueries {
           const k = g.items[q];
           if (k >= this.nSeg) continue;
           const e = net.edges[net.sEdge[k]];
-          if (!e.style.drivable) continue;
+          if (!e.style.drivable || (streetsOnly && e.style.prio < 3)) continue;
           const L = net.slen[k];
           let t = L > 0 ? ((x - net.sx0[k]) * net.sdx[k] + (z - net.sz0[k]) * net.sdz[k]) / L : 0;
           t = t < 0 ? 0 : t > 1 ? 1 : t;

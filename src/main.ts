@@ -15,6 +15,7 @@ import { InputManager } from './input';
 import { UI, loadSettings, saveSettings, type HudFrame, type Place } from './ui';
 import { Vehicle } from './vehicle';
 import { Environment } from './world/environment';
+import type { RoadSpawn } from './world/roads';
 import { World } from './world/world';
 
 const PHYSICS_DT = 1 / 120;
@@ -63,6 +64,9 @@ class Game {
 
   constructor() {
     this.settings = loadSettings();
+    // ?q=low|medium|high overrides the stored quality for this page load (not persisted)
+    const q = new URLSearchParams(location.search).get('q');
+    if (q === 'low' || q === 'medium' || q === 'high') this.settings = { ...this.settings, quality: q };
     const app = document.getElementById('app')!;
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -207,7 +211,7 @@ class Game {
 
   /** Put the car on the nearest road to (x,z), or on the terrain there if no road is near. */
   private spawnAt(s: Session, x: number, z: number, snapCamera: boolean): void {
-    const road = s.world.nearestRoad(x, z, 600);
+    const road = this.findSpawn(s, x, z);
     if (road) s.vehicle.teleport(road.x, road.z, road.heading, road.y);
     else s.vehicle.teleport(x, z, 0);
     s.vehicle.updateTelemetry(0);
@@ -217,11 +221,30 @@ class Game {
     this.notLoadedTime = 0;
   }
 
+  /**
+   * Best road to drop the car on near (x,z): a proper street if one is within
+   * a short walk, otherwise whatever is closest (driveway, parking aisle, track).
+   */
+  private findSpawn(s: Session, x: number, z: number): RoadSpawn | null {
+    const any = s.world.nearestRoad(x, z, 600);
+    const street = s.world.nearestRoad(x, z, 250, true);
+    if (street && (!any || street.dist < any.dist + 150)) return street;
+    return any;
+  }
+
   private resetCar(): void {
     const s = this.session;
     if (!s || !s.ready) return;
     const p = s.vehicle.telemetry.position;
-    this.spawnAt(s, p.x, p.z, true);
+    // "reset" means: back onto the closest road, whatever it is
+    const road = s.world.nearestRoad(p.x, p.z, 600);
+    if (road) {
+      s.vehicle.teleport(road.x, road.z, road.heading, road.y);
+      s.vehicle.updateTelemetry(0);
+      s.car.update(s.vehicle.telemetry, 0);
+      s.rig.reset(s.vehicle.telemetry);
+      this.waterTime = 0;
+    } else this.spawnAt(s, p.x, p.z, true);
     if (this.ui.paused) this.ui.setPaused(false);
   }
 
@@ -414,6 +437,7 @@ class Game {
 }
 
 const FWD = new THREE.Vector3();
+
 
 const TRANSMISSION_LABEL: Record<TransmissionMode, string> = {
   manual: 'Manual (you work the clutch)',

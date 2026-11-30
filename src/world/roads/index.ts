@@ -38,7 +38,8 @@ export interface RoadChunk {
   /** Terrain deformation: final terrain height for a terrain vertex at (x,z) whose raw DEM height is rawH. */
   deform(x: number, z: number, rawH: number): number;
   /** Nearest point on a car-drivable road within maxDist, in the correct (right-hand) lane, heading along the direction of travel. */
-  nearestRoad(x: number, z: number, maxDist: number): RoadSpawn | null;
+  /** `streetsOnly` skips driveways, parking aisles and tracks (used to pick a sensible spawn point). */
+  nearestRoad(x: number, z: number, maxDist: number, streetsOnly?: boolean): RoadSpawn | null;
   dispose(): void;
 }
 
@@ -85,8 +86,8 @@ class RoadChunkImpl implements RoadChunk {
     return this.queries.deform(x, z, rawH);
   }
 
-  nearestRoad(x: number, z: number, maxDist: number): RoadSpawn | null {
-    const r = this.queries.nearestRoad(x, z, maxDist);
+  nearestRoad(x: number, z: number, maxDist: number, streetsOnly = false): RoadSpawn | null {
+    const r = this.queries.nearestRoad(x, z, maxDist, streetsOnly);
     if (!r) return null;
     const net = this.net;
     const k = r.k;

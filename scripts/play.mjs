@@ -1,0 +1,68 @@
+#!/usr/bin/env node
+/**
+ * Scripted play-test in headless Chromium (software WebGL).
+ *
+ *   node scripts/play.mjs <url> "<step>;;<step>;;…" [--w=960] [--h=540] [--timeout=180000]
+ *
+ * Steps:  wait:<ms> | shot:<file.png> | key:<Code> | down:<Code> | up:<Code> | hold:<Code>:<ms>
+ *         | eval:<js expression> (result printed) | ready (wait for window.__ready)
+ */
+import { createRequire } from 'node:module';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+const require = createRequire(import.meta.url);
+let chromium;
+try {
+  ({ chromium } = require('playwright'));
+} catch {
+  ({ chromium } = require('/opt/node-tools/node_modules/playwright'));
+}
+const args = process.argv.slice(2);
+const flags = Object.fromEntries(
+  args.filter((a) => a.startsWith('--')).map((a) => {
+    const i = a.indexOf('=');
+    return i < 0 ? [a.slice(2), 'true'] : [a.slice(2, i), a.slice(i + 1)];
+  }),
+);
+const [url, script = 'ready;;shot:shots/play.png'] = args.filter((a) => !a.startsWith('--'));
+const timeout = Number(flags.timeout ?? 180000);
+const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
+const browser = await chromium.launch({
+  args: ['--use-angle=swiftshader', '--use-gl=angle', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--autoplay-policy=no-user-gesture-required'],
+  proxy: proxy ? { server: proxy, bypass: '127.0.0.1,localhost' } : undefined,
+});
+const page = await browser.newPage({ viewport: { width: Number(flags.w ?? 960), height: Number(flags.h ?? 540) }, deviceScaleFactor: 1 });
+let failed = false;
+const quiet = /GPU stall|\[vite\]/;
+page.on('console', (m) => !quiet.test(m.text()) && console.log(`[console.${m.type()}] ${m.text()}`));
+page.on('pageerror', (e) => ((failed = true), console.log(`[pageerror] ${e.stack || e.message}`)));
+if (flags.novite) await page.route('**/@vite/client', (r) => r.fulfill({ contentType: 'application/javascript', body: 'export const createHotContext=()=>({accept(){},dispose(){},prune(){},on(){},off(){},invalidate(){},send(){},data:{}});export const updateStyle=(id,css)=>{let s=document.querySelector(`style[data-id="${id}"]`);if(!s){s=document.createElement("style");s.dataset.id=id;document.head.appendChild(s);}s.textContent=css;};export const removeStyle=()=>{};export const injectQuery=(u)=>u;' }));
+await page.goto(url, { waitUntil: 'load', timeout });
+for (const step of script.split(';;').map((s) => s.trim()).filter(Boolean)) {
+  const i = step.indexOf(':');
+  const cmd = i < 0 ? step : step.slice(0, i);
+  const arg = i < 0 ? '' : step.slice(i + 1);
+  try {
+    if (cmd === 'ready') await page.waitForFunction(() => !!window.__ready, null, { timeout });
+    else if (cmd === 'wait') await page.waitForTimeout(Number(arg));
+    else if (cmd === 'shot') {
+      mkdirSync(dirname(arg), { recursive: true });
+      await page.screenshot({ path: arg });
+      console.log(`[shot] ${arg}`);
+    } else if (cmd === 'key') await page.keyboard.press(arg);
+    else if (cmd === 'down') await page.keyboard.down(arg);
+    else if (cmd === 'up') await page.keyboard.up(arg);
+    else if (cmd === 'hold') {
+      const [code, ms] = arg.split(':');
+      await page.keyboard.down(code);
+      await page.waitForTimeout(Number(ms));
+      await page.keyboard.up(code);
+    } else if (cmd === 'eval') console.log(`[eval] ${JSON.stringify(await page.evaluate(arg))}`);
+    else console.log(`[play] unknown step ${step}`);
+  } catch (e) {
+    console.log(`[play] step "${step}" failed: ${e.message}`);
+    failed = true;
+  }
+}
+await browser.close();
+process.exit(failed ? 1 : 0);
