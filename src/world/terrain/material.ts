@@ -80,7 +80,7 @@ export function makeTerrainUniforms(): TerrainUniforms {
   return {
     uFlatten: { value: 0.55 },
     uAlbedo: { value: 1.12 },
-    uSat: { value: 1.12 },
+    uSat: { value: 1.05 },
     uDetailOn: { value: 0 },
     uDetailMap: { value: null },
     uDetailValid: { value: null },

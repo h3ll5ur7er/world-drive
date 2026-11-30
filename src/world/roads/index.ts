@@ -132,11 +132,12 @@ export function buildRoadChunk(
   const t2 = performance.now();
   const cell = opts.terrainCellSize;
   const q = new RoadQueries(net, fil.tris, {
-    mCut: Math.min(cell * 1.42 + 0.3, 14),
+    cell,
+    mCut: Math.min(cell * 1.1 + 0.3, 12),
     mFill: Math.min(cell * 0.75 + 0.5, 8),
   });
   const t3 = performance.now();
-  const { group, stats } = buildMeshes(net, q, fil, { quality: opts.quality });
+  const { group, stats } = buildMeshes(net, q, fil, { quality: opts.quality, cell });
   const t4 = performance.now();
   // class per edge (for RoadSpawn)
   const classOf: RoadClass[] = net.edges.map((e) => edgeClass(e.style.key));

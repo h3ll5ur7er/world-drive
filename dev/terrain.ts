@@ -58,7 +58,25 @@ async function main() {
   await Promise.all(dem);
   log(`DEM ${dem.length} tiles in ${(performance.now() - t0).toFixed(0)} ms`);
 
+  renderer.render(scene, camera);
+  log(`baseline renderer textures before terrain: ${renderer.info.memory.textures}`);
+  if (P.get('probe') === '1') {
+    const tex = new THREE.DataTexture(new Uint8Array(4), 1, 1);
+    tex.needsUpdate = true;
+    const pm = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), new THREE.MeshStandardMaterial({ map: tex }));
+    pm.receiveShadow = true;
+    scene.add(pm);
+    renderer.render(scene, camera);
+    const a = renderer.info.memory.textures;
+    scene.remove(pm);
+    pm.material.dispose();
+    pm.geometry.dispose();
+    tex.dispose();
+    renderer.render(scene, camera);
+    log(`probe: plain receiveShadow mesh → textures ${a}, after disposing it ${renderer.info.memory.textures}`);
+  }
   const terrain = new Terrain({ frame, elevation, renderer, imagery, quality });
+  if (P.has('flatten')) terrain.setLook({ flatten: num('flatten', 0.55) });
   scene.add(terrain.group);
 
   const h0 = elevation.sampleRaw(0, 0);
@@ -214,6 +232,12 @@ async function main() {
   log(`attribution: ${terrain.attribution()}`);
   (window as unknown as Record<string, unknown>).__terrain = terrain;
   (window as unknown as Record<string, unknown>).__stats = st;
+  if (P.get('dispose') === '1') {
+    const before = { ...renderer.info.memory };
+    terrain.dispose();
+    renderer.render(scene, camera);
+    log(`dispose: textures ${before.textures} → ${renderer.info.memory.textures}, geometries ${before.geometries} → ${renderer.info.memory.geometries}`);
+  }
   if (P.get('hudAfter') === '0') logEl.textContent = '';
   await new Promise((r) => setTimeout(r, 300));
   (window as unknown as Record<string, unknown>).__ready = true;

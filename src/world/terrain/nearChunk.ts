@@ -72,7 +72,6 @@ export class NearChunk {
   }
 
   async build(elev: ElevationSource, deform: Deform | undefined, material: THREE.MeshStandardMaterial, sliceMs = 6): Promise<void> {
-    const t0 = performance.now();
     let busy = 0;
     const N = this.N, B = N + 3;
     const { minX, minZ, maxX, maxZ } = this.bounds;
@@ -116,7 +115,6 @@ export class NearChunk {
     this.mesh = mesh;
     busy += performance.now() - tSlice;
     this.buildMs = busy;
-    void t0;
   }
 
   // ───────────────────────── queries ─────────────────────────

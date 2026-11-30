@@ -103,6 +103,14 @@ async function main() {
         const items = q.debugAt(x, z).map((d: any) => `${d[0]}#${d[1]}=${d[2].toFixed(3)}`).join(' ');
         const e = bt.net.edges;
         log(`probe ${x},${z}: ${items} terrain ${terrainAt(bt, x, z).toFixed(3)}`);
+        {
+          const qq = (bt.rc as any).queries;
+          qq.debug = [];
+          const r = elev.sampleRaw(x, z);
+          const dv = bt.rc.deform(x, z, r);
+          log(`   deform here raw ${r.toFixed(2)} → ${dv.toFixed(2)} [${qq.debug.map((d: any) => d[0] + '#' + d[1] + ' d=' + d[2].toFixed(1) + ' H=' + d[3].toFixed(2)).join('; ')}]`);
+          qq.debug = null;
+        }
         const b = bt.vc.bounds, cell = bt.size / bt.N;
         const i0 = Math.floor((x - b.minX) / cell), j0 = Math.floor((z - b.minZ) / cell);
         if (i0 >= 0 && j0 >= 0 && i0 < bt.N && j0 < bt.N) {
@@ -139,6 +147,14 @@ async function main() {
       const ok = bt.rc.sample(tmp.x, tmp.z, hit, tmp.h + 0.5);
       const items = (bt.rc as any).queries.debugAt(tmp.x, tmp.z).map((d: any) => `${d[1]}:${d[2].toFixed(2)}`).join(' ');
       log(`  s ${s.toFixed(0)} (${tmp.x.toFixed(1)},${tmp.z.toFixed(1)}) hc ${tmp.h.toFixed(2)} sample ${ok ? hit.height.toFixed(2) : '-'} | ${items}`);
+    }
+  }
+  if (P.get('samples')) {
+    const [sx, sz, sr] = P.get('samples')!.split(',').map(Number);
+    for (const bt of built) for (const e of bt.net.edges) {
+      const rows: string[] = [];
+      for (let i = 0; i < e.n; i++) if (Math.hypot(e.x[i] - sx, e.z[i] - sz) < sr) rows.push(`${e.x[i].toFixed(2)},${e.z[i].toFixed(2)}:${e.h[i].toFixed(3)}${e.border[i] ? 'B' : ''}`);
+      if (rows.length) log(`${bt.vc.ty} edge ${e.id} ${e.style.key} n0=${e.n0}${bt.net.nodes[e.n0].clip ? 'c' : ''} n1=${e.n1}${bt.net.nodes[e.n1].clip ? 'c' : ''}: ${rows.join(' ')}`);
     }
   }
   if (P.get('checks')) runChecks(built, elev);
@@ -329,8 +345,9 @@ function placeCamera(view: string, nth: number, built: Built[], cam: THREE.Persp
     log(`${view}: ${e.style.key} "${e.name}" at ${sx.toFixed(1)},${sz.toFixed(1)} heading ${(Math.atan2(fx * dir, -fz * dir) * 180 / Math.PI).toFixed(0)}° score ${best.score.toFixed(3)}`);
     if (view === 'driver' || view === 'border' || P.get('eye')) {
       const sp = built[0].rc.nearestRoad(sx, sz, 30) ?? built[built.length - 1].rc.nearestRoad(sx, sz, 30);
+      if (view === 'border' && sp) { const fwd = Math.cos(sp.heading) > 0; void fwd; }
       let px = sx, pz = sz, hd = Math.atan2(fx * dir, -fz * dir);
-      if (sp && view === 'driver') { px = sp.x; pz = sp.z; hd = sp.heading; log(`  nearestRoad: ${sp.cls} "${sp.name}" y ${sp.y.toFixed(2)} heading ${(sp.heading * 180 / Math.PI).toFixed(0)}° dist ${sp.dist.toFixed(2)}`); }
+      if (sp && (view === 'driver' || view === 'border')) { px = sp.x; pz = sp.z; hd = view === 'border' && Math.cos(sp.heading) < 0 ? sp.heading + Math.PI : sp.heading; log(`  nearestRoad: ${sp.cls} "${sp.name}" y ${sp.y.toFixed(2)} heading ${(sp.heading * 180 / Math.PI).toFixed(0)}° dist ${sp.dist.toFixed(2)}`); }
       const gy = ground(px, pz);
       pos = new THREE.Vector3(px, gy + Number(P.get('eyeh') ?? 1.2), pz);
       target = new THREE.Vector3(px + Math.sin(hd) * 40, gy + 1.2 + Number(P.get('pitch') ?? -2), pz - Math.cos(hd) * 40);

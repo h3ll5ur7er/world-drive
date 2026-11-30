@@ -15,7 +15,7 @@
 import * as THREE from 'three';
 import type { Quality } from '../../core/types';
 import { Surface } from '../../core/types';
-import { CONCRETE_COLOR, RAIL_COLOR, RAILING_COLOR, SKIRT_COLOR } from './classes';
+import { CONCRETE_COLOR, deckThickness, RAIL_COLOR, RAILING_COLOR, SKIRT_COLOR } from './classes';
 import { N_LAYERS, roadLayerMaterials, structureMaterial } from './material';
 import type { Edge, RoadNet } from './network';
 import type { FillTris, RoadQueries } from './spatial';
@@ -233,6 +233,8 @@ interface Row {
 
 export interface MeshOpts {
   quality: Quality;
+  /** terrain cell size: the terrain can sit up to ~grade × cell below a sloped ribbon edge */
+  cell: number;
 }
 
 function layerOf(prio: number, junction: boolean): number {
@@ -254,7 +256,7 @@ export function buildMeshes(
     est[layerOf(e.style.prio, false)] += e.n * 3 + 12;
     if (e.style.prio > 1) est[layerOf(e.style.prio, true)] += 40;
   }
-  for (const e of net.edges) est[0] += (e.style.kind === 'road' ? e.n * 4 : 0) + 40;
+  for (const e of net.edges) est[0] += e.n * 4 + 40;
   for (let l = 0; l < N_LAYERS; l++) layers.push(new MB(ox, oz, true, est[l]));
   const L0 = layers[0];
   const st = new MB(ox, oz, false, 4096);
@@ -269,7 +271,7 @@ export function buildMeshes(
   const tunnelSegs: number[] = [];
   const tunnelBox: number[] = []; // x0,z0,x1,z1 per tunnel edge (expanded)
   for (const e of edges) {
-    if (e.chain !== 'tunnel') continue;
+    if (e.chain !== 'tunnel' || e.hidden) continue;
     let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
     for (let i = 0; i < e.n; i++) {
       x0 = Math.min(x0, e.x[i]); x1 = Math.max(x1, e.x[i]); z0 = Math.min(z0, e.z[i]); z1 = Math.max(z1, e.z[i]);
@@ -302,7 +304,7 @@ export function buildMeshes(
 
   // ───────────── ribbons ─────────────
   for (const e of edges) {
-    if (e.n < 2) continue;
+    if (e.n < 2 || e.hidden) continue;
     let i = 0;
     while (i < e.n) {
       if (!e.inside[i]) { i++; continue; }
@@ -397,16 +399,25 @@ export function buildMeshes(
       bridgeStructure(e, rows);
       return;
     }
-    for (const side of s.kind === 'road' ? [-1, 1] : []) {
+    // skirts: embankment-like verge strips hiding the gap down to the (deformed) terrain
+    const base = s.kind === 'road' ? 0.9 : 0.25;
+    const skDepth = rows.map((r) => {
+      const g = Math.abs(net.sh1[r.seg] - net.sh0[r.seg]) / (net.slen[r.seg] || 1);
+      return Math.min(3, base + g * opts.cell * 1.5);
+    });
+    const needSkirt = s.kind === 'road' || skDepth.some((d) => d > 0.4);
+    for (const side of needSkirt ? [-1, 1] : []) {
       let pt = -1, pb = -1;
-      for (const r of rows) {
+      for (let k = 0; k < rows.length; k++) {
+        const r = rows[k];
         const ex = r.x + r.lx * s.hw * side, ez = r.z + r.lz * s.hw * side;
         const h = H(r.seg, ex, ez) - (r.sink ? 0.04 : 0);
         const ll = Math.hypot(r.lx, r.lz) || 1;
         const ux = (r.lx / ll) * side, uz = (r.lz / ll) * side;
-        const t = L0.v(ex, h, ez, ux * 0.8, 0.6, uz * 0.8, skirtCol);
-        const bt = L0.v(ex + ux * 0.6, h - 1.3, ez + uz * 0.6, ux * 0.8, 0.6, uz * 0.8, skirtCol);
-        if (pt >= 0) L0.quad(pt, t, pb, bt, ux, 0, uz);
+        const dd = skDepth[k];
+        const t = L0.v(ex, h, ez, ux * 0.7, 0.7, uz * 0.7, skirtCol);
+        const bt = L0.v(ex + ux * dd * 0.9, h - dd, ez + uz * dd * 0.9, ux * 0.7, 0.7, uz * 0.7, skirtCol);
+        if (pt >= 0) L0.quad(pt, t, pb, bt, ux, 0.5, uz);
         pt = t; pb = bt;
       }
     }
@@ -457,8 +468,8 @@ export function buildMeshes(
       posts(e, rows, 3, 0.2, srgb(0x5a4430), true);
       return;
     }
-    const th = Math.min(1.4, Math.max(0.7, 0.55 + hw * 0.12));
-    if (e.style.kind === 'road') {
+    const th = deckThickness(e.style);
+    if (e.style.kind !== 'path') {
       const pw = 0.3, ph = 0.95;
       loft(st, rows, [
         [-hw, 0, -hw, ph, 1, 0],
@@ -470,7 +481,7 @@ export function buildMeshes(
         [hw, ph, hw, 0, -1, 0],
       ], concrete);
     } else {
-      const t2 = th * 0.6;
+      const t2 = th;
       loft(st, rows, [
         [-hw, 0, -hw, -t2, -1, 0],
         [-hw, -t2, hw, -t2, 0, -1],
@@ -577,7 +588,7 @@ export function buildMeshes(
 
   // ───────────── round caps at non-clip edge ends inside the core ─────────────
   for (const e of edges) {
-    if (e.n < 2 || e.style.kind === 'rail') continue;
+    if (e.n < 2 || e.style.kind === 'rail' || e.hidden) continue;
     for (const end of [0, 1]) {
       const nid = end ? e.n1 : e.n0;
       const nd = net.nodes[nid];

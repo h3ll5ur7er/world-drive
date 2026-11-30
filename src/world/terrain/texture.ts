@@ -11,6 +11,8 @@ import { TILE_PX } from './imagery';
 export const NEUTRAL_RGB: [number, number, number] = [104, 110, 88];
 
 export class StorageTexture {
+  /** live instance count (diagnostics) */
+  static live = 0;
   readonly texture: THREE.DataTexture;
   readonly size: number;
   /** true once anything has been copied into it */
@@ -31,6 +33,7 @@ export class StorageTexture {
     t.source.dataReady = false;
     t.needsUpdate = true;
     this.texture = t;
+    StorageTexture.live++;
   }
 
   /** GPU bytes incl. mip chain */
@@ -39,8 +42,12 @@ export class StorageTexture {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    StorageTexture.live--;
     this.texture.dispose();
   }
+  private disposed = false;
 }
 
 interface Upload {
@@ -159,5 +166,6 @@ export class Uploader {
     for (const u of this.q) u.src?.close();
     this.q.length = 0;
     this.neutral.dispose();
+    this.holder.dispose();
   }
 }

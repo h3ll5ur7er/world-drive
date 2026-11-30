@@ -18,7 +18,7 @@ import { FAR_CONFIG, FarTerrain } from './far';
 import { ImageryService, PROVIDERS, TileQueue } from './imagery';
 import { MASK_N, makeGrainTexture, makeFarMaterial, makeNearMaterial, makeTerrainUniforms, type TerrainUniforms } from './material';
 import { NearChunk, type Deform, type ImageryCtx } from './nearChunk';
-import { Uploader } from './texture';
+import { StorageTexture, Uploader } from './texture';
 
 export interface TerrainOptions {
   frame: GeoFrame;
@@ -270,6 +270,22 @@ export class Terrain {
     for (const c of this.chunks.values()) if (c.mesh) c.startImagery(this.ctx, base);
   }
 
+  /**
+   * Tune how the imagery reacts to the scene lighting (optional; defaults suit a
+   * sun of ~3 + hemisphere ~1 with ACES tone mapping).
+   *  flatten:    0 = full normal-based shading, 1 = lighting ignores relief (imagery has baked shading). Default 0.55
+   *  albedo:     imagery brightness multiplier. Default 1.12
+   *  saturation: 1 = unchanged. Default 1.05
+   *  grain:      close-range (<80 m) procedural grain amplitude. Default 0.4
+   */
+  setLook(p: { flatten?: number; albedo?: number; saturation?: number; grain?: number }): void {
+    const u = this.uniforms;
+    if (p.flatten !== undefined) u.uFlatten.value = p.flatten;
+    if (p.albedo !== undefined) u.uAlbedo.value = p.albedo;
+    if (p.saturation !== undefined) u.uSat.value = p.saturation;
+    if (p.grain !== undefined) u.uGrain.value = p.grain;
+  }
+
   /** imagery attribution string currently in use */
   attribution(): string {
     return this.imagery.attribution();
@@ -301,6 +317,7 @@ export class Terrain {
       nearTextureMB: +(nearBytes / 2 ** 20).toFixed(1),
       farTextureMB: +(far.textureBytes / 2 ** 20).toFixed(1),
       detailTextureMB: +(detailBytes / 2 ** 20).toFixed(1),
+      liveImageryTextures: StorageTexture.live,
       queued: this.queue.size,
       uploadsPending: this.uploader.pending,
       provider: this.imagery.primary,

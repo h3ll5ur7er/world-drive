@@ -161,7 +161,14 @@ export function styleFor(f: RoadFeature): RoadStyle | null {
   }
 }
 
-export const SKIRT_COLOR = 0x4f4a44;
+export const SKIRT_COLOR = 0x7a7452;
 export const CONCRETE_COLOR = 0x9d9a93;
 export const RAIL_COLOR = 0x6a6660;
 export const RAILING_COLOR = 0x7b7f84;
+
+/** Structural thickness of a bridge deck below the driving surface. */
+export function deckThickness(s: RoadStyle): number {
+  if (s.kind === 'rail') return 1.3;
+  if (s.kind === 'road') return Math.min(1.4, Math.max(0.8, 0.55 + s.hw * 0.12));
+  return 0.45;
+}

@@ -19,7 +19,11 @@ export interface FillTris {
 }
 
 export interface DeformParams {
+  /** terrain grid cell size */
+  cell: number;
+  /** hard zone beyond the ribbon edge (cut side) */
   mCut: number;
+  /** fully-filled zone beyond the ribbon edge (fill side) */
   mFill: number;
 }
 
@@ -36,6 +40,7 @@ export class RoadQueries {
   private readonly nSeg: number;
   private readonly mCut: number;
   private readonly mFill: number;
+  private readonly cell: number;
   /** per-edge: deform influence beyond the ribbon edge */
   private readonly eInf: Float64Array;
   /** per-edge: hw + influence (max centreline distance with any effect) */
@@ -58,6 +63,7 @@ export class RoadQueries {
     this.nSeg = net.nSeg;
     this.mCut = p.mCut;
     this.mFill = p.mFill;
+    this.cell = p.cell;
     const b = net.bounds;
     const M = 45;
     const nS = net.nSeg;
@@ -65,7 +71,9 @@ export class RoadQueries {
     this.sg = new Grid(b.minX - M, b.minZ - M, b.maxX + M, b.maxZ + M, 8);
     const boxes = new Float64Array((nS + fills.n) * 4);
     for (let k = 0; k < nS; k++) {
-      const hw = net.edges[net.sEdge[k]].style.hw + 0.05;
+      const he = net.edges[net.sEdge[k]];
+      if (he.hidden) { boxes[k * 4] = NaN; continue; }
+      const hw = he.style.hw + 0.05;
       boxes[k * 4] = Math.min(net.sx0[k], net.sx1[k]) - hw;
       boxes[k * 4 + 1] = Math.min(net.sz0[k], net.sz1[k]) - hw;
       boxes[k * 4 + 2] = Math.max(net.sx0[k], net.sx1[k]) + hw;
@@ -82,8 +90,8 @@ export class RoadQueries {
     // ── deform grid: segments with their influence radius
     this.eInf = new Float64Array(net.edges.length);
     for (const e of net.edges) {
-      const blend = e.chain === 'tunnel' ? 25 : e.chain ? 3 : 10;
-      this.eInf[e.id] = Math.max(this.mCut, this.mFill) + blend;
+      const blend = e.chain === 'tunnel' ? 25 : e.chain ? 3 : 8;
+      this.eInf[e.id] = Math.max(this.mCut, this.mFill, this.cell * 1.42) + blend;
     }
     this.eLim = new Float64Array(net.edges.length);
     for (const e of net.edges) this.eLim[e.id] = e.style.hw + this.eInf[e.id];
@@ -91,6 +99,7 @@ export class RoadQueries {
     const db = new Float64Array(nS * 4);
     for (let k = 0; k < nS; k++) {
       const e = net.edges[net.sEdge[k]];
+      if (e.hidden) { db[k * 4] = NaN; continue; }
       const r = e.style.hw + this.eInf[e.id];
       db[k * 4] = Math.min(net.sx0[k], net.sx1[k]) - r;
       db[k * 4 + 1] = Math.min(net.sz0[k], net.sz1[k]) - r;
@@ -251,19 +260,63 @@ export class RoadQueries {
     const edges = net.edges;
     const dE = this.dEdge, dD = this.dDist, dS = this.dSeg, dS0 = this.dS0;
     let m = 0;
+    let cap = Infinity;
+    const mCut = this.mCut, mFill = this.mFill;
     const sx0 = net.sx0, sz0 = net.sz0, sdx = net.sdx, sdz = net.sdz, slen = net.slen, sEdge = net.sEdge, eLim = this.eLim;
     for (let q = g.start[c], q1 = g.start[c + 1]; q < q1; q++) {
       const k = g.items[q];
       const ei = sEdge[k];
       const rx = x - sx0[k], rz = z - sz0[k];
-      let t = rx * sdx[k] + rz * sdz[k];
+      const tp = rx * sdx[k] + rz * sdz[k];
       const L = slen[k];
-      t = t < 0 ? 0 : t > L ? L : t;
+      const t = tp < 0 ? 0 : tp > L ? L : tp;
       const px = rx - sdx[k] * t, pz = rz - sdz[k] * t;
       const d2 = px * px + pz * pz;
       const lim = eLim[ei];
       if (d2 > lim * lim) continue;
-      const d = Math.sqrt(d2) - edges[ei].style.hw;
+      const e = edges[ei];
+      const hw = e.style.hw;
+      // Hard cap: the vertex must stay below every ribbon point within mCut of it (any terrain
+      // triangle overlapping the ribbon has all its vertices within that distance). Exact over
+      // the part of this segment whose ribbon lies within the disc.
+      // Square footprint (±cell, Chebyshev) = union of the terrain triangles touching this vertex
+      // for any diagonal split, grown by the half width: clip the centreline segment to it.
+      const R = this.cell + hw + 0.05;
+      if (d2 < 2 * R * R) {
+        let ta = 0, tb = L;
+        const ddx = sdx[k], ddz = sdz[k];
+        // Liang–Barsky against |rx - ddx·t| ≤ R, |rz - ddz·t| ≤ R
+        if (Math.abs(ddx) < 1e-12) { if (Math.abs(rx) > R) tb = -1; }
+        else {
+          let a = (rx - R) / ddx, b = (rx + R) / ddx;
+          if (a > b) { const tt = a; a = b; b = tt; }
+          if (a > ta) ta = a;
+          if (b < tb) tb = b;
+        }
+        if (Math.abs(ddz) < 1e-12) { if (Math.abs(rz) > R) tb = -1; }
+        else {
+          let a = (rz - R) / ddz, b = (rz + R) / ddz;
+          if (a > b) { const tt = a; a = b; b = tt; }
+          if (a > ta) ta = a;
+          if (b < tb) tb = b;
+        }
+        if (ta <= tb) {
+          let ha: number, hb: number;
+          if (e.b0 === null && e.b1 === null) {
+            const h0 = net.sh0[k], dh = (net.sh1[k] - h0) / (L || 1);
+            ha = h0 + dh * ta;
+            hb = h0 + dh * tb;
+          } else {
+            ha = net.heightOnSeg(k, sx0[k] + sdx[k] * ta, sz0[k] + sdz[k] * ta);
+            hb = net.heightOnSeg(k, sx0[k] + sdx[k] * tb, sz0[k] + sdz[k] * tb);
+          }
+          const ch = e.chain;
+          const depth = ch === 'bridge' ? 0.35 : ch === 'pier' ? 0.8 : e.style.kind === 'road' ? ROAD_DEPTH : PATH_DEPTH;
+          const mh = (ha < hb ? ha : hb) - depth;
+          if (mh < cap) cap = mh;
+        }
+      }
+      const d = Math.sqrt(d2) - hw;
       const sa = net.ss0[k] + t;
       let j = 0;
       while (j < m && !(dE[j] === ei && Math.abs(dS0[j] - sa) < 25)) j++;
@@ -275,27 +328,23 @@ export class RoadQueries {
     }
     if (this.debug) for (let j = 0; j < m; j++) this.debug.push([edges[dE[j]].style.key, dE[j], dD[j], net.heightOnSeg(dS[j], x, z)]);
     if (m === 0) return raw;
-    let sw = 0, swt = 0, cap = Infinity;
-    const mCut = this.mCut, mFill = this.mFill;
+    let sw = 0, swt = 0;
     for (let j = 0; j < m; j++) {
       const e = edges[dE[j]];
       const d = dD[j];
       const H = net.heightOnSeg(dS[j], x, z);
       const ch = e.chain;
       if (ch === 'bridge' || ch === 'pier') {
-        const T = H - (ch === 'pier' ? 0.8 : 0.35);
-        if (d <= mCut && T < cap) cap = T;
-        continue;
+        continue; // bridges / piers: cap only (above)
       }
       const T = H - (e.style.kind === 'road' ? ROAD_DEPTH : PATH_DEPTH);
-      if (d <= mCut && T < cap) cap = T;
       const diff = raw - T;
       let w: number;
       if (diff > 0) {
-        const B = ch === 'tunnel' ? Math.min(25, Math.max(4, diff * 0.8)) : Math.min(10, Math.max(3, diff * 0.6 + 3));
+        const B = ch === 'tunnel' ? Math.min(25, Math.max(4, diff * 0.8)) : Math.min(8, Math.max(3, diff * 0.6 + 3));
         w = fadeW(d, mCut, B);
       } else {
-        const B = Math.min(10, Math.max(3, -diff * 0.6 + 3));
+        const B = Math.min(8, Math.max(3, -diff * 0.6 + 3));
         w = fadeW(d, mFill, B);
       }
       sw += w;
