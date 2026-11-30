@@ -473,6 +473,7 @@ export class Vehicle {
       this.susS[i] = this.susSPrev[i] = this.susSRend[i] = this.tuning.bumpTravel;
       this.comp[i] = this.tuning.droopTravel;
       this.compRate[i] = 0;
+      this.xGeoValid[i] = 0;
       this.omega[i] = 0;
       this.defX[i] = this.defY[i] = 0;
       this.absScale[i] = 1;
@@ -1080,16 +1081,41 @@ export class Vehicle {
       this.mX[i] = mx; this.mY[i] = my; this.mZ[i] = mz;
       const s0 = this.susS[i];
       const qx = mx + dX * s0, qz = mz + dZ * s0;
-      if (!this.ground.sample(qx, qz, hit, this.wheelYHint[i])) return false;
-      const nx = hit.nx, ny = hit.ny, nz = hit.nz;
-      this.nX[i] = nx; this.nY[i] = ny; this.nZ[i] = nz;
+      const yHint = this.wheelYHint[i];
+      if (!this.ground.sample(qx, qz, hit, yHint)) return false;
+      let nx = hit.nx, ny = hit.ny, nz = hit.nz;
       const dn = dX * nx + dY * ny + dZ * nz;
       const dist = (mx - qx) * nx + (my - hit.height) * ny + (mz - qz) * nz;
       // effective radius includes the static tyre deflection so the spec ride height holds
       const rr = r + this.tyreStatic[i];
-      const sGeom = dn < -0.25 ? (dist - rr) / -dn : 1e9;
-      this.sGeo[i] = sGeom;
+      let sGeom = dn < -0.25 ? (dist - rr) / -dn : 1e9;
       this.surf[i] = hit.surface;
+      // Tyre envelope: a real wheel rolls *over* a step instead of seeing it as an
+      // instant jump. Sample ahead/behind along the wheel heading and keep the
+      // highest position a disc of radius rr resting on those points would take.
+      // On planar ground the centre-plane solution above is exact and always wins.
+      if (-dY > 0.5) {
+        const a = this.wSteer[i], ca = Math.cos(a), sa = Math.sin(a);
+        let fx = sa * this.rx - ca * this.bx, fz = sa * this.rz - ca * this.bz;
+        const fl = Math.hypot(fx, fz);
+        if (fl > 0.3) {
+          fx /= fl; fz /= fl;
+          const offs = Vehicle.ENVELOPE;
+          for (let k = 0; k < offs.length; k++) {
+            const d = offs[k] * rr;
+            if (!this.ground.sample(qx + fx * d, qz + fz * d, hit, yHint)) continue;
+            const lift = Math.sqrt(rr * rr - d * d);
+            const sk = (my - hit.height - lift) / -dY;
+            if (sk < sGeom - 1e-4) {
+              sGeom = sk;
+              nx = (-d * fx) / rr; ny = lift / rr; nz = (-d * fz) / rr;
+              this.surf[i] = hit.surface;
+            }
+          }
+        }
+      }
+      this.nX[i] = nx; this.nY[i] = ny; this.nZ[i] = nz;
+      this.sGeo[i] = sGeom;
       const excess = -sGeom; // how far the rigid wheel would be pushed beyond the bump stop
       if (excess < minExcess) minExcess = excess;
     }
@@ -1123,36 +1149,48 @@ export class Vehicle {
       const ka = front ? t.arbFront : t.arbRear;
       const xo = xPrev[i ^ 1];
       const x = xPrev[i];
-      // progressive bump stop, linearised about the previous compression
+      // progressive bump stop, linearised about the previous compression; it is
+      // dissipative (much weaker while extending) so it never throws the car back up
       let fbs = 0, kbs = 0;
       const z0 = T - t.bumpStopZone;
       if (x > z0) {
         const p = x - z0;
-        fbs = t.bumpStopRate * p * p;
-        kbs = 2 * t.bumpStopRate * p;
+        const hyst = this.compRate[i] < 0 ? t.bumpStopRebound : 1;
+        fbs = t.bumpStopRate * p * p * hyst;
+        kbs = 2 * t.bumpStopRate * p * hyst;
       }
       // digressive damper: full rate below the knee, ~35 % slope above
       const vr = Math.abs(this.compRate[i]);
       const dg = vr > t.damperKnee ? (t.damperKnee + t.damperDigressive * (vr - t.damperKnee)) / vr : 1;
       const cb = (front ? t.damperBumpFront : t.damperBumpRear) * dg;
       const cr = (front ? t.damperReboundFront : t.damperReboundRear) * dg;
-      let xNew = 0, inContact = false;
+      // tyre = spring kt ∥ damper ct, in series with the suspension (massless node)
+      const ct = t.tyreDamping / h;
+      const dxg = this.xGeoValid[i] ? xGeom - this.xGeoPrev[i] : 0;
+      let xNew = 0, N = 0;
       for (let pass = 0; pass < 2; pass++) {
         const c = pass === 0 ? cb : cr;
         const ch = c / h;
         const num = ch * x + ka * xo - fbs + kbs * x;
         const den = ch + ks + ka + kbs;
-        xNew = (num + kt * xGeom) / (den + kt);
-        inContact = xNew < xGeom;
-        if (!inContact) xNew = num / den;
+        xNew = (num + kt * xGeom + ct * (dxg + x)) / (den + kt + ct);
+        N = kt * (xGeom - xNew) + ct * (dxg - (xNew - x));
+        if (N <= 0 || xNew >= xGeom + 0.02) {
+          N = 0;
+          xNew = num / den;
+        }
         if (pass === 0 ? xNew >= x : xNew < x) break;
       }
       if (xNew < 0) xNew = 0;
       if (xNew > T + 0.04) xNew = T + 0.04;
+      this.xGeoPrev[i] = xGeom;
+      this.xGeoValid[i] = sGeom < 1e8 ? 1 : 0;
       this.compRate[i] = (xNew - x) / h;
       this.comp[i] = xNew;
       this.susS[i] = T - xNew;
-      let N = inContact ? kt * (xGeom - xNew) : 0;
+      // the strut carries N along its axis; the ground pushes along the contact normal
+      const dnI = -(dX * this.nX[i] + dY * this.nY[i] + dZ * this.nZ[i]);
+      N = N / Math.max(dnI, 0.4);
       if (N > 80000) N = 80000;
       this.load[i] = N;
       this.contact[i] = N > 0;
@@ -1168,7 +1206,7 @@ export class Vehicle {
         this.cpy[i] = my + dY * sGeom - this.nY[i] * rr;
         this.cpz[i] = mz + dZ * sGeom - this.nZ[i] * rr;
         const j = N * h;
-        this.impulse(this.ux * j, this.uy * j, this.uz * j, this.cpx[i], this.cpy[i], this.cpz[i]);
+        this.impulse(this.nX[i] * j, this.nY[i] * j, this.nZ[i] * j, this.cpx[i], this.cpy[i], this.cpz[i]);
       }
       // wheel centre height for the next sample's yHint
       this.wheelYHint[i] = my + dY * this.susS[i];
@@ -1179,6 +1217,10 @@ export class Vehicle {
   private readonly mY = new Float64Array(4);
   private readonly mZ = new Float64Array(4);
   private readonly sGeo = new Float64Array(4);
+  private readonly xGeoPrev = new Float64Array(4);
+  private readonly xGeoValid = new Uint8Array(4);
+  /** envelope sample offsets along the wheel heading, in units of the rolling radius */
+  static readonly ENVELOPE = [-0.82, -0.45, 0.45, 0.82];
   private placePending = false;
   private readonly xPrevTmp = new Float64Array(4);
   private readonly tyreStatic = new Float64Array(4);

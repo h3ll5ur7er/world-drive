@@ -70,6 +70,10 @@ export interface VehicleTuning {
   damperDigressive: number;
   /** vertical tyre stiffness (N/m), in series with the suspension */
   tyreStiffness: number;
+  /** vertical tyre damping (N s/m) */
+  tyreDamping: number;
+  /** bump-stop force while extending, as a fraction of the compressing force (hysteresis) */
+  bumpStopRebound: number;
   /** height above the contact patch where tyre friction forces act on the chassis (roll-centre-ish) */
   forceHeight: number;
 
@@ -194,6 +198,8 @@ export function makeTuning(spec: CarSpec, o: Partial<VehicleTuning> = {}): Vehic
     damperKnee: 0.25,
     damperDigressive: 0.35,
     tyreStiffness: 220000,
+    tyreDamping: 1500,
+    bumpStopRebound: 0.25,
     forceHeight: 0.12,
     wheelInertia: 1.0,
     longStiffness: 24,
