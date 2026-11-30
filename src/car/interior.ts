@@ -314,6 +314,7 @@ export class Interior {
         hm.position.copy(hand);
         this.driver.add(hm);
       }
+      collapse(this.driver);
       this.driver.traverse((o) => {
         if ((o as THREE.Mesh).isMesh) o.castShadow = true;
       });
@@ -378,4 +379,21 @@ function gate(g: number, n: number): [number, number] {
   if (g < 0) return n >= 6 ? [-2, 1] : [Math.ceil(n / 2) - 1 + (n % 2 ? 0 : 1), n % 2 ? -1 : 1];
   const col = Math.ceil(g / 2) - 2; // 1/2 → -1, 3/4 → 0, 5/6 → 1
   return [col, g % 2 ? 1 : -1];
+}
+
+/** Merge the direct mesh children of a group into one mesh per material (static parts). */
+function collapse(g: THREE.Group): void {
+  const byMat = new Map<THREE.Material, THREE.BufferGeometry[]>();
+  for (const c of [...g.children]) {
+    const m = c as THREE.Mesh;
+    if (!m.isMesh || Array.isArray(m.material)) continue;
+    m.updateMatrix();
+    const geo = m.geometry.clone().applyMatrix4(m.matrix);
+    let l = byMat.get(m.material);
+    if (!l) byMat.set(m.material, (l = []));
+    l.push(geo);
+    m.geometry.dispose();
+    g.remove(m);
+  }
+  for (const [mat, list] of byMat) g.add(new THREE.Mesh(mergeAll(list), mat));
 }

@@ -425,27 +425,37 @@ export function lowBeamCookie(): THREE.CanvasTexture {
   const [c, ctx] = canvas(S, S);
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, S, S);
-  const rg = ctx.createRadialGradient(S * 0.52, S * 0.53, 2, S * 0.5, S * 0.56, S * 0.52);
-  rg.addColorStop(0, '#ffffff');
-  rg.addColorStop(0.25, '#d8d8d8');
-  rg.addColorStop(0.6, '#5a5a5a');
-  rg.addColorStop(1, '#000000');
   ctx.save();
   ctx.beginPath();
-  // cut-off: flat on the left, rising 15° to the right of centre
+  // cut-off: flat on the left, rising 15° to the right of centre (right-hand traffic)
   ctx.moveTo(0, S * 0.5);
   ctx.lineTo(S * 0.52, S * 0.5);
-  ctx.lineTo(S * 0.7, S * 0.45);
-  ctx.lineTo(S, S * 0.45);
+  ctx.lineTo(S * 0.68, S * 0.455);
+  ctx.lineTo(S, S * 0.455);
   ctx.lineTo(S, S);
   ctx.lineTo(0, S);
   ctx.closePath();
   ctx.clip();
-  ctx.fillStyle = rg;
+  // vertical profile: hot spot just under the cut-off (far road), dimmer towards the car
+  const vg = ctx.createLinearGradient(0, S * 0.45, 0, S);
+  vg.addColorStop(0, '#ffffff');
+  vg.addColorStop(0.12, '#f0f0f0');
+  vg.addColorStop(0.3, '#6a6a6a');
+  vg.addColorStop(1, '#202020');
+  ctx.fillStyle = vg;
+  ctx.fillRect(0, 0, S, S);
+  // horizontal falloff
+  ctx.globalCompositeOperation = 'multiply';
+  const hg = ctx.createLinearGradient(0, 0, S, 0);
+  hg.addColorStop(0, '#1a1a1a');
+  hg.addColorStop(0.3, '#9a9a9a');
+  hg.addColorStop(0.55, '#ffffff');
+  hg.addColorStop(0.75, '#9a9a9a');
+  hg.addColorStop(1, '#1a1a1a');
+  ctx.fillStyle = hg;
   ctx.fillRect(0, 0, S, S);
   ctx.restore();
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
-  t.flipY = false;
   return t;
 }

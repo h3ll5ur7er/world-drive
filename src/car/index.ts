@@ -108,10 +108,10 @@ export class CarVisual {
     const cookie = lowBeamCookie();
     this.textures.push(cookie);
     for (const p of built.headlightPos) {
-      const s = new THREE.SpotLight(0xfff2dc, 0, 150, 0.6, 0.35, 1.3);
+      const s = new THREE.SpotLight(0xfff2dc, 0, 160, 0.6, 0.3, 1.2);
       s.map = cookie;
       s.position.copy(p);
-      s.target.position.set(p.x * 1.3, p.y - 0.55, p.z - 30);
+      s.target.position.set(p.x * 1.2, p.y - 0.35, p.z - 30);
       s.visible = false;
       s.castShadow = false;
       this.group.add(s, s.target);
@@ -154,7 +154,7 @@ export class CarVisual {
   }
   private lastPos = new THREE.Vector3(1e9, 0, 0);
   /** candela-ish intensity of each headlight SpotLight at night (tune to the scene exposure) */
-  headlightIntensity = 500;
+  headlightIntensity = 1500;
 
   setInteriorView(on: boolean): void {
     this.interiorView = on;

@@ -56,4 +56,16 @@ export class Grid {
     if (cx < 0 || cz < 0 || cx >= this.nx || cz >= this.nz) return -1;
     return cz * this.nx + cx;
   }
+
+  /** Visit every item in the cells overlapping a box (items may repeat across cells). */
+  forBox(x0: number, z0: number, x1: number, z1: number, fn: (item: number) => void): void {
+    const inv = 1 / this.cell;
+    const cx0 = Math.max(0, Math.floor((x0 - this.minX) * inv)), cz0 = Math.max(0, Math.floor((z0 - this.minZ) * inv));
+    const cx1 = Math.min(this.nx - 1, Math.floor((x1 - this.minX) * inv)), cz1 = Math.min(this.nz - 1, Math.floor((z1 - this.minZ) * inv));
+    for (let cz = cz0; cz <= cz1; cz++)
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const c = cz * this.nx + cx;
+        for (let q = this.start[c]; q < this.start[c + 1]; q++) fn(this.items[q]);
+      }
+  }
 }

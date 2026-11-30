@@ -85,6 +85,7 @@ export class Terrain {
   private maskOy = Number.NaN;
   private maskDirty = false;
   private lastManage = 0;
+  private updates = 0;
   private focus = new THREE.Vector3();
   private disposed = false;
 
@@ -172,9 +173,10 @@ export class Terrain {
     this.queue.focusZ = focus.z;
     const T = this.debugTimings;
     let t = now;
+    const measure = ++this.updates > 3;
     const lap = (k: string) => {
       const n = performance.now();
-      if (n - t > T[k]) T[k] = n - t;
+      if (measure && n - t > T[k]) T[k] = n - t;
       t = n;
     };
     this.updateMask(focus);

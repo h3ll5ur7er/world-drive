@@ -183,10 +183,12 @@ export class CameraRig {
     else this.az = wrap(this.az + wrap(azTarget - this.az) * k(freeLook ? 9 : 3.2, dt));
 
     const sAbs = Math.min(Math.abs(speed), 45);
-    const dist = 5.7 + sAbs * 0.035;
+    const dist = 5.4 + sAbs * 0.03;
     const el = THREE.MathUtils.clamp(0.17 - input.lookY * 0.45, -0.15, 1.2);
+    // spring target leads by v·2/ω so steady motion has no lag; only accelerations swing the camera
+    _w.copy(tel.velocity).multiplyScalar(2 / this.pivot.omega).add(tel.position);
     if (snap) this.pivot.snap(tel.position);
-    else this.pivot.step(tel.position, dt);
+    else this.pivot.step(_w, dt);
     const pv = this.pivot.x;
     const dx = Math.sin(this.az);
     const dz = -Math.cos(this.az);
@@ -203,7 +205,7 @@ export class CameraRig {
     else this.camY = cy > this.camY ? cy : this.camY + (cy - this.camY) * k(6, dt);
     this.camera.position.set(cx, Math.max(this.camY, g0), cz);
     // look slightly ahead of the car in the viewing direction
-    _v.set(pv.x + dx * 2.2, pv.y + 0.75, pv.z + dz * 2.2);
+    _v.set(pv.x + dx * 1.6, pv.y + 0.5, pv.z + dz * 1.6);
     this.lookAt(_v);
     const fovT = 60 + sAbs * 0.22;
     this.fov = snap ? fovT : this.fov + (fovT - this.fov) * k(2, dt);
@@ -243,7 +245,7 @@ export class CameraRig {
     // lean towards the centre when looking right/back, towards the window when looking left
     const rightLook = THREE.MathUtils.smoothstep(-this.yaw, 1.0, 2.6);
     const leftLook = THREE.MathUtils.smoothstep(this.yaw, 1.0, 2.6);
-    this.lean.set(0.2 * rightLook - 0.05 * leftLook, 0.03 * rightLook, 0.06 * rightLook - 0.04 * leftLook);
+    this.lean.set(0.3 * rightLook - 0.05 * leftLook, 0.07 * rightLook, 0.02 * rightLook - 0.04 * leftLook);
 
     _v.set(a.eye.x, a.eye.y, a.eye.z).add(this.head.x).add(this.lean);
     _v.applyQuaternion(tel.quaternion).add(tel.position);

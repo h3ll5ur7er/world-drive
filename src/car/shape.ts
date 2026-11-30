@@ -107,7 +107,8 @@ const LM = {
   sg0: 1.3,
   sg1: 2.4,
   sg2: 2.5,
-  sg3: 3.24,
+  sg3: 3.43,
+  qDiv: 3.22,
   rwTop: 3.84,
   rwBot: 4.065,
   cabin0: 1.15,
@@ -174,7 +175,7 @@ export class BodyShape {
       [2.6, 0.668], [3.4, 0.658], [3.8, 0.64], [4.05, 0.69], [4.25, 0.78],
     ]);
     this.yBeltK = pchip([
-      [0, 0.76], [0.2, 0.775], [1.15, 0.9], [2.0, 0.94], [3.0, 0.968], [3.8, 0.985], [4.25, 0.975],
+      [0, 0.76], [0.2, 0.775], [1.15, 0.9], [2.0, 0.94], [3.0, 0.972], [3.7, 0.995], [4.25, 0.985],
     ]);
     this.hwMaxK = pchip([
       [0, 0.86], [0.4, 0.885], [0.8, 0.89], [3.5, 0.89], [4.0, 0.88], [4.25, 0.86],
@@ -488,7 +489,7 @@ export function carAnchors(spec: CarSpec): { eye: { x: number; y: number; z: num
   const zF = -spec.length / 2;
   return {
     eye: { x: -0.37 * sW, y: 1.15 * sH + gY, z: zF + 2.33 * sL },
-    hood: { x: 0, y: 1.02 * sH + gY, z: zF + 0.95 * sL },
+    hood: { x: 0, y: 1.0 * sH + gY, z: zF + 0.42 * sL },
     groundY: gY,
   };
 }

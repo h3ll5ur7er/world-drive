@@ -110,7 +110,10 @@ async function main() {
           for (const [di, dj] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
             const vx = b.minX + (i0 + di) * cell, vz = b.minZ + (j0 + dj) * cell;
             const r = elev.sampleRaw(vx, vz);
-            parts.push(`(${vx.toFixed(1)},${vz.toFixed(1)}) raw ${r.toFixed(2)} → ${bt.rc.deform(vx, vz, r).toFixed(2)}`);
+            const qq = (bt.rc as any).queries;
+            qq.debug = [];
+            parts.push(`(${vx.toFixed(1)},${vz.toFixed(1)}) raw ${r.toFixed(2)} → ${bt.rc.deform(vx, vz, r).toFixed(2)} [${qq.debug.map((d: any) => d[0] + '#' + d[1] + ' d=' + d[2].toFixed(1) + ' H=' + d[3].toFixed(2)).join('; ')}]`);
+            qq.debug = null;
           }
           log('   verts ' + parts.join(' | '));
         }
@@ -353,8 +356,9 @@ function runChecks(built: Built[], elev: ElevationSource) {
   if (built.length > 1) {
     const [A, B] = built;
     const zb = A.vc.bounds.minZ;
-    let maxStep = 0, n = 0, worst = '';
-    let maxDef = 0;
+    let maxStep = 0, n = 0, worst = '', missing = 0;
+    let maxDef = 0, defAt = '';
+    const steps: number[] = [];
     for (let x = A.vc.bounds.minX; x <= A.vc.bounds.maxX; x += 0.2) {
       for (const dz of [-1.5, 0, 1.5]) {
         const z = zb + dz;
@@ -362,19 +366,22 @@ function runChecks(built: Built[], elev: ElevationSource) {
         if (a && b) {
           const d = Math.abs(hit.height - hit2.height);
           n++;
+          steps.push(d);
           if (d > maxStep) { maxStep = d; worst = `${x.toFixed(1)},${z.toFixed(1)}`; }
         } else if (a !== b && dz === 0) {
           // ribbon present in one chunk only at the border line
-          worst += ` [missing@${x.toFixed(1)}]`;
+          missing++;
         }
       }
     }
     const cellA = A.size / A.N;
     for (let x = A.vc.bounds.minX; x <= A.vc.bounds.maxX; x += cellA) {
       const r = elev.sampleRaw(x, zb);
-      maxDef = Math.max(maxDef, Math.abs(A.rc.deform(x, zb, r) - B.rc.deform(x, zb, r)));
+      const dd = Math.abs(A.rc.deform(x, zb, r) - B.rc.deform(x, zb, r));
+      if (dd > maxDef) { maxDef = dd; defAt = x.toFixed(1); }
     }
-    log(`CHECK border: ${n} shared road samples, max height step ${(maxStep * 100).toFixed(2)} cm at ${worst.slice(0, 200)}; max deform mismatch at border vertices ${(maxDef * 100).toFixed(2)} cm`);
+    steps.sort((a, b) => b - a);
+    log(`CHECK border: ${n} shared road samples (border line ±1.5 m), max height step ${(maxStep * 100).toFixed(2)} cm at ${worst}, 2nd..5th ${steps.slice(1, 5).map((v) => (v * 100).toFixed(1)).join(',')} cm, ${steps.filter((v) => v > 0.02).length} > 2 cm; ${missing} border-line samples (0.2 m apart) on a ribbon in one chunk only; max deform mismatch at border vertices ${(maxDef * 100).toFixed(2)} cm at x=${defAt}`);
   }
   // 2) terrain above road
   for (const bt of built) {

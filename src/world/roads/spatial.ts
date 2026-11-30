@@ -44,6 +44,13 @@ export class RoadQueries {
   private readonly dEdge = new Int32Array(48);
   private readonly dDist = new Float64Array(48);
   private readonly dSeg = new Int32Array(48);
+  private readonly gEdge = new Int32Array(32);
+  private readonly gS = new Float64Array(32);
+  private readonly gD = new Float64Array(32);
+  private readonly gItem = new Int32Array(32);
+  private readonly dS0 = new Float64Array(48);
+  /** diagnostics: when set, deform() appends its candidates here */
+  debug: [string, number, number, number][] | null = null;
 
   constructor(net: RoadNet, fills: FillTris, p: DeformParams) {
     this.net = net;
@@ -137,14 +144,45 @@ export class RoadQueries {
     const g = this.sg;
     const c = g.cellOf(x, z);
     if (c < 0) return false;
-    const edges = this.net.edges;
-    const lim = yHint === undefined ? Infinity : yHint + 1.5;
-    let bestH = -Infinity, bestP = -1, best = -1;
+    const net = this.net;
+    const edges = net.edges;
+    const sx0 = net.sx0, sz0 = net.sz0, sdx = net.sdx, sdz = net.sdz, slen = net.slen, sEdge = net.sEdge, ss0 = net.ss0;
+    const nSeg = this.nSeg;
+    // 1) candidates grouped per (edge, along-position): nearest segment of each group
+    const gE = this.gEdge, gS = this.gS, gD = this.gD, gI = this.gItem;
+    let m = 0;
     for (let q = g.start[c], q1 = g.start[c + 1]; q < q1; q++) {
       const it = g.items[q];
-      const h = this.itemHeight(it, x, z);
+      if (it < nSeg) {
+        const ei = sEdge[it];
+        const rx = x - sx0[it], rz = z - sz0[it];
+        let t = rx * sdx[it] + rz * sdz[it];
+        const L = slen[it];
+        t = t < 0 ? 0 : t > L ? L : t;
+        const px = rx - sdx[it] * t, pz = rz - sdz[it] * t;
+        const d2 = px * px + pz * pz;
+        const hw = edges[ei].style.hw;
+        if (d2 > hw * hw) continue;
+        const sa = ss0[it] + t;
+        let j = 0;
+        while (j < m && !(gE[j] === ei && Math.abs(gS[j] - sa) < 15)) j++;
+        if (j < m) {
+          if (d2 < gD[j]) { gD[j] = d2; gI[j] = it; gS[j] = sa; }
+        } else if (m < gE.length) {
+          gE[m] = ei; gS[m] = sa; gD[m] = d2; gI[m] = it; m++;
+        }
+      } else if (m < gE.length) {
+        gE[m] = -1; gS[m] = 0; gD[m] = 0; gI[m] = it; m++;
+      }
+    }
+    // 2) pick: highest surface not above the hint; near-ties go to the more important road
+    const lim = yHint === undefined ? Infinity : yHint + 1.5;
+    let bestH = -Infinity, bestP = -1, best = -1;
+    for (let j = 0; j < m; j++) {
+      const it = gI[j];
+      const h = it < nSeg ? net.heightOnSeg(it, x, z) : this.itemHeight(it, x, z);
       if (h !== h || h > lim) continue;
-      const p = edges[this.itemEdge(it)].style.prio;
+      const p = it < nSeg ? edges[sEdge[it]].style.prio : 0; // junction fills are drawn under every ribbon
       if (h > bestH + 0.3 || (h > bestH - 0.3 && p > bestP)) {
         bestH = h;
         bestP = p;
@@ -211,7 +249,7 @@ export class RoadQueries {
     if (c < 0) return raw;
     const net = this.net;
     const edges = net.edges;
-    const dE = this.dEdge, dD = this.dDist, dS = this.dSeg;
+    const dE = this.dEdge, dD = this.dDist, dS = this.dSeg, dS0 = this.dS0;
     let m = 0;
     const sx0 = net.sx0, sz0 = net.sz0, sdx = net.sdx, sdz = net.sdz, slen = net.slen, sEdge = net.sEdge, eLim = this.eLim;
     for (let q = g.start[c], q1 = g.start[c + 1]; q < q1; q++) {
@@ -226,14 +264,16 @@ export class RoadQueries {
       const lim = eLim[ei];
       if (d2 > lim * lim) continue;
       const d = Math.sqrt(d2) - edges[ei].style.hw;
+      const sa = net.ss0[k] + t;
       let j = 0;
-      while (j < m && dE[j] !== ei) j++;
+      while (j < m && !(dE[j] === ei && Math.abs(dS0[j] - sa) < 25)) j++;
       if (j < m) {
-        if (d < dD[j]) { dD[j] = d; dS[j] = k; }
+        if (d < dD[j]) { dD[j] = d; dS[j] = k; dS0[j] = sa; }
       } else if (m < dE.length) {
-        dE[m] = ei; dD[m] = d; dS[m] = k; m++;
+        dE[m] = ei; dD[m] = d; dS[m] = k; dS0[m] = sa; m++;
       }
     }
+    if (this.debug) for (let j = 0; j < m; j++) this.debug.push([edges[dE[j]].style.key, dE[j], dD[j], net.heightOnSeg(dS[j], x, z)]);
     if (m === 0) return raw;
     let sw = 0, swt = 0, cap = Infinity;
     const mCut = this.mCut, mFill = this.mFill;

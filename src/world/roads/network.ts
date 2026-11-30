@@ -100,6 +100,8 @@ export class RoadNet {
   nodes: NetNode[] = [];
   edges: Edge[] = [];
   fillets: Fillet[] = [];
+  /** coarse grid over segments (build-time queries) */
+  grid!: Grid;
   /** edge ends of nodes that need a round cap (all non-clip ends) */
   // segments
   nSeg = 0;
@@ -122,6 +124,7 @@ export class RoadNet {
     this.buildGraph(vc.roads, opts);
     for (const e of this.edges) this.processGeometry(e, opts);
     this.buildSegments();
+    this.grid = this.segGrid();
     this.chains();
     this.junctions();
   }
@@ -599,6 +602,8 @@ export class RoadNet {
       const st = stopsOf.get(e.id)!;
       let k = 0;
       let minRaw = Infinity;
+      const g = e.style.kind === 'rail' ? 0.05 : e.style.kind === 'road' && e.style.prio >= 2 ? 0.1 : 0.25;
+      const bndHi = new Float64Array(e.n).fill(Infinity), bndLo = new Float64Array(e.n).fill(-Infinity);
       for (let i = 0; i < e.n; i++) {
         const s = e.s[i];
         while (k + 2 < st.length && st[k + 1].s <= s) k++;
@@ -612,7 +617,9 @@ export class RoadNet {
           if (du !== undefined && (u === a || !anchorH.has(u))) best = du + su;
           if (dv !== undefined && (v === a || !anchorH.has(v))) best = Math.min(best, dv + sv);
           if (best === Infinity) continue;
-          if (best < 1e-6) { exact = ha; break; }
+          bndHi[i] = Math.min(bndHi[i], ha + g * best);
+          bndLo[i] = Math.max(bndLo[i], ha - g * best);
+          if (best < 1e-6) { exact = ha; continue; }
           num += ha / best;
           den += 1 / best;
         }
@@ -624,8 +631,57 @@ export class RoadNet {
       }
       if (e.chain === 'pier' && minRaw < Infinity)
         for (let i = 0; i < e.n; i++) e.h[i] = Math.max(e.h[i], minRaw + 0.8);
+      if (e.chain !== 'pier') this.clearance(e, g, bndHi, bndLo);
     }
     this.syncSegHeights();
+  }
+
+  /**
+   * Bridges must clear the at-grade roads / rails / paths they cross, tunnels must pass
+   * below them: raise (lower) the deck with ramps of grade `g` around each crossing,
+   * limited by what is reachable from the anchors with that grade.
+   */
+  private clearance(e: Edge, g: number, bndHi: Float64Array, bndLo: Float64Array): void {
+    const grid = this.grid, edges = this.edges;
+    const cs: number[] = []; // pairs (s, required height)
+    const bridge = e.chain === 'bridge';
+    for (let i = 0; i < e.n - 1; i++) {
+      const k = e.seg0 + i;
+      const ax = this.sx0[k], az = this.sz0[k], bx = this.sx1[k], bz = this.sz1[k];
+      const seen = new Set<number>();
+      grid.forBox(Math.min(ax, bx), Math.min(az, bz), Math.max(ax, bx), Math.max(az, bz), (k2) => {
+        if (seen.has(k2)) return;
+        seen.add(k2);
+        const f = edges[this.sEdge[k2]];
+        if (f.chain || f === e) return;
+        const cx = this.sx0[k2], cz = this.sz0[k2], dx = this.sx1[k2], dz = this.sz1[k2];
+        const r1x = bx - ax, r1z = bz - az, r2x = dx - cx, r2z = dz - cz;
+        const den = r1x * r2z - r1z * r2x;
+        if (Math.abs(den) < 1e-9) return;
+        const t = ((cx - ax) * r2z - (cz - az) * r2x) / den;
+        const u = ((cx - ax) * r1z - (cz - az) * r1x) / den;
+        if (t < 0 || t > 1 || u < 0 || u > 1) return;
+        const hc = this.sh0[k2] + (this.sh1[k2] - this.sh0[k2]) * u;
+        let clr: number;
+        if (bridge) {
+          const th = e.style.kind === 'road' ? 1.0 : 0.5;
+          clr = (f.style.kind === 'rail' ? 5.6 : f.style.kind === 'road' && f.style.prio >= 2 ? 4.6 : 2.6) + th;
+        } else {
+          clr = e.style.kind === 'road' && e.style.prio >= 2 ? 5.6 : 3.2;
+        }
+        cs.push(this.ss0[k] + t * this.slen[k], bridge ? hc + clr : hc - clr);
+      });
+    }
+    if (!cs.length) return;
+    for (let i = 0; i < e.n; i++) {
+      let req = bridge ? -Infinity : Infinity;
+      for (let j = 0; j < cs.length; j += 2) {
+        const d = Math.abs(e.s[i] - cs[j]);
+        req = bridge ? Math.max(req, cs[j + 1] - g * d) : Math.min(req, cs[j + 1] + g * d);
+      }
+      if (bridge) e.h[i] = Math.max(e.h[i], Math.min(req, bndHi[i]));
+      else e.h[i] = Math.min(e.h[i], Math.max(req, bndLo[i]));
+    }
   }
 
   /** Branch direction of an edge end, pointing away from the node (over the first ~5 m). */
@@ -687,7 +743,7 @@ export class RoadNet {
 
   private junctions(): void {
     const nodes = this.nodes, edges = this.edges;
-    const grid = this.segGrid();
+    const grid = this.grid;
     const rank = (e: Edge) => e.style.prio * 100 + e.style.hw - e.style.surface * 0.5;
     for (let nid = 0; nid < nodes.length; nid++) {
       const nd = nodes[nid];
@@ -793,18 +849,19 @@ export class RoadNet {
         const k = e.seg0 + i;
         const x0 = this.sx0[k], z0 = this.sz0[k], x1 = this.sx1[k], z1 = this.sz1[k];
         const mx = (x0 + x1) / 2, mz = (z0 + z1) / 2;
-        const c = grid.cellOf(mx, mz);
-        if (c < 0) continue;
         const half = this.slen[k] / 2 + e.style.hw;
-        for (let q = grid.start[c]; q < grid.start[c + 1]; q++) {
-          const k2 = grid.items[q];
+        let hitDom = false;
+        grid.forBox(mx - half, mz - half, mx + half, mz + half, (k2) => {
+          if (hitDom) return;
           const f = edges[this.sEdge[k2]];
-          if (f.style.prio <= e.style.prio || f.chain === 'bridge' || f.chain === 'pier') continue;
-          if (distSeg(mx, mz, this.sx0[k2], this.sz0[k2], this.sx1[k2], this.sz1[k2]) > half + f.style.hw) continue;
+          if (f.style.prio <= e.style.prio || f.chain === 'bridge' || f.chain === 'pier') return;
+          if (distSeg(mx, mz, this.sx0[k2], this.sz0[k2], this.sx1[k2], this.sz1[k2]) > half + f.style.hw) return;
+          hitDom = true;
+        });
+        if (hitDom) {
           if (!e.sink) e.sink = new Uint8Array(e.n);
           e.sink[i] = 1;
           e.sink[i + 1] = 1;
-          break;
         }
       }
     }

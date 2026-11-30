@@ -44,6 +44,7 @@ function classify(shape: BodyShape, seg: number, d: number): Key {
     if (d < lm.wsBase || d > lm.sg3) return 'paint';
     if (d < lm.sg0) return 'black';
     if (d > lm.sg1 && d < lm.sg2) return 'black';
+    if (d > lm.qDiv && d < lm.qDiv + 0.035) return 'black';
     if (seg === SEG.side0 || seg === SEG.side1) return 'black';
     return 'glass';
   }

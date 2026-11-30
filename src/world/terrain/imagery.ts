@@ -226,11 +226,14 @@ export class ImageryService {
       bmp = await createImageBitmap(blob);
     } catch (e) {
       if (signal.aborted) throw e;
-      if (prov === 'swissimage') {
+      // SWISSIMAGE / Sentinel-2 failing → Esri for this tile
+      if (prov !== 'esri') {
         this.stats.fallbacks++;
         return this.loadFrom('esri', z, x, y, signal, depth);
       }
-      if (depth < 3 && z > 2) return this.parentCrop(prov, z, x, y, signal, depth);
+      // missing tile (no data at this zoom) → upsample the parent; network errors are retried later by the caller
+      if (e instanceof HttpError && e.status === 404 && depth < 3 && z > 2) return this.parentCrop(prov, z, x, y, signal, depth);
+      this.stats.failed++;
       throw e;
     }
     if (signal.aborted) {
@@ -246,6 +249,7 @@ export class ImageryService {
       throw new Error(`blank tile ${prov} ${z}/${x}/${y}`);
     }
     this.used.add(prov);
+    this.stats.loaded++;
     return bmp;
   }
 
