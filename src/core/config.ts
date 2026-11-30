@@ -59,13 +59,23 @@ export const DEFAULT_START = { lat: 46.7548, lon: 7.6296, name: 'Thun, Switzerla
 
 export const PRESETS: { name: string; lat: number; lon: number }[] = [
   { name: 'Thun, Switzerland', lat: 46.7548, lon: 7.6296 },
-  { name: 'Grimsel Pass, Switzerland', lat: 46.5614, lon: 8.3376 },
-  { name: 'Interlaken, Switzerland', lat: 46.6863, lon: 7.8632 },
   { name: 'Bern, Switzerland', lat: 46.948, lon: 7.4474 },
+  { name: 'Zürich, Switzerland', lat: 47.3717, lon: 8.5386 },
+  { name: 'Grimsel Pass, Switzerland', lat: 46.5614, lon: 8.3376 },
   { name: 'Stelvio Pass, Italy', lat: 46.5286, lon: 10.4532 },
   { name: 'Monaco', lat: 43.7384, lon: 7.4246 },
-  { name: 'San Francisco, USA', lat: 37.8021, lon: -122.4187 },
+  { name: 'Paris, France', lat: 48.8738, lon: 2.295 },
+  { name: 'London, UK', lat: 51.5079, lon: -0.1281 },
+  { name: 'Berlin, Germany', lat: 52.5145, lon: 13.3501 },
   { name: 'Nürburgring, Germany', lat: 50.3356, lon: 6.9475 },
+  { name: 'New York, USA', lat: 40.758, lon: -73.9855 },
+  { name: 'San Francisco, USA', lat: 37.8021, lon: -122.4187 },
+  { name: 'Los Angeles, USA', lat: 34.1016, lon: -118.3387 },
+  { name: 'Rio de Janeiro, Brazil', lat: -22.9711, lon: -43.1825 },
+  { name: 'Cape Town, South Africa', lat: -33.9249, lon: 18.4241 },
+  { name: 'Dubai, UAE', lat: 25.1972, lon: 55.2744 },
+  { name: 'Tokyo, Japan', lat: 35.6595, lon: 139.7005 },
+  { name: 'Sydney, Australia', lat: -33.8568, lon: 151.2153 },
 ];
 
 /** A compact hatchback — the classic driving-school car. */
