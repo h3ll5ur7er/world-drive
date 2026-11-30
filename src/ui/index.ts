@@ -9,9 +9,13 @@ import { latToMercY, lonToMercX } from '../core/geo';
 import { h, svg, ICONS, lPlate, fmtCoord, focusables } from './dom';
 import { Hud } from './hud';
 import { LocationPicker } from './locationPicker';
-import { MapView } from './mapView';
+import { MapView, type MapMarkers } from './mapView';
 import { SettingsPanel, TRANSMISSIONS, controlsPanel, controlsSummary } from './panels';
 import { loadSettings, saveSettings, validateSettings } from './settings';
+import { NavCard } from './navCard';
+import { FLAG_ICON, NAV_ICON, ROUTE_ICON } from './navIcons';
+import type { NavGuidance, NavPlace } from '../nav';
+import { ROUTING_ATTRIBUTION } from '../nav/osrm';
 
 export { loadSettings, saveSettings };
 
@@ -42,7 +46,7 @@ export interface HudFrame {
   hint: string;
 }
 
-type PauseView = 'main' | 'settings' | 'controls' | 'location';
+type PauseView = 'main' | 'settings' | 'controls' | 'location' | 'navigate';
 
 function isEditable(t: EventTarget | null): boolean {
   if (!(t instanceof HTMLElement)) return false;
@@ -77,6 +81,19 @@ export class UI {
   private bigCar = { mx: 0.5, my: 0.5, heading: 0 };
   private toastsEl: HTMLElement;
   private attrEl: HTMLElement;
+  private attrBase = '';
+
+  // navigation
+  private navCard: NavCard;
+  private navPicker: LocationPicker | null = null;
+  private navEndItem!: HTMLButtonElement;
+  private navEndSub!: HTMLElement;
+  private bigNav: HTMLButtonElement;
+  private bigEnd: HTMLButtonElement;
+  private bigFit: HTMLButtonElement;
+  private navRoute: Float64Array | null = null;
+  private navDest: { mx: number; my: number; place: NavPlace } | null = null;
+  private navFrom = 0;
 
   private startPicker: LocationPicker;
   private pausePicker: LocationPicker | null = null;
@@ -112,6 +129,8 @@ export class UI {
       () => this.toggleBigMap(),
     );
     this.hud.el.hidden = true;
+    this.navCard = new NavCard(() => this.endNavigation());
+    this.hud.el.append(this.navCard.el);
 
     this.startPicker = new LocationPicker({ initial: { lat: 46.7548, lon: 7.6296, name: 'Thun, Switzerland' }, idPrefix: 'wd-sp', onSubmit: () => this.drive() });
     this.startEl = this.buildStart();
@@ -143,8 +162,12 @@ export class UI {
     this.pauseViews = {
       main: this.buildPauseMain(),
       settings: this.buildSettingsView(),
-      controls: h('div', { class: 'wd-view' }, controlsPanel([{ label: 'Big map', key: 'M', group: 'View & game' }])),
+      controls: h('div', { class: 'wd-view' }, controlsPanel([
+        { label: 'Big map', key: 'M', group: 'View & game' },
+        { label: 'Navigate to…', key: 'G', group: 'View & game' },
+      ])),
       location: h('div', { class: 'wd-view wd-view-loc' }),
+      navigate: h('div', { class: 'wd-view wd-view-loc wd-view-nav' }),
     };
     this.pauseSheet = h(
       'div',
@@ -162,12 +185,18 @@ export class UI {
     this.bigMap = new MapView({
       minZoom: 3,
       maxZoom: 19,
-      label: 'Map. Drag to pan, plus and minus to zoom, click or press Enter to choose a teleport point.',
+      label: 'Map. Drag to pan, plus and minus to zoom, click or press Enter to choose a point to navigate or teleport to.',
       onPick: (lat, lon) => this.setBigPin(lat, lon),
     });
     this.bigPinTxt = h('span', { class: 'wd-big-pin', text: 'Click the map to choose a point' });
-    this.bigGo = h('button', { class: 'wd-btn wd-btn-primary', type: 'button', disabled: true }, svg(ICONS.target), h('span', { text: 'Teleport here' }));
+    this.bigGo = h('button', { class: 'wd-btn wd-btn-ghost', type: 'button', disabled: true }, svg(ICONS.target), h('span', { text: 'Teleport here' }));
     this.bigGo.addEventListener('click', () => this.teleportBig());
+    this.bigNav = h('button', { class: 'wd-btn wd-btn-primary', type: 'button', disabled: true }, svg(NAV_ICON), h('span', { text: 'Navigate here' }));
+    this.bigNav.addEventListener('click', () => this.navigateBig());
+    this.bigEnd = h('button', { class: 'wd-btn wd-btn-ghost wd-btn-end', type: 'button', hidden: true }, svg(ICONS.close), h('span', { text: 'End navigation' }));
+    this.bigEnd.addEventListener('click', () => this.endNavigation());
+    this.bigFit = h('button', { class: 'wd-btn wd-btn-ghost', type: 'button', hidden: true, title: 'Show the whole route' }, svg(ROUTE_ICON), h('span', { text: 'Route' }));
+    this.bigFit.addEventListener('click', () => this.fitRoute());
     const center = h('button', { class: 'wd-btn wd-btn-ghost', type: 'button' }, svg(ICONS.locate), h('span', { text: 'Centre on car' }));
     center.addEventListener('click', () => this.centreBig());
     const bigClose = h('button', { class: 'wd-iconbtn', type: 'button', 'aria-label': 'Close map (M)' }, svg(ICONS.close));
@@ -180,7 +209,7 @@ export class UI {
         { class: 'wd-big-card', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Map' },
         h('header', { class: 'wd-sheet-head' }, h('span', { class: 'wd-head-ico' }, svg(ICONS.map)), h('h2', { class: 'wd-sheet-title', text: 'Map' }), bigClose),
         h('div', { class: 'wd-big-map' }, this.bigMap.el),
-        h('footer', { class: 'wd-big-foot' }, this.bigPinTxt, h('span', { class: 'wd-grow' }), center, this.bigGo),
+        h('footer', { class: 'wd-big-foot' }, this.bigPinTxt, h('span', { class: 'wd-grow' }), this.bigEnd, this.bigFit, center, this.bigGo, this.bigNav),
       ),
     );
     this.bigEl.addEventListener('pointerdown', (e) => {
@@ -299,9 +328,10 @@ export class UI {
       this.mapOpen = true;
       this.bigEl.hidden = false;
       this.bigPin = null;
-      this.bigMap.markers = { car: this.bigCar, pin: null };
+      this.bigMap.markers = this.bigMarkers();
       this.bigGo.disabled = true;
-      this.bigPinTxt.textContent = 'Click the map to choose a teleport point';
+      this.bigNav.disabled = true;
+      this.bigPinTxt.textContent = 'Click the map to choose a point';
       if (Number.isFinite(this.carLat)) this.bigMap.setView(this.carLat, this.carLon, 15);
       this.bigMap.requestDraw();
       requestAnimationFrame(() => this.bigMap.focus());
@@ -338,7 +368,61 @@ export class UI {
   }
 
   setAttribution(html: string): void {
-    this.attrEl.innerHTML = html;
+    this.attrBase = html;
+    this.renderAttribution();
+  }
+
+  // ───── navigation (see src/nav) ─────
+
+  /** true while a route is shown */
+  get navigating(): boolean {
+    return this.navRoute !== null;
+  }
+
+  /** Route polyline (null = none) + destination, from the Navigator. */
+  setRoute(route: { lat: number; lon: number }[] | null, destination: NavPlace | null): void {
+    if (route && route.length >= 2) {
+      const m = new Float64Array(route.length * 2);
+      for (let i = 0; i < route.length; i++) {
+        m[2 * i] = lonToMercX(route[i].lon);
+        m[2 * i + 1] = latToMercY(route[i].lat);
+      }
+      this.navRoute = m;
+    } else this.navRoute = null;
+    this.navDest = destination && route ? { mx: lonToMercX(destination.lon), my: latToMercY(destination.lat), place: { ...destination } } : null;
+    this.navFrom = 0;
+    this.hud.minimap.setRoute(this.navRoute, this.navDest);
+    this.bigMap.setMarkers(this.bigMarkers());
+    const on = !!this.navRoute;
+    this.navEndItem.hidden = !on;
+    this.navEndSub.textContent = this.navDest ? `Stop the route to ${this.navDest.place.name}` : 'Stop route guidance';
+    this.bigEnd.hidden = !on;
+    this.bigFit.hidden = !on;
+    if (!on) this.setGuidance(null);
+    this.renderAttribution();
+  }
+
+  /** Guidance for the HUD card (null = not navigating). */
+  setGuidance(g: NavGuidance | null): void {
+    this.navCard.update(g, this.settings.units);
+    this.hud.el.classList.toggle('is-nav', this.navCard.visible);
+    if (g && g.progressIndex !== undefined) {
+      this.hud.minimap.setProgress(g.progressIndex);
+      const q = Math.floor(g.progressIndex);
+      if (q !== this.navFrom) {
+        this.navFrom = q;
+        if (this.mapOpen) this.bigMap.setMarkers(this.bigMarkers());
+      }
+    }
+  }
+
+  /** Open the pause menu on the "Navigate to…" search (also the G key). */
+  openNavigate(): void {
+    if (!this.hudOn || this.startOn || this.loadingOn) return;
+    if (this.mapOpen) this.closeBig(false);
+    if (!this.menuOpen) this.setPaused(true);
+    this.setPauseView('navigate');
+    this.emitPause();
   }
 
   setSettings(s: Settings): void {
@@ -358,6 +442,7 @@ export class UI {
     this.hud.dispose();
     this.startPicker.dispose();
     this.pausePicker?.dispose();
+    this.navPicker?.dispose();
     this.bigMap.dispose();
     for (const el of [this.startEl, this.pauseEl, this.bigEl, this.loadingEl, this.toastsEl, this.attrEl]) el.remove();
     this.root.classList.remove('wd-root', 'wd-touch');
@@ -405,9 +490,10 @@ export class UI {
 
   private setBigPin(lat: number, lon: number): void {
     this.bigPin = { mx: lonToMercX(lon), my: latToMercY(lat), lat, lon };
-    this.bigMap.setMarkers({ car: this.bigCar, pin: this.bigPin });
+    this.bigMap.setMarkers(this.bigMarkers());
     this.bigPinTxt.textContent = fmtCoord(lat, lon, 5);
     this.bigGo.disabled = false;
+    this.bigNav.disabled = false;
   }
 
   private centreBig(): void {
@@ -419,6 +505,57 @@ export class UI {
     if (!p) return;
     this.closeBig(true);
     this.cb.onTeleport({ lat: p.lat, lon: p.lon, name: `${p.lat.toFixed(4)}, ${p.lon.toFixed(4)}` });
+  }
+
+  private navigateBig(): void {
+    const p = this.bigPin;
+    if (!p) return;
+    this.closeBig(true);
+    this.cb.onNavigate?.({ lat: p.lat, lon: p.lon, name: 'Dropped pin' });
+  }
+
+  private endNavigation(): void {
+    if (this.mapOpen) this.closeBig(true);
+    if (this.menuOpen) this.setPaused(false);
+    this.cb.onNavigate?.(null);
+  }
+
+  private bigMarkers(): MapMarkers {
+    return {
+      car: this.bigCar,
+      pin: this.bigPin,
+      route: this.navRoute,
+      routeFrom: this.navFrom,
+      dest: this.navDest,
+    };
+  }
+
+  private fitRoute(): void {
+    const r = this.navRoute;
+    if (!r) return;
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    for (let i = 0; i < r.length; i += 2) {
+      x0 = Math.min(x0, r[i]);
+      x1 = Math.max(x1, r[i]);
+      y0 = Math.min(y0, r[i + 1]);
+      y1 = Math.max(y1, r[i + 1]);
+    }
+    const c = this.bigCar;
+    if (Number.isFinite(this.carLat)) {
+      x0 = Math.min(x0, c.mx);
+      x1 = Math.max(x1, c.mx);
+      y0 = Math.min(y0, c.my);
+      y1 = Math.max(y1, c.my);
+    }
+    this.bigMap.fitMerc(x0, y0, x1, y1, 48);
+  }
+
+  private renderAttribution(): void {
+    const extra = this.navRoute ? ROUTING_ATTRIBUTION : '';
+    this.attrEl.innerHTML = this.attrBase && extra ? `${this.attrBase} · ${extra}` : this.attrBase || extra;
   }
 
   private drive(): void {
@@ -523,23 +660,29 @@ export class UI {
   // ───── pause menu ─────
 
   private buildPauseMain(): HTMLElement {
-    const item = (icon: string, label: string, sub: string, fn: () => void, primary = false) => {
-      const b = h('button', { class: 'wd-menu-item' + (primary ? ' is-primary' : ''), type: 'button' }, svg(icon), h('span', { class: 'wd-menu-text' }, h('span', { class: 'wd-menu-t', text: label }), sub ? h('span', { class: 'wd-menu-s', text: sub }) : null));
+    const item = (id: string, icon: string, label: string, sub: string, fn: () => void, primary = false) => {
+      const b = h('button', { class: 'wd-menu-item' + (primary ? ' is-primary' : ''), type: 'button', 'data-item': id }, svg(icon), h('span', { class: 'wd-menu-text' }, h('span', { class: 'wd-menu-t', text: label }), sub ? h('span', { class: 'wd-menu-s', text: sub }) : null));
       b.addEventListener('click', fn);
       return b;
     };
+    this.navEndItem = item('end-nav', FLAG_ICON, 'End navigation', 'Stop route guidance', () => this.endNavigation());
+    this.navEndItem.classList.add('is-nav-end');
+    this.navEndSub = this.navEndItem.querySelector('.wd-menu-s')!;
+    this.navEndItem.hidden = true;
     return h(
       'div',
       { class: 'wd-view wd-view-main' },
-      item(ICONS.play, 'Resume', '', () => this.setPaused(false), true),
-      item(ICONS.reset, 'Reset car', 'Put the car back on the nearest road', () => {
+      item('resume', ICONS.play, 'Resume', '', () => this.setPaused(false), true),
+      item('reset', ICONS.reset, 'Reset car', 'Put the car back on the nearest road', () => {
         this.setPaused(false);
         this.cb.onResetCar();
       }),
-      item(ICONS.globe, 'Change location', 'Search anywhere on Earth, coordinates or presets', () => this.setPauseView('location')),
-      item(ICONS.map, 'Map', 'Teleport by clicking the map (M)', () => this.toggleBigMap(true)),
-      item(ICONS.gear, 'Settings', 'Gearbox, imagery, time of day, sound…', () => this.setPauseView('settings')),
-      item(ICONS.keyboard, 'Controls', 'Keyboard and gamepad', () => this.setPauseView('controls')),
+      item('navigate', NAV_ICON, 'Navigate to…', 'Turn-by-turn directions to any address or place (G)', () => this.setPauseView('navigate')),
+      this.navEndItem,
+      item('location', ICONS.globe, 'Change location', 'Search anywhere on Earth, coordinates or presets', () => this.setPauseView('location')),
+      item('map', ICONS.map, 'Map', 'Navigate or teleport by clicking the map (M)', () => this.toggleBigMap(true)),
+      item('settings', ICONS.gear, 'Settings', 'Gearbox, imagery, time of day, sound…', () => this.setPauseView('settings')),
+      item('controls', ICONS.keyboard, 'Controls', 'Keyboard and gamepad', () => this.setPauseView('controls')),
     );
   }
 
@@ -557,6 +700,29 @@ export class UI {
     const go = h('button', { class: 'wd-btn wd-btn-primary wd-btn-wide', type: 'button' }, svg(ICONS.target), h('span', { text: 'Teleport there' }));
     go.addEventListener('click', () => this.teleportPicker());
     this.pauseViews.location.append(this.pausePicker.el, h('div', { class: 'wd-loc-actions' }, go));
+  }
+
+  private ensureNavPicker(): void {
+    if (this.navPicker) return;
+    const init = Number.isFinite(this.carLat) ? { lat: this.carLat, lon: this.carLon, name: 'Dropped pin' } : { ...this.startPicker.place, name: 'Dropped pin' };
+    this.navPicker = new LocationPicker({
+      initial: init,
+      idPrefix: 'wd-np',
+      onSubmit: () => this.navigatePicker(),
+      hint: 'Drag to fine-tune · the route ends on the nearest road',
+      mapLabel: 'Destination preview. Drag the map to fine-tune the destination; plus and minus zoom.',
+    });
+    const go = h('button', { class: 'wd-btn wd-btn-primary wd-btn-wide', type: 'button' }, svg(NAV_ICON), h('span', { text: 'Start navigation' }));
+    go.addEventListener('click', () => this.navigatePicker());
+    this.pauseViews.navigate.append(this.navPicker.el, h('div', { class: 'wd-loc-actions' }, go));
+  }
+
+  private navigatePicker(): void {
+    if (!this.navPicker || !this.menuOpen) return;
+    const place = this.navPicker.place;
+    if (!place.name || /^Pin -?\d/.test(place.name) || place.name === 'Current position') place.name = 'Dropped pin';
+    this.setPaused(false);
+    this.cb.onNavigate?.(place);
   }
 
   private teleportPicker(): void {
@@ -577,8 +743,9 @@ export class UI {
         this.pausePicker!.setPlace({ lat: this.carLat, lon: this.carLon, name: 'Current position' }, 14);
       }
     }
+    if (v === 'navigate') this.ensureNavPicker();
     for (const k of Object.keys(this.pauseViews) as PauseView[]) this.pauseViews[k].hidden = k !== v;
-    this.pauseTitle.textContent = { main: 'Paused', settings: 'Settings', controls: 'Controls', location: 'Change location' }[v];
+    this.pauseTitle.textContent = { main: 'Paused', settings: 'Settings', controls: 'Controls', location: 'Change location', navigate: 'Navigate to' }[v];
     this.pauseBack.hidden = v === 'main';
     this.pauseSheet.classList.toggle('is-wide', v !== 'main');
     this.pauseSheet.dataset.view = v;
@@ -586,6 +753,9 @@ export class UI {
       if (v === 'location') {
         this.pausePicker?.refresh();
         this.pausePicker?.focusSearch();
+      } else if (v === 'navigate') {
+        this.navPicker?.refresh();
+        this.navPicker?.focusSearch();
       } else {
         const f = focusables(this.pauseViews[v]);
         (f[0] ?? this.pauseBack).focus();
@@ -623,6 +793,13 @@ export class UI {
     }
     if (e.code === 'KeyM' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditable(e.target)) {
       if (this.mapOpen || (this.hudOn && !this.startOn && !this.loadingOn)) this.toggleBigMap();
+      return;
+    }
+    if (e.code === 'KeyG' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditable(e.target)) {
+      if (this.hudOn && !this.startOn && !this.loadingOn && !(this.menuOpen && this.pauseView === 'navigate')) {
+        e.preventDefault();
+        this.openNavigate();
+      }
       return;
     }
     if (e.key === 'Tab') {

@@ -33,16 +33,25 @@ export class Minimap {
   private wx = 0;
   private wy = 0;
   private heading = 0;
+  // route overlay (unfiltered canvas above the inverted tiles)
+  private rcanvas: HTMLCanvasElement;
+  private rctx: CanvasRenderingContext2D;
+  private route: Float64Array | null = null;
+  private routeFrom = 0;
+  private dest: { mx: number; my: number } | null = null;
 
   constructor(onClick: () => void) {
     this.tiles = osmTiles();
     this.canvas = h('canvas', { class: 'wd-mini-canvas' });
     this.ctx = this.canvas.getContext('2d')!;
     this.north = h('div', { class: 'wd-mini-n', text: 'N' });
+    this.rcanvas = h('canvas', { class: 'wd-mini-route' });
+    this.rctx = this.rcanvas.getContext('2d')!;
     const btn = h(
       'button',
       { class: 'wd-mini-disc', type: 'button', 'aria-label': 'Open the big map (M)', title: 'Map (M)' },
       this.canvas,
+      this.rcanvas,
       h('span', {
         class: 'wd-mini-car',
         html: '<svg viewBox="-20 -20 40 40" width="100%" height="100%"><circle r="16" fill="rgba(56,189,248,.18)"/><path d="M0-11L8 9 0 5-8 9z" fill="#38bdf8" stroke="#fff" stroke-width="2.2" stroke-linejoin="round"/></svg>',
@@ -61,9 +70,26 @@ export class Minimap {
     this.dpr = Math.min(2, window.devicePixelRatio || 1);
     this.size = Math.max(1, Math.round(r.width));
     this.canvas.width = this.canvas.height = Math.round(this.size * this.dpr);
+    this.rcanvas.width = this.rcanvas.height = this.canvas.width;
     this.dirty = true;
     this.lwx = NaN;
     this.draw();
+  }
+
+  /** Route as flat normalised-mercator [mx, my, …] (null = none) + destination. */
+  setRoute(merc: Float64Array | null, dest: { mx: number; my: number } | null): void {
+    this.route = merc;
+    this.dest = dest;
+    this.routeFrom = 0;
+    this.dirty = true;
+  }
+
+  /** Trim the driven part: index (+fraction) of the car's position on the route. */
+  setProgress(i: number): void {
+    const q = Math.floor(i);
+    if (q === this.routeFrom) return;
+    this.routeFrom = q;
+    this.dirty = true;
   }
 
   update(lat: number, lon: number, headingDeg: number, speedMs: number, dt: number): void {
@@ -136,11 +162,106 @@ export class Minimap {
         }
       }
     }
+    this.drawRoute(rm);
+  }
+
+  private drawRoute(rm: number): void {
+    const c = this.rctx;
+    const size = this.size;
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.clearRect(0, 0, this.rcanvas.width, this.rcanvas.height);
+    const route = this.route;
+    if (!route && !this.dest) return;
+    const r = size / 2;
+    const zs = this.zoomScale;
+    const k = TILE * N;
+    const wx = this.wx;
+    const wy = this.wy;
+    const rot = (-this.heading * Math.PI) / 180;
+    const cos = Math.cos(rot);
+    const sin = Math.sin(rot);
+    c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    if (route && route.length >= 4) {
+      c.save();
+      c.translate(r, r);
+      c.rotate(rot);
+      c.scale(1 / zs, 1 / zs);
+      c.beginPath();
+      const lim = rm * 1.2;
+      const n = route.length / 2;
+      const from = Math.max(0, Math.min(n - 1, this.routeFrom));
+      // starts at the car (the driven part is trimmed); segments fully on one side outside the view are skipped
+      c.moveTo(0, 0);
+      let pen = true;
+      let px = 0;
+      let py = 0;
+      for (let i = from + 1; i < n; i++) {
+        const x = route[2 * i] * k - wx;
+        const y = route[2 * i + 1] * k - wy;
+        const skip = (x < -lim && px < -lim) || (x > lim && px > lim) || (y < -lim && py < -lim) || (y > lim && py > lim);
+        if (skip) pen = false;
+        else {
+          if (!pen) c.moveTo(px, py);
+          c.lineTo(x, y);
+          pen = true;
+        }
+        px = x;
+        py = y;
+      }
+      c.lineJoin = 'round';
+      c.lineCap = 'round';
+      c.strokeStyle = 'rgba(8, 28, 74, 0.85)';
+      c.lineWidth = 8.5 * zs;
+      c.stroke();
+      c.strokeStyle = '#4f93ff';
+      c.lineWidth = 5 * zs;
+      c.stroke();
+      c.restore();
+    }
+    const d = this.dest;
+    if (d) {
+      // destination pin, upright, clamped to the rim when outside
+      const dx = (d.mx * k - wx) / zs;
+      const dy = (d.my * k - wy) / zs;
+      let sx = dx * cos - dy * sin;
+      let sy = dx * sin + dy * cos;
+      const len = Math.hypot(sx, sy);
+      const max = r - 14;
+      const out = len > max;
+      if (out) {
+        sx *= max / len;
+        sy *= max / len;
+      }
+      drawPin(c, r + sx, r + sy + (out ? 8 : 0), out ? 0.7 : 0.9);
+    }
   }
 
   dispose(): void {
+    this.route = null;
     this.ro.disconnect();
     this.offLoad();
     this.el.remove();
   }
+}
+
+/** Destination pin glyph (tip at x,y). */
+export function drawPin(ctx: CanvasRenderingContext2D, x: number, y: number, s: number): void {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(s, s);
+  ctx.fillStyle = '#ff5a36';
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.bezierCurveTo(-4, -10, -11, -14, -11, -22);
+  ctx.arc(0, -22, 11, Math.PI, 0);
+  ctx.bezierCurveTo(11, -14, 4, -10, 0, 0);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.arc(0, -22, 4.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
 }

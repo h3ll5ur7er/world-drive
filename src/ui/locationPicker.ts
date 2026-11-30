@@ -54,6 +54,10 @@ export interface PickerOptions {
   /** primary action when Enter is pressed outside the search box / on a confirmed selection */
   onSubmit?: () => void;
   idPrefix: string;
+  /** caption under the preview map */
+  hint?: string;
+  /** accessible label of the preview map */
+  mapLabel?: string;
 }
 
 export class LocationPicker {
@@ -122,7 +126,7 @@ export class LocationPicker {
       centerPin: true,
       minZoom: 3,
       maxZoom: 18,
-      label: 'Start point preview. Drag the map to fine-tune the exact start point; plus and minus zoom.',
+      label: opt.mapLabel ?? 'Start point preview. Drag the map to fine-tune the exact start point; plus and minus zoom.',
       onMove: (lat, lon) => this.onMapMove(lat, lon),
     });
     this.map.setView(opt.initial.lat, opt.initial.lon, 15);
@@ -161,7 +165,7 @@ export class LocationPicker {
         'div',
         { class: 'wd-preview' },
         this.map.el,
-        h('div', { class: 'wd-preview-hint', text: 'Drag to fine-tune · the car starts on the nearest road' }),
+        h('div', { class: 'wd-preview-hint', text: opt.hint ?? 'Drag to fine-tune · the car starts on the nearest road' }),
       ),
       h(
         'div',

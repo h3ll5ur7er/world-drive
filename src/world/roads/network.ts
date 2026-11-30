@@ -66,6 +66,11 @@ export interface Edge {
   /** edge end (edgeId*2+end) continuing straight on at the start / end node, or -1: rows there share a mitred tangent */
   p0: number;
   p1: number;
+  /** OSM metadata of the source way (graph export) */
+  sub: string;
+  ramp: boolean;
+  /** built from a closed one-way ring (roundabout) */
+  ring: boolean;
 }
 
 export interface NetNode {
@@ -161,7 +166,7 @@ export class RoadNet {
     }
     const clipThr = maxOver > 3 ? maxOver - 1.5 : Infinity;
 
-    interface Way { style: RoadStyle; f: RoadFeature; pts: number[]; oneway: 0 | 1; keys: number[] }
+    interface Way { style: RoadStyle; f: RoadFeature; pts: number[]; oneway: 0 | 1; keys: number[]; ring: boolean }
     const ways: Way[] = [];
     const nodeMap = new Map<string, number>();
     const nodes = this.nodes;
@@ -183,6 +188,7 @@ export class RoadNet {
       let f = f0;
       const p = f.points;
       const np = p.length;
+      const closed = np >= 8 && p[0] === p[np - 2] && p[1] === p[np - 1];
       // roundabouts come as closed two-way rings: make them counter-clockwise one-way loops
       if (np >= 16 && p[0] === p[np - 2] && p[1] === p[np - 1] && f.oneway === 0 && f.brunnel === 'none' &&
         f.cls !== 'path' && f.cls !== 'rail' && f.cls !== 'transit' && f.cls !== 'pier' && f.cls !== 'track') {
@@ -215,7 +221,7 @@ export class RoadNet {
         keys.push(id);
         nodes[id].count += end ? 1 : 2;
       }
-      ways.push({ style, f, pts, oneway, keys });
+      ways.push({ style, f, pts, oneway, keys, ring: closed && oneway === 1 && style.kind === 'road' });
     }
     // split at shared interior vertices
     interface Piece { w: Way; pts: number[]; n0: number; n1: number }
@@ -326,6 +332,9 @@ export class RoadNet {
         sink: null,
         p0: -1,
         p1: -1,
+        sub: w.f.subclass,
+        ramp: w.f.ramp,
+        ring: w.ring,
       });
     }
     // rebuild node ends for edges
@@ -699,6 +708,12 @@ export class RoadNet {
         const t = ((cx - ax) * r2z - (cz - az) * r2x) / den;
         const u = ((cx - ax) * r1z - (cz - az) * r1x) / den;
         if (t < 0 || t > 1 || u < 0 || u > 1) return;
+        // a road attached to the bridge / tunnel end touches it at their shared node: not a crossing
+        for (const nid of [e.n0, e.n1]) {
+          if (f.n0 !== nid && f.n1 !== nid) continue;
+          const nd = this.nodes[nid];
+          if (Math.hypot(ax + r1x * t - nd.x, az + r1z * t - nd.z) < 0.05) return;
+        }
         const hc = this.sh0[k2] + (this.sh1[k2] - this.sh0[k2]) * u;
         let clr: number;
         if (bridge) {

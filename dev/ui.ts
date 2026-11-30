@@ -2,10 +2,16 @@
 // URL params: ?state=start|loading|drive|pause|settings|controls|map|location
 //   &speed=kmh &rpm= &gear=-1..6 &trans=manual|manual-autoclutch|automatic &ind=left|right|hazard
 //   &hint=text &mobile=1 &static=1 (freeze animation) &stalled=1 &lights=1 &hand=1 &q=search-text
+//   state=navigate (pause menu "Navigate to…" view)   &pin=1 (map: pre-select a point)
+//   &nav=turn|roundabout|fork|then|arrive|reroute|uturn|merge|exit (fake route + guidance card) &units=mph
 import * as THREE from 'three';
 import { DEFAULT_CAR, DEFAULT_START, SOURCES } from '../src/core/config';
 import type { IndicatorState, TransmissionMode, VehicleTelemetry, WheelTelemetry } from '../src/core/types';
 import { UI, loadSettings, type HudFrame } from '../src/ui';
+import { GeoFrame } from '../src/core/geo';
+import type { NavGuidance } from '../src/nav';
+import { routeFromOsrm, type OsrmResponse } from '../src/nav/route';
+import thunLocal from '../src/nav/fixtures/thun-local.json';
 
 const P = new URLSearchParams(location.search);
 const state = P.get('state') ?? 'drive';
@@ -99,6 +105,7 @@ const tel: VehicleTelemetry = {
 if (tel.stalled) tel.engineRunning = false;
 
 const settings = loadSettings();
+if (P.get('units') === 'mph' || P.get('units') === 'kmh') settings.units = P.get('units') as 'kmh' | 'mph';
 const root = document.getElementById('ui')!;
 const ui = new UI(root, settings, {
   onStart: (p) => {
@@ -115,6 +122,14 @@ const ui = new UI(root, settings, {
   },
   onPauseChange: (p) => console.log('onPauseChange', p),
   onResetCar: () => console.log('onResetCar'),
+  onNavigate: (p) => {
+    console.log('onNavigate', JSON.stringify(p));
+    if (p) startFakeNav('turn', p.name);
+    else {
+      ui.setRoute(null, null);
+      ui.setGuidance(null);
+    }
+  },
 });
 if (P.get('mobile') === '1') root.classList.add('wd-touch');
 ui.setAttribution(
@@ -174,8 +189,7 @@ switch (state) {
     enterDrive();
     ui.setPaused(true);
     if (state !== 'pause') {
-      const idx = { location: 2, settings: 4, controls: 5 }[state];
-      document.querySelectorAll<HTMLButtonElement>('.wd-view-main .wd-menu-item')[idx!].click();
+      document.querySelector<HTMLButtonElement>(`.wd-view-main .wd-menu-item[data-item="${state}"]`)!.click();
       if (state === 'location' && P.get('q')) {
         setTimeout(() => {
           const inp = document.querySelector<HTMLInputElement>('.wd-view-loc .wd-search-input')!;
@@ -186,6 +200,9 @@ switch (state) {
     }
     break;
   case 'map':
+    enterDrive();
+    break;
+  case 'navigate':
     enterDrive();
     break;
   default:
@@ -218,8 +235,9 @@ function step(now: number) {
     tel.brakeLights = tel.brake > 0.05;
     blinkT += dt;
     tel.indicatorLit = frozen ? true : blinkT % 0.8 < 0.4;
-    heading = (heading + tel.steer * dt * 12 + 360) % 360;
-    const d = tel.speed * dt;
+    const parked = !!P.get('nav') || P.get('nav') === '';
+    if (!parked) heading = (heading + tel.steer * dt * 12 + 360) % 360;
+    const d = parked ? 0 : tel.speed * dt;
     lat += (Math.cos((heading * Math.PI) / 180) * d) / 111320;
     lon += (Math.sin((heading * Math.PI) / 180) * d) / (111320 * Math.cos((lat * Math.PI) / 180));
     frame.lat = lat;
@@ -232,6 +250,83 @@ function step(now: number) {
 }
 requestAnimationFrame(step);
 
-if (state === 'map') setTimeout(() => ui.toggleBigMap(true), 300);
+if (state === 'map')
+  setTimeout(() => {
+    ui.toggleBigMap(true);
+    if (P.get('pin') === '1') {
+      // pan a little north-east with the keyboard and pick the centre (Enter)
+      const c = document.querySelector<HTMLCanvasElement>('.wd-big .wd-map-canvas')!;
+      for (const key of ['ArrowUp', 'ArrowUp', 'ArrowRight', 'ArrowRight', 'ArrowRight', 'Enter']) c.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    }
+    if (P.get('fit') === '1') document.querySelector<HTMLButtonElement>('.wd-big-foot [title="Show the whole route"]')?.click();
+  }, 300);
+if (state === 'navigate') setTimeout(() => ui.openNavigate(), 100);
+
+// ───── fake navigation (route from a recorded OSRM response) ─────
+function startFakeNav(kind: string, destName = 'Ziegeleistrasse, Thun') {
+  const frame = new GeoFrame(DEFAULT_START.lat, DEFAULT_START.lon);
+  const route = routeFromOsrm(thunLocal as unknown as OsrmResponse, frame);
+  // car 600 m along the route
+  const along = 600;
+  let i = 0;
+  while (i < route.length - 2 && route.cum[i + 1] < along) i++;
+  const t = (along - route.cum[i]) / Math.max(1e-6, route.cum[i + 1] - route.cum[i]);
+  lat = route.ll[2 * i] + (route.ll[2 * i + 2] - route.ll[2 * i]) * t;
+  lon = route.ll[2 * i + 1] + (route.ll[2 * i + 3] - route.ll[2 * i + 1]) * t;
+  heading = (Math.atan2(route.x[i + 1] - route.x[i], -(route.z[i + 1] - route.z[i])) * 180) / Math.PI;
+  frame0.lat = lat;
+  frame0.lon = lon;
+  frame0.headingDeg = heading;
+  const last = route.ll.length / 2 - 1;
+  ui.setRoute(route.latLonList(), { lat: route.ll[2 * last], lon: route.ll[2 * last + 1], name: destName });
+  const g: NavGuidance = {
+    maneuver: 'turn',
+    modifier: 'left',
+    exit: 0,
+    distance: 180,
+    street: 'Seestrasse',
+    text: 'Turn left onto Seestrasse',
+    remainingDistance: route.distance - along,
+    remainingTime: route.remainingTime(along, route.stepAt(along)),
+    destination: destName,
+    rerouting: false,
+    arrived: false,
+    drivingSide: 'right',
+    progressIndex: i + t,
+    thenManeuver: '',
+    thenModifier: '',
+  };
+  const set = (o: Partial<NavGuidance>) => Object.assign(g, o);
+  switch (kind) {
+    case 'roundabout':
+      set({ maneuver: 'roundabout', modifier: 'slight right', exit: 2, distance: 320, street: 'Burgstrasse (6)', text: 'At the roundabout, take the 2nd exit onto Burgstrasse (6)' });
+      break;
+    case 'fork':
+      set({ maneuver: 'fork', modifier: 'slight left', distance: 1240, street: 'towards Bern, Kiesen', text: 'Keep left at the fork towards Bern, Kiesen' });
+      break;
+    case 'then':
+      set({ maneuver: 'turn', modifier: 'right', distance: 60, street: 'Bahnhofstrasse', text: 'Turn right onto Bahnhofstrasse', thenManeuver: 'turn', thenModifier: 'sharp left' });
+      break;
+    case 'uturn':
+      set({ maneuver: 'turn', modifier: 'uturn', distance: 25, street: 'Frutigenstrasse', text: 'Make a U-turn onto Frutigenstrasse' });
+      break;
+    case 'merge':
+      set({ maneuver: 'merge', modifier: 'slight left', distance: 450, street: 'A6', text: 'Merge left onto A6' });
+      break;
+    case 'exit':
+      set({ maneuver: 'off ramp', modifier: 'slight right', distance: 800, street: 'towards Spiez, Faulensee', text: 'Take the exit towards Spiez, Faulensee' });
+      break;
+    case 'arrive':
+      set({ maneuver: 'arrive', modifier: '', distance: 0, street: destName, text: `You have arrived at ${destName}`, arrived: true, remainingDistance: 0, remainingTime: 0 });
+      break;
+    case 'reroute':
+      set({ rerouting: true });
+      break;
+  }
+  ui.setGuidance(g);
+  (window as unknown as { navGuidance: NavGuidance }).navGuidance = g;
+}
+const frame0 = frame;
+if (P.get('nav')) startFakeNav(P.get('nav')!);
 // give tiles a moment to load before screenshots
 setTimeout(() => ((window as unknown as { __ready: boolean }).__ready = true), state === 'start' || state === 'map' || state === 'location' || state === 'drive' ? 2500 : 600);

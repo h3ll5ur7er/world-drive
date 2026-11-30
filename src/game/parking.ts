@@ -9,10 +9,12 @@
  */
 import type RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
-import type { CarSpec, GroundHit, VehicleTelemetry, WheelTelemetry } from '../core/types';
-import { Surface, makeGroundHit } from '../core/types';
+import type { CarSpec, GroundHit, VehicleTelemetry } from '../core/types';
+import { makeGroundHit } from '../core/types';
 import type { RoadSpawn } from '../world/roads';
-import { CarVisual } from '../car';
+import { BayExercise } from './bayParking';
+import type { BayAttempt, PerpBay } from './bayGeom';
+import { PALETTE, disposeParked, makeParkedCar, seatCar, walkStations, type Parked } from './parkingShared';
 import {
   DEG,
   angDiff,
@@ -31,7 +33,6 @@ import {
   scoreAttempt,
   type AttemptResult,
   type BayFrame,
-  type Station,
 } from './parkingGeom';
 
 /** What the exercise needs from the game. */
@@ -69,7 +70,6 @@ const MIN_AHEAD = 16; // nearest start of the stretch (m)
 const KERB_GAP = 0.25; // parked cars: body ↔ kerb (m)
 const ROOM_AHEAD = 8; // free road past the front car to pull up alongside (m)
 const END_DIST = 200; // auto-end beyond this distance from the bay (m)
-const PALETTE = [0x2d4f7a, 0x9a9da2, 0x1d1d1f, 0xe8e6df, 0x51606b, 0x6b2a2a, 0x3f5a3a, 0xc8c2b0];
 const FILL_IDLE = new THREE.Color(0x3fa0ff);
 const FILL_INSIDE = new THREE.Color(0x35e06a);
 const FILL_BAD = new THREE.Color(0xff5a3a);
@@ -100,13 +100,6 @@ type Phase =
   | 'insideHandbrake'
   | 'done';
 
-interface Parked {
-  car: CarVisual;
-  tel: VehicleTelemetry;
-  body: RAPIER.RigidBody;
-  corners: Float64Array;
-}
-
 /** 'parallel' = kerb-side parallel parking, 'bay' = reversing into a perpendicular bay */
 export type ParkingKind = 'parallel' | 'bay';
 
@@ -122,6 +115,12 @@ export class ParkingPractice {
   private mats: THREE.Material[] = [];
   private fillMat: THREE.MeshBasicMaterial | null = null;
   private bay: BayFrame | null = null;
+  /** the reverse-bay exercise while one is active (it owns its own scene objects) */
+  private bayEx: BayExercise | null = null;
+  /** candidates the last bay-parking search looked at (debugging) */
+  bayLog: readonly string[] = [];
+  /** last scored bay-parking attempt */
+  lastBayResult: (BayAttempt & { score: number }) | null = null;
   private bayHeading = 0;
   private roadY = 0;
   private level = 0;
@@ -189,16 +188,32 @@ export class ParkingPractice {
 
   /** true while an exercise is set up */
   get active(): boolean {
-    return this.bay !== null;
+    return this.bay !== null || this.bayEx !== null;
+  }
+
+  /** kind of the active exercise (null if none) */
+  get kind(): ParkingKind | null {
+    return this.bayEx ? 'bay' : this.bay ? 'parallel' : null;
+  }
+
+  /** target bay of an active bay-parking exercise (read-only; for debugging / tests) */
+  get perpBay(): Readonly<PerpBay> | null {
+    return this.bayEx ? this.bayEx.perpBay : null;
+  }
+
+  /** live pose analysis of the active bay exercise */
+  get bayDebug(): BayExercise['debug'] | null {
+    return this.bayEx ? this.bayEx.debug : null;
   }
 
   /** true once the current attempt has been scored (the scene stays until K) */
   get isFinished(): boolean {
-    return this.finished;
+    return this.bayEx ? this.bayEx.finished : this.finished;
   }
 
   /** current difficulty name ('easy' | 'medium' | 'hard') */
   get levelName(): string {
+    if (this.bayEx) return this.bayEx.levelName;
     return PARKING_LEVELS[this.active ? this.level : sessionLevel].name;
   }
 
@@ -208,41 +223,31 @@ export class ParkingPractice {
   }
 
   /** Set up a new exercise near the car (or the next variant if one is active). Returns false if no suitable spot was found. */
-  start(tel: VehicleTelemetry, _kind: ParkingKind = 'parallel'): boolean {
+  start(tel: VehicleTelemetry, kind: ParkingKind = 'parallel'): boolean {
     if (this.active) this.stop();
     const ctx = this.ctx;
+    if (kind === 'bay') {
+      const ex = new BayExercise(ctx, this.kerbRight, this.hit);
+      if (!ex.start(tel)) {
+        this.bayLog = ex.searchLog;
+        ex.dispose();
+        return false;
+      }
+      this.bayLog = ex.searchLog;
+      this.bayEx = ex;
+      return true;
+    }
     const spec = ctx.spec;
     const p = tel.position;
-    const road = ctx.nearestRoad(p.x, p.z, 40, true) ?? ctx.nearestRoad(p.x, p.z, 40, false);
-    if (!road) return false;
-    const streetsOnly = ctx.nearestRoad(p.x, p.z, 40, true) !== null;
-
     const level = sessionLevel;
     const carL = spec.length;
     const gap = carL * PARKING_LEVELS[level].factor;
     const need = 0.5 + carL * 2 + gap + ROOM_AHEAD;
 
     // ── walk ahead along the road, probing the kerb ──
-    const stations: Station[] = [];
     const count = Math.ceil((LOOK_AHEAD + need) / STEP) + 2;
-    let px = road.x, pz = road.z, ph = road.heading;
-    stations.push(this.station(road.x, road.z, road.y, road.heading));
-    for (let i = 1; i < count; i++) {
-      const qx = px + Math.sin(ph) * STEP, qz = pz - Math.cos(ph) * STEP;
-      const r = ctx.nearestRoad(qx, qz, 4, streetsOnly);
-      // `r.dist` is measured to the centreline; what matters is that the lane point continues our lane
-      // (on wide roads the lane itself is > 1.5 m from the centreline)
-      if (!r || Math.hypot(r.x - qx, r.z - qz) > 1.5 || r.cls === 'track' || Math.abs(angDiff(r.heading, ph)) > 20 * DEG) {
-        stations.push({ x: qx, z: qz, y: stations[i - 1].y, heading: ph, kerb: NaN });
-        px = qx;
-        pz = qz;
-        continue;
-      }
-      stations.push(this.station(r.x, r.z, r.y, r.heading));
-      px = r.x;
-      pz = r.z;
-      ph = r.heading;
-    }
+    const stations = walkStations(ctx, p.x, p.z, this.kerbRight, this.hit, count, STEP);
+    if (!stations) return false;
     const st = findStretch(stations, { step: STEP, kerbRight: this.kerbRight, need, minStart: MIN_AHEAD, maxStart: LOOK_AHEAD });
     if (!st) return false;
 
@@ -270,7 +275,7 @@ export class ParkingPractice {
       const u = uCar + (Math.random() - 0.5) * 0.08;
       const x = bayX(bay, a, u), z = bayZ(bay, a, u);
       const color = PALETTE[(c0 + 1 + k * 3) % PALETTE.length];
-      this.parked.push(this.makeParked(x, z, st.heading, color, k));
+      this.parked.push(makeParkedCar(ctx, root, x, z, st.heading, this.roadY, color, k, this.hit));
     }
     this.buildMarkings(bay);
 
@@ -286,11 +291,12 @@ export class ParkingPractice {
 
   /** Remove the exercise. */
   stop(): void {
-    for (const pk of this.parked) {
-      pk.car.dispose();
-      this.ctx.physics.removeRigidBody(pk.body);
+    if (this.bayEx) {
+      if (this.bayEx.lastResult) this.lastBayResult = this.bayEx.lastResult;
+      this.bayEx.dispose();
+      this.bayEx = null;
     }
-    this.parked.length = 0;
+    disposeParked(this.ctx, this.parked);
     for (const g of this.geoms) g.dispose();
     for (const m of this.mats) m.dispose();
     this.geoms.length = 0;
@@ -305,6 +311,12 @@ export class ParkingPractice {
 
   /** Per rendered frame while driving. */
   update(tel: VehicleTelemetry, dt: number): void {
+    if (this.bayEx) {
+      const alive = this.bayEx.update(tel, dt);
+      if (this.bayEx.lastResult) this.lastBayResult = this.bayEx.lastResult;
+      if (!alive) this.stop();
+      return;
+    }
     const bay = this.bay;
     if (!bay) return;
     const ctx = this.ctx;
@@ -398,6 +410,7 @@ export class ParkingPractice {
 
   /** One-line instruction / status for the HUD hint line ('' if none). */
   get hint(): string {
+    if (this.bayEx) return this.bayEx.hint;
     return this.bay ? this.hintText : '';
   }
 
@@ -572,74 +585,6 @@ export class ParkingPractice {
     return bayU(bay, x, z) - ww;
   }
 
-  /** Probe the kerb from a lane point. */
-  private station(x: number, z: number, y: number, heading: number): Station {
-    const ctx = this.ctx;
-    const hit = this.hit;
-    const sgn = this.kerbRight ? 1 : -1;
-    const sx = Math.cos(heading) * sgn, sz = Math.sin(heading) * sgn;
-    const s: Station = { x, z, y, heading, kerb: NaN };
-    // paved roads only (no gravel / forest tracks)
-    if (!ctx.sample(x, z, hit, y + 0.5) || !hit.onRoad || hit.surface !== Surface.Asphalt || Math.abs(hit.height - y) > 0.5) return s;
-    let t = 0.1;
-    for (; t < 4.6; t += 0.1) {
-      if (!ctx.sample(x + sx * t, z + sz * t, hit, y + 0.5)) return s;
-      if (!hit.onRoad) break;
-    }
-    if (t >= 4.6) return s;
-    // refine
-    let lo = t - 0.1, hi = t;
-    for (let k = 0; k < 6; k++) {
-      const m = (lo + hi) / 2;
-      ctx.sample(x + sx * m, z + sz * m, hit, y + 0.5);
-      if (hit.onRoad) lo = m;
-      else hi = m;
-    }
-    // road height at the edge vs ground just beyond: a big drop means a bridge / wall / embankment
-    ctx.sample(x + sx * (lo - 0.05), z + sz * (lo - 0.05), hit, y + 0.5);
-    const hr = hit.height;
-    ctx.sample(x + sx * (hi + 0.5), z + sz * (hi + 0.5), hit, y + 0.5);
-    if (Math.abs(hit.height - hr) > 0.4) return s;
-    s.kerb = (lo + hi) / 2;
-    return s;
-  }
-
-  /** A static parked car seated on the ground, with a fixed collider. */
-  private makeParked(x: number, z: number, heading: number, color: number, k: number): Parked {
-    const ctx = this.ctx;
-    const spec = ctx.spec;
-    const R = ctx.rapier;
-    const tel = makeStaticTelemetry(spec);
-    seatCar(tel, x, z, heading, this.roadY, spec, ctx, this.hit);
-    const plate = `BE ${100000 + Math.floor(Math.random() * 899999)}`;
-    const car = new CarVisual(spec, { color, mirrors: false, plate });
-    car.group.name = `parking-car-${k}`;
-    // nobody sits in a parked car
-    const interior = (car as unknown as { interior?: { driver?: THREE.Object3D } }).interior;
-    if (interior?.driver) interior.driver.visible = false;
-    car.update(tel, 0);
-    this.root!.add(car.group);
-
-    // fixed collider: body box from just above the ground to roof height
-    const yRest = -spec.height / 2 + spec.rideHeight;
-    const groundLocal = yRest - spec.wheelRadius;
-    const top = groundLocal + 1.45;
-    const bottom = groundLocal + 0.15;
-    const body = ctx.physics.createRigidBody(
-      R.RigidBodyDesc.fixed()
-        .setTranslation(tel.position.x, tel.position.y, tel.position.z)
-        .setRotation({ x: tel.quaternion.x, y: tel.quaternion.y, z: tel.quaternion.z, w: tel.quaternion.w }),
-    );
-    ctx.physics.createCollider(
-      R.ColliderDesc.cuboid(spec.width / 2, (top - bottom) / 2, spec.length / 2)
-        .setTranslation(0, (top + bottom) / 2, 0)
-        .setFriction(0.6),
-      body,
-    );
-    const corners = carCorners(x, z, heading, spec.length / 2, spec.width / 2, new Float64Array(8));
-    return { car, tel, body, corners };
-  }
-
   /** Bay outline + translucent fill + two cones, draped on the road surface. */
   private buildMarkings(bay: BayFrame): void {
     const ctx = this.ctx;
@@ -757,72 +702,4 @@ export class ParkingPractice {
   }
 }
 
-// ───────────────────────────── helpers ─────────────────────────────
-
-function makeStaticTelemetry(spec: CarSpec): VehicleTelemetry {
-  const wheel = (): WheelTelemetry => ({
-    position: new THREE.Vector3(), spin: Math.random() * 6, steer: 0, compression: 0.4, onGround: true, surface: 0,
-    slipRatio: 0, slipAngle: 0, skid: 0,
-  });
-  return {
-    spec, position: new THREE.Vector3(), quaternion: new THREE.Quaternion(), velocity: new THREE.Vector3(),
-    angularVelocity: new THREE.Vector3(), speed: 0, accelLong: 0, accelLat: 0, rpm: 0, gear: 0, engineRunning: false,
-    stalled: false, engineLoad: 0, transmission: 'manual', throttle: 0, brake: 0, clutch: 0, handbrake: 1, steer: 0,
-    indicators: 'off', indicatorLit: false, headlights: false, brakeLights: false, reverseLights: false, horn: false,
-    wheels: [wheel(), wheel(), wheel(), wheel()], odometer: 0, impact: 0,
-  };
-}
-
-const _m = new THREE.Matrix4();
-const _R = new THREE.Vector3();
-const _N = new THREE.Vector3();
-const _B = new THREE.Vector3();
-
-/**
- * Seat a car at rest on the ground (same contact-plane fit as Vehicle.teleport):
- * pitch/roll follow the four tyre contact points, wheels touch the surface.
- */
-export function seatCar(
-  tel: VehicleTelemetry,
-  x: number,
-  z: number,
-  heading: number,
-  yHint: number,
-  spec: CarSpec,
-  ground: { sample(x: number, z: number, out: GroundHit, yHint?: number): boolean },
-  hit: GroundHit,
-): void {
-  const fx = Math.sin(heading), fz = -Math.cos(heading);
-  const rx = -fz, rz = fx;
-  const mx = [-spec.track / 2, spec.track / 2, -spec.track / 2, spec.track / 2];
-  const mz = [-spec.wheelbase / 2, -spec.wheelbase / 2, spec.wheelbase / 2, spec.wheelbase / 2];
-  const wx: number[] = [], wy: number[] = [], wz: number[] = [];
-  let sum = 0;
-  for (let i = 0; i < 4; i++) {
-    wx[i] = x + rx * mx[i] - fx * mz[i];
-    wz[i] = z + rz * mx[i] - fz * mz[i];
-    const ok = ground.sample(wx[i], wz[i], hit, yHint + 1);
-    wy[i] = ok && Math.abs(hit.height - yHint) < 2 ? hit.height : yHint;
-    sum += wy[i];
-  }
-  // plane normal from the diagonals (1→2) × (0→3)
-  const ax = wx[1] - wx[2], ay = wy[1] - wy[2], az = wz[1] - wz[2];
-  const bx = wx[0] - wx[3], by = wy[0] - wy[3], bz = wz[0] - wz[3];
-  let nx = by * az - bz * ay, ny = bz * ax - bx * az, nz = bx * ay - by * ax;
-  if (ny < 0) { nx = -nx; ny = -ny; nz = -nz; }
-  const l = Math.hypot(nx, ny, nz) || 1;
-  nx /= l; ny /= l; nz /= l;
-  if (ny < 0.5) { nx = 0; ny = 1; nz = 0; }
-  _N.set(nx, ny, nz);
-  _R.set(-fz * ny, fz * nx - fx * nz, fx * ny).normalize();
-  _B.crossVectors(_R, _N);
-  _m.makeBasis(_R, _N, _B);
-  tel.quaternion.setFromRotationMatrix(_m);
-  const yRest = -spec.height / 2 + spec.rideHeight;
-  const lift = spec.wheelRadius - yRest;
-  const gy = sum / 4;
-  tel.position.set(x + nx * lift, gy + ny * lift, z + nz * lift);
-  for (let i = 0; i < 4; i++) {
-    tel.wheels[i].position.set(mx[i], yRest, mz[i]).applyQuaternion(tel.quaternion).add(tel.position);
-  }
-}
+export { seatCar };

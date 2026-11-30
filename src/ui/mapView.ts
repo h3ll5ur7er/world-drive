@@ -11,6 +11,12 @@ import { osmTiles, type TileCache } from './tiles';
 export interface MapMarkers {
   car?: { mx: number; my: number; heading: number } | null;
   pin?: { mx: number; my: number } | null;
+  /** route as flat normalised-mercator [mx, my, …] */
+  route?: Float64Array | null;
+  /** index of the car on the route: the part before it is drawn dimmed */
+  routeFrom?: number;
+  /** navigation destination */
+  dest?: { mx: number; my: number } | null;
 }
 
 export interface MapViewOptions {
@@ -46,6 +52,7 @@ export class MapView {
   private moved = 0;
   private pinchDist = 0;
   markers: MapMarkers = {};
+  private pendingFit: [number, number, number, number, number] | null = null;
   private opt: MapViewOptions;
 
   constructor(opt: MapViewOptions = {}) {
@@ -111,6 +118,26 @@ export class MapView {
 
   focus(): void {
     this.canvas.focus();
+  }
+
+  /** Zoom/centre so that the mercator box [x0..x1]×[y0..y1] fits with `pad` px margin. */
+  fitMerc(x0: number, y0: number, x1: number, y1: number, pad = 40): void {
+    if (this.w < 50 || this.h < 50) {
+      // not laid out yet (just un-hidden): fit after the next resize
+      this.pendingFit = [x0, y0, x1, y1, pad];
+      return;
+    }
+    this.pendingFit = null;
+    const w = Math.max(40, this.w - 2 * pad);
+    const hh = Math.max(40, this.h - 2 * pad);
+    const dx = Math.max(1e-9, x1 - x0);
+    const dy = Math.max(1e-9, y1 - y0);
+    this.zoom = this.clampZoom(Math.floor(Math.log2(Math.min(w / (dx * TILE), hh / (dy * TILE))) * 4) / 4);
+    this.cx = (x0 + x1) / 2;
+    this.cy = (y0 + y1) / 2;
+    this.wrap();
+    this.requestDraw();
+    this.emitMove();
   }
 
   dispose(): void {
@@ -249,6 +276,7 @@ export class MapView {
     this.h = Math.max(1, Math.round(r.height));
     this.canvas.width = Math.round(this.w * this.dpr);
     this.canvas.height = Math.round(this.h * this.dpr);
+    if (this.pendingFit) this.fitMerc(...this.pendingFit);
     this.draw();
   }
 
@@ -312,6 +340,65 @@ export class MapView {
       if (dx < -world / 2) dx += world;
       return { x: w / 2 + dx * scale, y: h / 2 + (my * k - wy) * scale };
     };
+    const route = this.markers.route;
+    if (route && route.length >= 4) {
+      const n = route.length / 2;
+      const from = Math.max(0, Math.min(n - 1, Math.floor(this.markers.routeFrom ?? 0)));
+      const trace = (i0: number, i1: number) => {
+        ctx.beginPath();
+        let px = NaN;
+        let py = NaN;
+        for (let i = i0; i <= i1; i++) {
+          const p = toS(route[2 * i], route[2 * i + 1]);
+          // skip sub-pixel steps (long routes at low zoom)
+          if (i > i0 && i < i1 && Math.abs(p.x - px) + Math.abs(p.y - py) < 1.5) continue;
+          if (i === i0) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+          px = p.x;
+          py = p.y;
+        }
+      };
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      if (from > 0) {
+        trace(0, from + 1);
+        ctx.strokeStyle = 'rgba(90, 110, 140, 0.55)';
+        ctx.lineWidth = 5;
+        ctx.stroke();
+      }
+      trace(from, n - 1);
+      ctx.strokeStyle = 'rgba(10, 40, 110, 0.9)';
+      ctx.lineWidth = 8.5;
+      ctx.stroke();
+      ctx.strokeStyle = '#3d86ff';
+      ctx.lineWidth = 5.5;
+      ctx.stroke();
+      ctx.restore();
+    }
+    const dest = this.markers.dest;
+    if (dest) {
+      const p = toS(dest.mx, dest.my);
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      // chequered-flag destination marker
+      ctx.fillStyle = 'rgba(0,0,0,0.25)';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 6, 2.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#1b2230';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, -30);
+      ctx.stroke();
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, -30, 18, 12);
+      ctx.fillStyle = '#1b2230';
+      for (let r = 0; r < 2; r++) for (let c = 0; c < 3; c++) if ((r + c) % 2 === 0) ctx.fillRect(c * 6, -30 + r * 6, 6, 6);
+      ctx.strokeRect(0, -30, 18, 12);
+      ctx.restore();
+    }
     const pin = this.markers.pin;
     if (pin) {
       const p = toS(pin.mx, pin.my);

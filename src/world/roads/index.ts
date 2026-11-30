@@ -12,6 +12,8 @@
 import type * as THREE from 'three';
 import type { GroundHit, Quality, RoadClass, VectorChunk } from '../../core/types';
 import type { ElevationSource } from '../../data/elevation';
+import type { EdgeInput } from '../graph';
+import { buildGraphEdges } from './graphExport';
 import { HeightField } from './heightField';
 import { buildFillets, buildMeshes } from './mesh';
 import { RoadNet } from './network';
@@ -73,6 +75,9 @@ class RoadChunkImpl implements RoadChunk {
   private readonly classOf: RoadClass[];
   /** set by buildRoadChunk: spawn points use the left lane */
   leftHandTraffic = false;
+  private graphCache: EdgeInput[] | null = null;
+  /** ms spent in the last graphEdges() build (diagnostics) */
+  graphMs = 0;
 
   constructor(group: THREE.Group, net: RoadNet, q: RoadQueries, stats: RoadBuildStats, classOf: RoadClass[]) {
     this.group = group;
@@ -117,6 +122,15 @@ class RoadChunkImpl implements RoadChunk {
       name: e.name,
       dist: r.d,
     };
+  }
+
+  graphEdges(): EdgeInput[] {
+    if (!this.graphCache) {
+      const t0 = performance.now();
+      this.graphCache = buildGraphEdges(this.net);
+      this.graphMs = performance.now() - t0;
+    }
+    return this.graphCache;
   }
 
   dispose(): void {

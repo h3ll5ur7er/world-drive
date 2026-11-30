@@ -2071,6 +2071,319 @@
   }
 }
 
+/* ══════════════════════ NAVIGATION ══════════════════════ */
+.wd-mini-route {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  pointer-events: none;
+  z-index: 1;
+}
+.wd-nav {
+  position: absolute;
+  left: calc(var(--sal) + var(--pad));
+  top: calc(var(--sat) + var(--pad) + 52px);
+  width: 330px;
+  border-radius: 16px;
+  overflow: hidden;
+  background: var(--glass-strong);
+  border: 1px solid var(--line);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+  text-shadow: none;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+.wd-nav-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px 10px 10px;
+  background: linear-gradient(180deg, #1f74e8, #155bc4);
+  color: #fff;
+  transition: background 0.3s;
+}
+.wd-nav[data-state='rerouting'] .wd-nav-main {
+  background: linear-gradient(180deg, #8a6410, #6b4c0a);
+}
+.wd-nav[data-state='arrived'] .wd-nav-main {
+  background: linear-gradient(180deg, #13916a, #0c7353);
+}
+.wd-nav-ico {
+  flex: none;
+  width: 58px;
+  height: 58px;
+  color: #fff;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.35));
+}
+.wd-nav-ico svg {
+  display: block;
+}
+.wd-nav-spin {
+  transform-box: view-box;
+  transform-origin: center;
+  animation: wd-nav-spin 0.9s linear infinite;
+}
+@keyframes wd-nav-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.wd-nav-txt {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wd-nav-drow {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  font: 800 32px/1 var(--font);
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.wd-nav[data-state='rerouting'] .wd-nav-drow,
+.wd-nav[data-state='arrived'] .wd-nav-drow {
+  font-size: 22px;
+  letter-spacing: -0.01em;
+}
+.wd-nav-unit {
+  font-size: 17px;
+  font-weight: 700;
+  opacity: 0.85;
+}
+.wd-nav-unit:empty {
+  display: none;
+}
+.wd-nav-street {
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wd-nav-then {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 4px 6px 5px;
+  border-radius: 9px;
+  background: rgba(0, 0, 0, 0.24);
+  font: 700 9.5px/1 var(--font);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: rgba(255, 255, 255, 0.85);
+}
+.wd-nav-then-ico {
+  width: 26px;
+  height: 26px;
+  color: #fff;
+}
+.wd-nav-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 6px 7px 12px;
+}
+.wd-nav-sub {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.wd-nav-rem {
+  font-size: 14px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.wd-nav-rem:empty {
+  display: none;
+}
+.wd-nav-dest {
+  font-size: 12px;
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wd-nav-dest:empty {
+  display: none;
+}
+.wd-nav-x {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--dim);
+}
+.wd-nav-x:hover {
+  background: rgba(255, 69, 58, 0.25);
+  color: #fff;
+}
+.wd-nav-x .wd-icon {
+  width: 15px;
+  height: 15px;
+}
+.wd-touch .wd-nav-x {
+  width: 40px;
+  height: 40px;
+}
+.wd-menu-item.is-nav-end .wd-icon {
+  color: var(--warm);
+}
+.wd-btn-end .wd-icon {
+  color: var(--warm);
+}
+.wd-big-foot .wd-btn .wd-icon {
+  width: 16px;
+  height: 16px;
+}
+
+/* tablets: the card would collide with the road name under the compass */
+@media (max-width: 1000px) and (min-width: 641px) {
+  .wd-hud.is-nav .wd-loc {
+    display: none;
+  }
+}
+
+/* phones (portrait): the card replaces the compass bar at the top */
+@media (max-width: 640px) {
+  .wd-hud.is-nav .wd-top {
+    display: none;
+  }
+  .wd-nav {
+    left: calc(var(--sal) + var(--pad) + 50px);
+    right: calc(var(--sar) + var(--pad));
+    top: calc(var(--sat) + var(--pad));
+    width: auto;
+    border-radius: 13px;
+  }
+  .wd-touch .wd-nav {
+    left: calc(var(--sal) + var(--pad) + 56px);
+  }
+  .wd-nav-main {
+    gap: 9px;
+    padding: 6px 8px 6px 6px;
+  }
+  .wd-nav-ico {
+    width: 44px;
+    height: 44px;
+  }
+  .wd-nav-drow {
+    font-size: 25px;
+  }
+  .wd-nav[data-state='rerouting'] .wd-nav-drow,
+  .wd-nav[data-state='arrived'] .wd-nav-drow {
+    font-size: 18px;
+  }
+  .wd-nav-unit {
+    font-size: 14px;
+  }
+  .wd-nav-street {
+    font-size: 14px;
+  }
+  .wd-nav-then-ico {
+    width: 20px;
+    height: 20px;
+  }
+  .wd-nav-foot {
+    padding: 3px 4px 3px 9px;
+  }
+  .wd-nav-sub {
+    flex-direction: row;
+    gap: 6px;
+    align-items: baseline;
+  }
+  .wd-nav-rem {
+    font-size: 12px;
+  }
+  .wd-nav-dest {
+    font-size: 11px;
+  }
+  .wd-nav-x,
+  .wd-touch .wd-nav-x {
+    width: 28px;
+    height: 28px;
+    border: 0;
+    background: transparent;
+  }
+}
+
+/* phones (landscape): the card replaces the compass bar, centred at the top */
+@media (max-height: 500px) and (min-width: 641px) {
+  .wd-hud.is-nav .wd-top {
+    display: none;
+  }
+  .wd-nav {
+    left: 50%;
+    top: calc(var(--sat) + var(--pad));
+    width: min(380px, 46vw);
+    transform: translateX(-50%);
+    border-radius: 13px;
+  }
+  .wd-nav-main {
+    gap: 9px;
+    padding: 6px 8px 6px 6px;
+  }
+  .wd-nav-ico {
+    width: 42px;
+    height: 42px;
+  }
+  .wd-nav-drow {
+    font-size: 24px;
+  }
+  .wd-nav[data-state='rerouting'] .wd-nav-drow,
+  .wd-nav[data-state='arrived'] .wd-nav-drow {
+    font-size: 18px;
+  }
+  .wd-nav-unit {
+    font-size: 14px;
+  }
+  .wd-nav-street {
+    font-size: 14px;
+  }
+  .wd-nav-then-ico {
+    width: 20px;
+    height: 20px;
+  }
+  .wd-nav-foot {
+    padding: 3px 4px 3px 9px;
+  }
+  .wd-nav-sub {
+    flex-direction: row;
+    gap: 6px;
+    align-items: baseline;
+  }
+  .wd-nav-rem {
+    font-size: 12px;
+  }
+  .wd-nav-dest {
+    font-size: 11px;
+  }
+  .wd-nav-x,
+  .wd-touch .wd-nav-x {
+    width: 28px;
+    height: 28px;
+    border: 0;
+    background: transparent;
+  }
+  .wd-hud.is-nav .wd-hint {
+    top: calc(var(--sat) + var(--pad) + 96px);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .wd-root *,
   .wd-root *::before,
