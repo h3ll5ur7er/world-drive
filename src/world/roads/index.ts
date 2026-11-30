@@ -42,6 +42,11 @@ export interface RoadChunk {
   /** Nearest point on a car-drivable road within maxDist, in the correct (right-hand) lane, heading along the direction of travel. */
   /** `streetsOnly` skips driveways, parking aisles and tracks (used to pick a sensible spawn point). */
   nearestRoad(x: number, z: number, maxDist: number, streetsOnly?: boolean): RoadSpawn | null;
+  /**
+   * Ground to put back on top of covered tunnels (world-space triangles on the terrain lattice, at the height
+   * the terrain would have without the tunnel cut); drawn by the terrain module. Optional until implemented.
+   */
+  readonly tunnelLids?: THREE.BufferGeometry | null;
   /** Centrelines of this chunk for the routable world graph (see world/graph.ts). Optional until implemented. */
   graphEdges?(): import('../graph').EdgeInput[];
   dispose(): void;
@@ -152,7 +157,13 @@ class RoadChunkImpl implements RoadChunk {
 export function buildRoadChunk(
   vc: VectorChunk,
   elevation: ElevationSource,
-  opts: { terrainCellSize: number; quality: Quality; leftHandTraffic?: boolean },
+  opts: {
+    terrainCellSize: number;
+    quality: Quality;
+    leftHandTraffic?: boolean;
+    /** the (up to 8) neighbouring tiles' data, for context beyond the tile's own ~26 m buffer */
+    neighbours?: VectorChunk[];
+  },
 ): RoadChunk {
   const t0 = performance.now();
   const b = vc.bounds;

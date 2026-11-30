@@ -340,9 +340,15 @@ export class World implements GroundSampler {
     try {
       const b = this.frame.tileBounds(CHUNK_ZOOM, tx, ty);
       const m = this.tileSize * 0.9;
-      const [, vc] = await Promise.all([
+      // The 8 neighbouring vector tiles are needed too: bridges, tunnels and junctions near the border
+      // must come out the same in both chunks, which takes more context than the tile's own small buffer.
+      const around: Promise<VectorChunk | null>[] = [];
+      for (let dy = -1; dy <= 1; dy++)
+        for (let dx = -1; dx <= 1; dx++) if (dx || dy) around.push(this.vector.load(tx + dx, ty + dy));
+      const [, vc, neighbours] = await Promise.all([
         this.elevation.ensureArea(b.minX - m, b.minZ - m, b.maxX + m, b.maxZ + m),
         this.vector.load(tx, ty),
+        Promise.all(around),
       ]);
       if (this.disposed) return;
       if (!vc || !this.elevation.hasTile(tx, ty)) {
@@ -356,6 +362,7 @@ export class World implements GroundSampler {
         terrainCellSize: cell,
         quality,
         leftHandTraffic: this.leftHandTraffic,
+        neighbours: neighbours.filter((n): n is VectorChunk => n !== null),
       });
       await nextFrame();
       const water = buildWater(vc, this.elevation, { quality });
@@ -366,6 +373,9 @@ export class World implements GroundSampler {
         water.dispose();
         return;
       }
+      // Covered tunnels: the terrain is cut open along a tunnel; the roads module supplies the piece of
+      // ground that goes back on top, and the terrain draws it with its own surface so the hill looks intact.
+      if (roads.tunnelLids) this.terrain.addOverlay?.(tx, ty, roads.tunnelLids);
 
       const group = new THREE.Group();
       group.name = `chunk ${tx}/${ty}`;

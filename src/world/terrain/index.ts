@@ -141,6 +141,12 @@ export class Terrain {
     return p;
   }
 
+  /**
+   * Draw extra ground (e.g. the cover of a tunnel) with the same surface as chunk (tx,ty): `geometry` holds
+   * world-space positions on the terrain lattice. Removed together with the chunk. Optional until implemented.
+   */
+  addOverlay?: (tx: number, ty: number, geometry: THREE.BufferGeometry) => void;
+
   removeChunk(tx: number, ty: number): void {
     const key = `${tx},${ty}`;
     const c = this.chunks.get(key);
