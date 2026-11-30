@@ -215,7 +215,7 @@ export function buildRules(inp: BuildInput): RuleSet {
     const ci = Math.floor(x / 100), cj = Math.floor(z / 100);
     let sum = 0;
     for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) sum += dens.get(ck(ci + i, cj + j)) ?? 0;
-    return sum > 1800;
+    return sum > 1200;
   };
 
   lap();
@@ -330,7 +330,6 @@ export function buildRules(inp: BuildInput): RuleSet {
   const miniNodes = new Set<number>();
   const midSig: { e: GraphEdge; s: number; rank: number }[] = [];
   const crossPts: { e: GraphEdge; s: number; kind: 'zebra' | 'signals' }[] = [];
-  const wantPost = (n: number) => inp.tileMode(nodeOf(n)!.x, nodeOf(n)!.z);
 
   for (const c of inp.nodes) {
     if (c.kind === 'signals') {
@@ -671,8 +670,6 @@ export function buildRules(inp: BuildInput): RuleSet {
 
   lap();
   // ───────────────────────────── furniture ─────────────────────────────
-  const hit = { height: 0, nx: 0, ny: 1, nz: 0, surface: 0, onRoad: false };
-  void hit;
   const eu = region.style === 'eu';
   const posts: (Post & { d2: number; head?: boolean })[] = [];
   const cxp = inp.cx ?? 0, czp = inp.cz ?? 0;
@@ -771,10 +768,6 @@ export function buildRules(inp: BuildInput): RuleSet {
     if (a.control === 'none') continue;
     const sLine = a.dir === 1 ? e.length - a.stopDist : a.stopDist;
     const [l0, l1] = travelHalf(e, a.dir);
-    const nd = nodeOf(a.node)!;
-    const mode = wantPost(a.node);
-    void mode;
-    void nd;
     if (a.control === 'signal' && a.ctrl) {
       const k = kerb(e, sLine, a.dir, 0.7);
       const yaw = yawFacing(k.tx, k.tz);

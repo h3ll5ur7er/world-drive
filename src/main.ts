@@ -11,11 +11,12 @@ import { CarVisual } from './car';
 import { DEFAULT_CAR, DEFAULT_START } from './core/config';
 import { GeoFrame, headingDeg } from './core/geo';
 import { ParkingPractice, type ParkingKind } from './game/parking';
-import { makeGroundHit, type Settings, type TransmissionMode } from './core/types';
+import { makeGroundHit, type Settings, type TransmissionMode, type VehicleTelemetry } from './core/types';
 import { InputManager } from './input';
 import { Navigator, type NavUi } from './nav';
 import { Pedestrians } from './pedestrians';
-import { RoadSigns } from './signs';
+import { RoadSigns, type PlayerRuleState } from './signs';
+import { NO_RULES, type RoadRules } from './sim/rules';
 import { ActorRegistry, makeActor, type Actor } from './sim/actors';
 import { Traffic } from './traffic';
 import { UI, loadSettings, saveSettings, type HudFrame, type Place } from './ui';
@@ -46,7 +47,7 @@ interface Session {
   traffic: Traffic;
   pedestrians: Pedestrians;
   nav: Navigator;
-  signs: RoadSigns;
+  signs: SignsSystem;
   ready: boolean;
 }
 
@@ -195,16 +196,18 @@ class Game {
       const toast = (text: string, ms?: number, kind?: 'info' | 'warn') => this.ui.toast(text, ms, kind);
       const actors = new ActorRegistry();
       const player = actors.add(makeActor('player', DEFAULT_CAR.length / 2, DEFAULT_CAR.width / 2));
-      const signs = new RoadSigns({
-        scene,
-        frame,
-        graph: world.graph,
-        ground: world,
-        actors,
-        quality: settings.quality,
-        leftHandTraffic: world.leftHandTraffic,
-        toast,
-      });
+      const signs: SignsSystem = SIGNS_ENABLED
+        ? new RoadSigns({
+            scene,
+            frame,
+            graph: world.graph,
+            ground: world,
+            actors,
+            quality: settings.quality,
+            leftHandTraffic: world.leftHandTraffic,
+            toast,
+          })
+        : noSigns();
       signs.setNight(env.isNight);
       const traffic = new Traffic({
         scene,
@@ -607,6 +610,29 @@ class Game {
 }
 
 const FWD = new THREE.Vector3();
+
+/** What the game needs from the signs module. */
+type SignsSystem = RoadRules & {
+  readonly player: PlayerRuleState;
+  setNight(on: boolean): void;
+  update(tel: VehicleTelemetry, dt: number, camera: THREE.Camera): void;
+  resetPlayer(): void;
+  dispose(): void;
+};
+
+/** Traffic lights and road signs are still being finished: opt in with ?signs until they are switched on by default. */
+const SIGNS_ENABLED = new URLSearchParams(location.search).has('signs');
+
+function noSigns(): SignsSystem {
+  return {
+    ...NO_RULES,
+    player: { speedLimit: 0, speeding: false, infringement: '', infringements: 0 },
+    setNight: () => {},
+    update: () => {},
+    resetPlayer: () => {},
+    dispose: () => {},
+  };
+}
 
 const failed = new Set<string>();
 /** Run an optional subsystem; log its first failure instead of letting it break the frame. */

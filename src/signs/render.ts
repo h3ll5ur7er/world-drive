@@ -32,20 +32,20 @@ function headGeometry(): THREE.BufferGeometry {
     if (ng !== g) ng.setAttribute('aPart', new THREE.Float32BufferAttribute(new Float32Array(ng.getAttribute('position').count).fill(p), 1));
     parts.push(ng);
   };
-  tag(new THREE.BoxGeometry(0.36, 1.02, 0.24), 0);
+  tag(new THREE.BoxGeometry(0.42, 1.18, 0.24), 0);
   // back plate (contrast board)
-  const bp = new THREE.BoxGeometry(0.56, 1.22, 0.02);
+  const bp = new THREE.BoxGeometry(0.62, 1.38, 0.02);
   bp.translate(0, 0, -0.13);
   tag(bp, 0);
-  const ys = [0.32, 0, -0.32];
+  const ys = [0.37, 0, -0.37];
   for (let i = 0; i < 3; i++) {
-    const lens = new THREE.CircleGeometry(0.125, 20);
+    const lens = new THREE.CircleGeometry(0.15, 20);
     lens.translate(0, ys[i], 0.121);
     tag(lens, i + 1);
     // visor: half cylinder shell above the lens
-    const vis = new THREE.CylinderGeometry(0.15, 0.15, 0.18, 12, 1, true, Math.PI / 2, Math.PI);
+    const vis = new THREE.CylinderGeometry(0.175, 0.175, 0.2, 12, 1, true, Math.PI / 2, Math.PI);
     vis.rotateX(Math.PI / 2);
-    vis.translate(0, ys[i], 0.21);
+    vis.translate(0, ys[i], 0.22);
     tag(vis, 0);
   }
   return mergeSimple(parts);
@@ -142,7 +142,17 @@ if (gl_FrontFacing) totalEmissiveRadiance += diffuseColor.rgb * uNight * 0.28;`,
       sh.uniforms.uNight = u.uNight;
       sh.vertexShader = sh.vertexShader
         .replace('#include <common>', '#include <common>\nattribute float aPart;\nattribute float aState;\nvarying float vPart;\nvarying float vState;')
-        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvPart = aPart;\nvState = aState;');
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+vPart = aPart;
+vState = aState;
+// far heads grow a little (up to 1.8x beyond ~45 m) so the lamps stay legible at screen resolution
+{
+  vec3 hp = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+  transformed *= clamp(distance(hp, cameraPosition) / 45.0, 1.0, 1.8);
+}`,
+        );
       sh.fragmentShader = sh.fragmentShader
         .replace('#include <common>', '#include <common>\nuniform float uNight;\nvarying float vPart;\nvarying float vState;')
         .replace(
@@ -171,10 +181,10 @@ vec3 lampCol = vec3(0.0);
 totalEmissiveRadiance += lampCol * lampLit * (0.9 + uNight * 0.6);`,
         );
     };
-    hm.customProgramCacheKey = () => 'signs-head-v1';
+    hm.customProgramCacheKey = () => 'signs-head-v2';
     this.headMat = hm;
 
-    this.markMat = new THREE.MeshStandardMaterial({
+    const mm = new THREE.MeshStandardMaterial({
       vertexColors: true,
       roughness: 0.75,
       metalness: 0,
@@ -183,6 +193,16 @@ totalEmissiveRadiance += lampCol * lampLit * (0.9 + uNight * 0.6);`,
       polygonOffsetUnits: -12,
       depthWrite: false,
     });
+    // the game uses a logarithmic depth buffer (gl_FragDepth is written, polygonOffset is ignored):
+    // pull markings towards the camera by a fraction of their distance, more than the top road layer does
+    mm.onBeforeCompile = (sh) => {
+      sh.fragmentShader = sh.fragmentShader.replace(
+        '#include <logdepthbuf_fragment>',
+        '#include <logdepthbuf_fragment>\n#if defined( USE_LOGARITHMIC_DEPTH_BUFFER )\n if (vIsPerspective != 0.0) gl_FragDepth += log2(1.0 - 6e-4) * logDepthBufFC * 0.5;\n#endif',
+      );
+    };
+    mm.customProgramCacheKey = () => 'signs-marks-v1';
+    this.markMat = mm;
 
     this.group.name = 'signs';
     scene.add(this.group);
@@ -271,7 +291,7 @@ totalEmissiveRadiance += lampCol * lampLit * (0.9 + uNight * 0.6);`,
       heads.forEach((h, i) => {
         Q.setFromAxisAngle(UP, h.yaw);
         const nx = Math.sin(h.yaw), nz = Math.cos(h.yaw);
-        V.set(h.x + nx * 0.2, h.y + (h.pole > 0 ? h.pole - 0.75 : 2.6), h.z + nz * 0.2);
+        V.set(h.x + nx * 0.2, h.y + (h.pole > 0 ? h.pole - 0.85 : 2.6), h.z + nz * 0.2);
         S.set(1, 1, 1);
         M4.compose(V, Q, S);
         mesh.setMatrixAt(i, M4);
@@ -294,7 +314,7 @@ totalEmissiveRadiance += lampCol * lampLit * (0.9 + uNight * 0.6);`,
     const col: number[] = [];
     const white = [0.82, 0.82, 0.8];
     const yellow = [0.95, 0.75, 0.1];
-    const LIFT = 0.03;
+    const LIFT = 0.04;
     const vtx = (x: number, z: number, yh: number, c: number[]) => {
       pos.push(x, this.ground01(x, z, yh) + LIFT, z);
       col.push(c[0], c[1], c[2]);
