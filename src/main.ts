@@ -205,6 +205,7 @@ class Game {
             actors,
             quality: settings.quality,
             leftHandTraffic: world.leftHandTraffic,
+            isBuiltUp: (x, z) => world.isBuiltUp(x, z),
             toast,
           })
         : noSigns();
@@ -273,7 +274,7 @@ class Game {
       this.spawnAt(session, 0, 0, true);
       session.ready = true;
       (window as unknown as { __ready: boolean }).__ready = true;
-      this.ui.setAttribution(world.attribution());
+      this.ui.setAttribution(world.attribution() + (SIGNS_ENABLED ? ' · Signals & signs: OSM via Overpass API' : ''));
       this.ui.hideLoading();
       this.ui.showHud(true);
       this.input.setEnabled(!this.ui.paused);
@@ -620,8 +621,8 @@ type SignsSystem = RoadRules & {
   dispose(): void;
 };
 
-/** Traffic lights and road signs are still being finished: opt in with ?signs until they are switched on by default. */
-const SIGNS_ENABLED = new URLSearchParams(location.search).has('signs');
+/** Traffic lights and road signs are on by default; ?nosigns switches them off (for comparison / troubleshooting). */
+const SIGNS_ENABLED = !new URLSearchParams(location.search).has('nosigns');
 
 function noSigns(): SignsSystem {
   return {

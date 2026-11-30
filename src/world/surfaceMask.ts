@@ -93,6 +93,17 @@ export class SurfaceMask {
     for (let i = 0; i < SIZE * SIZE; i++) this.data[i] = Math.round(img[i * 4] / 50);
   }
 
+  /** True where the land use marks a built-up area (residential, commercial, industrial, …). */
+  builtUp(x: number, z: number): boolean {
+    let i = Math.floor((x - this.minX) * this.inv);
+    let j = Math.floor((z - this.minZ) * this.inv);
+    if (i < 0) i = 0;
+    else if (i >= SIZE) i = SIZE - 1;
+    if (j < 0) j = 0;
+    else if (j >= SIZE) j = SIZE - 1;
+    return this.data[j * SIZE + i] === 1;
+  }
+
   /** Surface type of the ground at a world position inside this chunk. */
   at(x: number, z: number): Surface {
     let i = Math.floor((x - this.minX) * this.inv);

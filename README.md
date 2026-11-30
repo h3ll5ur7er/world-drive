@@ -30,6 +30,10 @@ world around the car on the fly. The default start is Thun, Switzerland.
 - **Traffic and pedestrians** — AI cars that follow lanes, keep their
   distance and give way at junctions and roundabouts; people on pavements and
   footpaths who wait at the kerb and cross. Density is adjustable (or off).
+- **Traffic lights and road signs** — real positions from OpenStreetMap:
+  signals with working phases, stop / give-way / priority / speed-limit signs,
+  stop lines and zebra crossings. AI traffic and pedestrians obey them; red
+  lights, stop signs, speeding and wrong-way driving are flagged.
 - **Navigation** — pick a destination on the map or by search (`G`); route,
   turn-by-turn panel, route line on the road and minimap, spoken directions.
 - **Parking practice** — `K` sets up a parallel-parking exercise on the street
@@ -109,6 +113,7 @@ no binary assets.
 | Imagery, optional | Sentinel-2 cloudless by [EOX](https://s2maps.eu) (10 m/px) | see s2maps.eu |
 | Minimap | OpenStreetMap raster tiles | ODbL, light use only |
 | Place search | Nominatim | ODbL, only on explicit search |
+| Traffic signals, signs, crossings, speed limits | OpenStreetMap via the Overpass API (overpass-api.de, overpass.private.coffee, maps.mail.ru, overpass.osm.ch) | ODbL, one request per map tile |
 | Routing | OSRM via [FOSSGIS](https://routing.openstreetmap.de) (OSRM demo server as fallback), OpenStreetMap data | ODbL, one request per route / reroute |
 
 All data is fetched by the browser directly from these services; there is no
@@ -117,8 +122,9 @@ backend.
 ## Known limitations
 
 - Tunnels are rendered as open trenches; very long tunnels become canyons.
-- No traffic lights or road signs: right of way follows road importance,
-  priority to the right, and roundabout rules.
+- Traffic lights have one phase per approach (no turn arrows or turn lanes);
+  where OpenStreetMap has no sign data, rules and speed limits are guessed
+  from the road class.
 - Speed limits and lane counts are not in the map tiles, so road widths and
   markings are derived from the road class.
 - The left/right-hand-traffic lookup is a coarse table and can be wrong near

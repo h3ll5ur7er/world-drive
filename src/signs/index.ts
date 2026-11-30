@@ -32,6 +32,8 @@ export interface SignsContext {
   quality: Quality;
   /** traffic drives on the left here (signs go on the left, mirrored layouts) */
   leftHandTraffic: boolean;
+  /** true where the map marks a built-up area (land use); improves guessed speed limits */
+  isBuiltUp?(x: number, z: number): boolean;
   toast(text: string, ms?: number, kind?: 'info' | 'warn'): void;
 }
 
@@ -336,6 +338,7 @@ export class RoadSigns implements RoadRules {
       graph: this.ctx.graph,
       region: this.region,
       leftHand: this.ctx.leftHandTraffic,
+      builtUp: this.ctx.isBuiltUp,
       nodes,
       ways,
       tileMode: this.tileMode,

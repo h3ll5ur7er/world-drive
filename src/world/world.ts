@@ -174,6 +174,12 @@ export class World implements GroundSampler {
     return this.tmpHit.height;
   }
 
+  /** True where the map's land use marks a built-up area (false where nothing is loaded). */
+  isBuiltUp(x: number, z: number): boolean {
+    const c = this.chunkAt(x, z);
+    return c ? c.surfaces.builtUp(x, z) : false;
+  }
+
   /** Water surface height at (x,z) or -Infinity. */
   waterLevelAt(x: number, z: number): number {
     const c = this.chunkAt(x, z);

@@ -91,6 +91,8 @@ export interface BuildInput {
   graph: WorldGraph;
   region: Region;
   leftHand: boolean;
+  /** land-use hint: true where the map marks a built-up area (optional; improves the urban/rural speed guess) */
+  builtUp?(x: number, z: number): boolean;
   nodes: readonly OsmCtl[];
   ways: readonly OsmWay[];
   /** data availability at a world position */
@@ -215,7 +217,8 @@ export function buildRules(inp: BuildInput): RuleSet {
     const ci = Math.floor(x / 100), cj = Math.floor(z / 100);
     let sum = 0;
     for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) sum += dens.get(ck(ci + i, cj + j)) ?? 0;
-    return sum > 1200;
+    if (sum > 1200) return true;
+    return inp.builtUp ? inp.builtUp(x, z) : false;
   };
 
   lap();
