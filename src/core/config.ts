@@ -38,7 +38,7 @@ export const SOURCES = {
     },
     /** EOX Sentinel-2 cloudless 2016 (CC BY 4.0), 10 m/px, global, fully open. */
     s2cloudless: {
-      url: 'https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2016_3857/default/g/{z}/{y}/{x}.jpg',
+      url: 'https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless_3857/default/g/{z}/{y}/{x}.jpg',
       maxZoom: 14,
       attribution: 'Sentinel-2 cloudless by EOX (Contains modified Copernicus Sentinel data 2016)',
     },

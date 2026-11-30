@@ -31,6 +31,8 @@ export interface DeformParams {
 const ROAD_DEPTH = 0.2;
 /** paths / tracks-less strips / rail beds have no skirts: keep the terrain just below */
 const PATH_DEPTH = 0.07;
+/** stride of the packed deform segment array */
+const DP = 11;
 
 export class RoadQueries {
   readonly net: RoadNet;
@@ -48,7 +50,10 @@ export class RoadQueries {
   // deform scratch (no per-call allocation)
   private readonly dEdge = new Int32Array(48);
   private readonly dDist = new Float64Array(48);
-  private readonly dSeg = new Int32Array(48);
+  private readonly dT = new Float64Array(48);
+  private readonly dKind = new Float64Array(48);
+  private dp!: Float64Array;
+  private dEdgeOf!: Int32Array;
   private readonly gEdge = new Int32Array(32);
   private readonly gS = new Float64Array(32);
   private readonly gD = new Float64Array(32);
@@ -258,7 +263,7 @@ export class RoadQueries {
     if (c < 0) return raw;
     const net = this.net;
     const edges = net.edges;
-    const dE = this.dEdge, dD = this.dDist, dS = this.dSeg, dS0 = this.dS0;
+    
     let m = 0;
     let cap = Infinity;
     const mCut = this.mCut, mFill = this.mFill;

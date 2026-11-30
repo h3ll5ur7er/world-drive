@@ -64,11 +64,16 @@ class Game {
   constructor() {
     this.settings = loadSettings();
     const app = document.getElementById('app')!;
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+      // 0.06 m (cockpit) to 200 km (far terrain) in one frustum needs more than a linear depth buffer offers
+      logarithmicDepthBuffer: true,
+    });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, PIXEL_RATIO_CAP[this.settings.quality]));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     app.appendChild(this.renderer.domElement);
-    this.camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.3, 90000);
+    this.camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.3, 200000);
 
     this.input = new InputManager(window);
     this.input.setEnabled(false);

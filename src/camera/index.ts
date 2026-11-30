@@ -12,7 +12,7 @@ import { carAnchors } from '../car/shape';
 export type CameraMode = 'chase' | 'cockpit' | 'hood' | 'top' | 'orbit';
 const ORDER: CameraMode[] = ['chase', 'cockpit', 'hood', 'top', 'orbit'];
 
-const FAR = 90000;
+const FAR = 200000;
 const TAU = Math.PI * 2;
 
 const _f = new THREE.Vector3();
