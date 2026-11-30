@@ -984,7 +984,7 @@ export class Vehicle {
           const vx = Math.abs(this.vxC[i]);
           spin = Math.max(spin, (Math.abs(this.omega[i]) * this.spec.wheelRadius - vx) / Math.max(vx, 3));
         }
-        if (t.tractionControl && grip > 0) e = Math.min(e, (1.07 * t.tcsGripMargin * grip * this.spec.wheelRadius) / Math.abs(this.ratio(this.gear)) / t.clutchMaxTorque);
+        if (t.tractionControl && grip > 0 && gin < idle * 1.5) e = Math.min(e, (1.07 * t.tcsGripMargin * grip * this.spec.wheelRadius) / Math.abs(this.ratio(this.gear)) / t.clutchMaxTorque);
         if (gin > wLow * 1.1 && Math.abs(wE - gin) < 40 * RPM_TO_RAD && spin < 0.1) e = 1;
         if (wE < wLow) e = 0;
         const v = Math.abs(this.forwardSpeed());

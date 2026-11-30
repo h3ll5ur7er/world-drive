@@ -68,7 +68,7 @@
     res.drop = { zeroCrossings: cross, reboundAboveRest: +up.toFixed(3), settleS: +(k * H).toFixed(2) };
   }
   // B. launch 0-50 (digital throttle), then digital brake 50-0
-  place(0, -30, hd, 0);
+  place(0, 0, hd, 0);
   {
     let t50 = -1, skid = 0, n = 0, maxSkid = 0;
     const lat0 = () => { const p = tel.position; return (p.x - lane.x) * rx + (p.z - lane.z) * rz; };
