@@ -314,10 +314,13 @@ class Game {
   private toggleParking(): void {
     const s = this.session;
     if (!s || !s.ready || this.ui.paused) return;
-    if (s.parking.active) {
+    const tel = s.vehicle.telemetry;
+    if (s.parking.active && !s.parking.isFinished) {
       s.parking.stop();
       this.ui.toast('Parking practice ended', 2000);
-    } else if (!s.parking.start(s.vehicle.telemetry)) {
+    } else if (!s.parking.start(tel)) {
+      // after a scored attempt K moves on to the next exercise; if there is no room for one, just end it
+      if (s.parking.active) s.parking.stop();
       this.ui.toast('No suitable street for parking practice here — drive onto a straight street and press K', 4500, 'warn');
     }
   }

@@ -1216,6 +1216,7 @@
   max-width: calc(100vw - 32px);
 }
 .wd-toast {
+  white-space: pre-line;
   padding: 8px 14px;
   border-radius: 10px;
   background: var(--glass-strong);
