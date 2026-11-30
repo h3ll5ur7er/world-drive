@@ -343,6 +343,66 @@ export function buildMeshes(
     return false;
   };
 
+  /**
+   * Barrier placement rule: a barrier (parapet, railing, guard rail, tube wall, portal / cutting wall)
+   * only exists where the outer side of the ribbon edge is NOT another drivable surface at about the
+   * same level. `blocked` = some other road surface (another edge's ribbon, any junction fill) lies
+   * within 0.6 m vertically of `h` at (x,z).
+   */
+  function blocked(e: Edge, x: number, z: number, h: number): boolean {
+    const c = q.sg.cellOf(x, z);
+    if (c < 0) return false;
+    for (const [key, eid, hh] of q.debugAt(x, z)) {
+      if (Math.abs(hh - h) >= 0.6) continue;
+      if (eid !== e.id || key.endsWith(':fill')) return true;
+    }
+    return false;
+  }
+  /** the band beyond the edge on `side` is free at row r: no other surface at the probe lats (× the mitred lateral) */
+  function bandFree(e: Edge, r: Row, side: number, probes: number[]): boolean {
+    for (const l of probes) if (blocked(e, r.x + r.lx * l * side, r.z + r.lz * l * side, r.h)) return false;
+    return true;
+  }
+  /**
+   * Runs of rows along which a barrier may stand on `side` (see blocked()); a run ends exactly where
+   * the band becomes blocked (bisection between rows), so barriers stop at the neighbouring deck's
+   * edge and that deck's own outer barrier takes over (no gap, nothing across a carriageway).
+   */
+  function freeRuns(e: Edge, rows: Row[], side: number, probes: number[]): Row[][] {
+    const lerp = (a: Row, c: Row, t: number): Row => ({
+      x: a.x + (c.x - a.x) * t, z: a.z + (c.z - a.z) * t, lx: a.lx + (c.lx - a.lx) * t, lz: a.lz + (c.lz - a.lz) * t,
+      h: a.h + (c.h - a.h) * t, s: a.s + (c.s - a.s) * t, seg: a.seg, sink: a.sink,
+    });
+    const cut = (fr: Row, bl: Row): Row => {
+      let lo = 0, hi = 1;
+      for (let it = 0; it < 6; it++) { const m = (lo + hi) / 2; if (bandFree(e, lerp(fr, bl, m), side, probes)) lo = m; else hi = m; }
+      return lerp(fr, bl, lo);
+    };
+    const free = rows.map((r) => bandFree(e, r, side, probes));
+    const runs: Row[][] = [];
+    let cur: Row[] | null = null;
+    for (let k = 0; k < rows.length; k++) {
+      if (free[k]) {
+        if (!cur) { cur = []; if (k > 0) cur.push(cut(rows[k], rows[k - 1])); }
+        cur.push(rows[k]);
+      } else if (cur) { cur.push(cut(rows[k - 1], rows[k])); runs.push(cur); cur = null; }
+    }
+    if (cur) runs.push(cur);
+    return runs.filter((r) => r.length >= 2 && Math.hypot(r[r.length - 1].x - r[0].x, r[r.length - 1].z - r[0].z) > 0.05);
+  }
+  /** solid concrete parapet on one side (visible + prism), only where free */
+  function parapet(e: Edge, rows: Row[], side: number, th: number) {
+    const hw = e.style.hw, pw = 0.3, ph = 0.95, sd = side;
+    for (const run of freeRuns(e, rows, side, [hw + 0.05, hw + pw, hw + pw + 0.3])) {
+      loft(st, run, [
+        [sd * hw, 0, sd * hw, ph, -sd, 0],
+        [sd * hw, ph, sd * (hw + pw), ph, 0, 1],
+        [sd * (hw + pw), ph, sd * (hw + pw), -th, sd, 0],
+        [sd * (hw + pw), -th, sd * hw, -th, 0, -1],
+      ], concrete);
+      rowPrisms(run, sd * hw, sd * (hw + pw), -0.4, ph);
+    }
+  }
   const H = (seg: number, x: number, z: number) => net.heightOnSeg(seg, x, z);
   const nrm = [0, 1, 0];
   const normalAt = (seg: number, x: number, z: number, h: number, exact: boolean) => {
@@ -516,6 +576,8 @@ export function buildMeshes(
       if (!over) continue;
       const th = 0.7;
       loft(st, [a, c], [[-s.hw, 0, -s.hw, -th, -1, 0], [-s.hw, -th, s.hw, -th, 0, -1], [s.hw, -th, s.hw, 0, 1, 0]], concrete);
+      // a car deck over the open trench gets parapets (where nothing drivable continues beside it)
+      if (s.kind === 'road' && s.drivable) for (const side of [-1, 1]) parapet(e, [a, c], side, th);
     }
   }
 
@@ -526,19 +588,23 @@ export function buildMeshes(
    */
   function tube(e: Edge, rows: Row[]) {
     const W = e.style.hw + 1, T = 0.4, CH = TUBE_H - T;
+    const hw = e.style.hw;
     loft(tb, rows, [
-      [-W, 0, -e.style.hw, 0, 0, 1],
-      [e.style.hw, 0, W, 0, 0, 1],
-      [-W, 0, -W, CH, 1, 0],
       [-W, CH, W, CH, 0, -1],
-      [W, CH, W, 0, -1, 0],
-      [W + T, 0, W + T, CH + T, 1, 0],
       [W + T, CH + T, -W - T, CH + T, 0, 1],
-      [-W - T, CH + T, -W - T, 0, -1, 0],
     ], white);
-    // solid tube walls (the car cannot leave the tube sideways into the cutting)
-    rowPrisms(rows, W, W + T, -0.5, TUBE_H);
-    rowPrisms(rows, -W - T, -W, -0.5, TUBE_H);
+    // kerb strip + walls per side, only where no other road (twin tube, slip road) shares the space;
+    // the walls are solid (the car cannot leave the tube sideways into the cutting)
+    for (const sd of [-1, 1]) {
+      for (const run of freeRuns(e, rows, sd, [hw + 0.05, W, W + T + 0.3])) {
+        loft(tb, run, [
+          [sd * hw, 0, sd * W, 0, 0, 1],
+          [sd * W, 0, sd * W, CH, -sd, 0],
+          [sd * (W + T), 0, sd * (W + T), CH + T, sd, 0],
+        ], white);
+        rowPrisms(run, sd * W, sd * (W + T), -0.5, TUBE_H);
+      }
+    }
     // lights every 8 m along the centre of the roof
     let next = Math.ceil(rows[0].s / 8) * 8;
     for (let k = 0; k + 1 < rows.length; k++) {
@@ -562,8 +628,11 @@ export function buildMeshes(
       const r = end ? rows[rows.length - 1] : rows[0];
       if (Math.abs(r.s - (end ? e.len : 0)) > 0.5) continue;
       const ll = Math.hypot(r.lx, r.lz) || 1, ux = r.lx / ll, uz = r.lz / ll;
-      solidBox(tb, r.x + ux * (W + T + 0.3), r.z + uz * (W + T + 0.3), ux, uz, 0.6, 0.8, r.h - 0.2, r.h + CH + T + 0.8, white);
-      solidBox(tb, r.x - ux * (W + T + 0.3), r.z - uz * (W + T + 0.3), ux, uz, 0.6, 0.8, r.h - 0.2, r.h + CH + T + 0.8, white);
+      for (const sd of [-1, 1]) {
+        const fx = r.x + ux * (W + T + 0.3) * sd, fz = r.z + uz * (W + T + 0.3) * sd;
+        if (!blocked(e, fx, fz, r.h) && !blocked(e, r.x + ux * (hw + 0.05) * sd, r.z + uz * (hw + 0.05) * sd, r.h))
+          solidBox(tb, fx, fz, ux, uz, 0.6, 0.8, r.h - 0.2, r.h + CH + T + 0.8, white);
+      }
       box(tb, r.x, r.z, ux, uz, 2 * (W + T + 0.6), 0.8, r.h + CH + T, r.h + CH + T + 0.8, white);
     }
     if (!cov) return;
@@ -583,8 +652,12 @@ export function buildMeshes(
         if (hh === hh) top = Math.max(top, hh + 0.4);
       }
       const side = (W + T + Wc) / 2;
-      solidBox(tb, r.x + ux * side, r.z + uz * side, ux, uz, Wc - W - T, 0.6, r.h - 0.5, top, white);
-      solidBox(tb, r.x - ux * side, r.z - uz * side, ux, uz, Wc - W - T, 0.6, r.h - 0.5, top, white);
+      for (const sd of [-1, 1]) {
+        // a cutting wall never stands on another road beside the tube
+        let free = true;
+        for (const l of [W + T + 0.3, side, Wc]) if (blocked(e, r.x + ux * l * sd, r.z + uz * l * sd, r.h)) free = false;
+        if (free) solidBox(tb, r.x + ux * side * sd, r.z + uz * side * sd, ux, uz, Wc - W - T, 0.6, r.h - 0.5, top, white);
+      }
       box(tb, r.x, r.z, ux, uz, 2 * (W + T), 0.6, r.h + CH + T, top, white);
     }
   }
@@ -614,40 +687,33 @@ export function buildMeshes(
     }
     const th = deckThickness(e.style);
     if (e.style.kind !== 'path') {
-      const pw = 0.3, ph = 0.95;
-      loft(st, rows, [
-        [-hw, 0, -hw, ph, 1, 0],
-        [-hw, ph, -hw - pw, ph, 0, 1],
-        [-hw - pw, ph, -hw - pw, -th, -1, 0],
-        [-hw - pw, -th, hw + pw, -th, 0, -1],
-        [hw + pw, -th, hw + pw, ph, 1, 0],
-        [hw + pw, ph, hw, ph, 0, 1],
-        [hw, ph, hw, 0, -1, 0],
-      ], concrete);
-      rowPrisms(rows, hw, hw + pw, -0.4, ph);
-      rowPrisms(rows, -hw - pw, -hw, -0.4, ph);
+      // deck slab (always) + a parapet per side where the deck edge is not joined by another deck
+      loft(st, rows, [[-hw, 0, -hw, -th, -1, 0], [-hw, -th, hw, -th, 0, -1], [hw, -th, hw, 0, 1, 0]], concrete);
+      for (const side of [-1, 1]) parapet(e, rows, side, th);
     } else {
       const t2 = th;
       loft(st, rows, [
         [-hw, 0, -hw, -t2, -1, 0],
         [-hw, -t2, hw, -t2, 0, -1],
         [hw, -t2, hw, 0, 1, 0],
-        [-hw + 0.03, 1.05, -hw - 0.03, 1.05, 0, 1],
-        [-hw - 0.03, 1.05, -hw - 0.03, 0.97, -1, 0],
-        [-hw + 0.03, 0.97, -hw + 0.03, 1.05, 1, 0],
-        [hw - 0.03, 1.05, hw + 0.03, 1.05, 0, 1],
-        [hw + 0.03, 1.05, hw + 0.03, 0.97, 1, 0],
-        [hw - 0.03, 0.97, hw - 0.03, 1.05, -1, 0],
       ], railingCol);
-      posts(e, rows, 2, 0.05, railingCol, false);
-      rowPrisms(rows, hw - 0.04, hw + 0.1, -0.3, 1.05);
-      rowPrisms(rows, -hw - 0.1, -hw + 0.04, -0.3, 1.05);
+      for (const sd of [-1, 1]) {
+        for (const run of freeRuns(e, rows, sd, [hw + 0.05, hw + 0.3])) {
+          loft(st, run, [
+            [sd * (hw - 0.03), 1.05, sd * (hw + 0.03), 1.05, 0, 1],
+            [sd * (hw + 0.03), 1.05, sd * (hw + 0.03), 0.97, sd, 0],
+            [sd * (hw - 0.03), 0.97, sd * (hw - 0.03), 1.05, -sd, 0],
+          ], railingCol);
+          posts(e, run, 2, 0.05, railingCol, false, [sd]);
+          rowPrisms(run, sd * (hw - 0.04), sd * (hw + 0.1), -0.3, 1.05);
+        }
+      }
     }
     pillars(e, rows, th);
   }
 
   /** small square posts at both edges every `step` m (railings / pier piles) */
-  function posts(e: Edge, rows: Row[], step: number, w: number, col: THREE.Color, down: boolean) {
+  function posts(e: Edge, rows: Row[], step: number, w: number, col: THREE.Color, down: boolean, sides = [-1, 1]) {
     const hw = e.style.hw;
     let next = Math.ceil(rows[0].s / step) * step;
     for (let k = 0; k + 1 < rows.length; k++) {
@@ -657,7 +723,7 @@ export function buildMeshes(
         const x = a.x + (c.x - a.x) * t, z = a.z + (c.z - a.z) * t, h = a.h + (c.h - a.h) * t;
         const ll = Math.hypot(a.lx, a.lz) || 1;
         const ux = a.lx / ll, uz = a.lz / ll;
-        for (const side of [-1, 1]) {
+        for (const side of sides) {
           const px = x + ux * (hw - w / 2) * side, pz = z + uz * (hw - w / 2) * side;
           let y0 = h, y1 = h + 1.0;
           if (down) {

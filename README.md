@@ -1,4 +1,4 @@
-# World Drive
+# Taxi Worldwide
 
 A browser driving simulator built from real-world open data: pick any place on
 Earth and drive there, with a proper manual gearbox and clutch.

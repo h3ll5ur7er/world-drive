@@ -96,6 +96,41 @@ export function edgeScan(
       }
     }
   }
+  // hard check: barriers across the ±1.2 m wheel tracks / across junction connections (lane points 6 m out)
+  const acrossT: string[] = [], acrossJ: string[] = [];
+  const nodes = new Map<string, { x: number; z: number; y: number; e: ScanEdge }[]>();
+  for (const e of edges) {
+    if (e.kind !== 'road' || e.rank < 2) continue;
+    const p = e.points, m = p.length / 3;
+    const cum = [0];
+    for (let i = 1; i < m; i++) cum.push(cum[i - 1] + Math.hypot(p[i * 3] - p[i * 3 - 3], p[i * 3 + 2] - p[i * 3 - 1]));
+    const len = cum[m - 1];
+    const at = (s: number) => {
+      s = Math.max(0, Math.min(len, s));
+      let k = 0;
+      while (k + 2 < m && cum[k + 1] < s) k++;
+      const L = cum[k + 1] - cum[k] || 1, t = (s - cum[k]) / L;
+      return [p[k * 3] + (p[k * 3 + 3] - p[k * 3]) * t, p[k * 3 + 1] + (p[k * 3 + 4] - p[k * 3 + 1]) * t, p[k * 3 + 2] + (p[k * 3 + 5] - p[k * 3 + 2]) * t];
+    };
+    const lane = (s: number, lat: number) => { const a = at(s - 1.5), b = at(s + 1.5), P = at(s); let tx = b[0] - a[0], tz = b[2] - a[2]; const l = Math.hypot(tx, tz) || 1; tx /= l; tz /= l; return [P[0] - tz * lat, P[1], P[2] + tx * lat]; };
+    for (const lat of [-1.2, 1.2]) {
+      let prev: number[] | null = null;
+      for (let d = 0; d <= len; d += 0.5) {
+        const c = lane(d, lat);
+        if (prev && crosses(prev[0], prev[2], c[0], c[2], c[1] - 0.1)) acrossT.push(`${c[0].toFixed(0)},${c[2].toFixed(0)} ${e.cls}/${e.brunnel} "${e.name}"`);
+        prev = c;
+      }
+    }
+    const off = Math.min(e.halfWidth / 2, 1.9), sd = Math.min(6, len / 2);
+    for (const [end, s0] of [[0, sd], [m - 1, len - sd]] as const) {
+      const k = `${Math.round(p[end * 3] * 2)},${Math.round(p[end * 3 + 2] * 2)}`;
+      let a = nodes.get(k); if (!a) nodes.set(k, (a = []));
+      const sign = end === 0 ? 1 : -1;
+      for (const lat of [-off, off]) { const c = lane(s0, lat * sign); a.push({ x: c[0], z: c[2], y: c[1], e }); }
+    }
+  }
+  for (const [k, a] of nodes) for (let i = 0; i < a.length; i++) for (let j = i + 1; j < a.length; j++)
+    if (a[i].e !== a[j].e && crosses(a[i].x, a[i].z, a[j].x, a[j].z, Math.min(a[i].y, a[j].y) - 0.1)) acrossJ.push(`node ${k} ${a[i].e.name}/${a[j].e.name} ${a[i].e.brunnel}/${a[j].e.brunnel}`);
   const pc = (a: number[], f: number) => { if (!a.length) return 0; const s = a.slice().sort((x, y) => x - y); return +(s[Math.min(s.length - 1, Math.floor(f * s.length))] * 100).toFixed(1); };
   const all = Object.values(unprot).flat();
   const perKind: Record<string, string> = {};
@@ -108,6 +143,8 @@ export function edgeScan(
     edgeUnprotFrac: +((up + drop) / Math.max(1, pts)).toFixed(4),
     edgeUnprotOver40cm: all.filter((v) => v > 0.4).length, edgeUnprotDrops: drop, edgeUnprotUp: up,
     edgeUnprotAbs: `p50 ${pc(all, 0.5)} p90 ${pc(all, 0.9)} p99 ${pc(all, 0.99)} cm`, edgeUnprotByKind: perKind,
-    edgeOuterStepsOver12cm: outer, barriers: barriers.length, edgeUnprotClusters: clusters,
+    edgeOuterStepsOver12cm: outer, barriers: barriers.length,
+    barriersAcrossTracks: acrossT.length, barriersAcrossTracksEx: acrossT.filter((_, i) => i % Math.max(1, Math.floor(acrossT.length / 12)) === 0).slice(0, 12),
+    barriersAcrossJunctions: acrossJ.length, barriersAcrossJunctionsEx: acrossJ.slice(0, 12), edgeUnprotClusters: clusters,
   };
 }

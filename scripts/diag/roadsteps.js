@@ -90,6 +90,40 @@
     return false;
   };
   let edgeProt = 0, edgeOuter = 0; const unprot = {}, edgeUnprot = [];
+  // HARD CHECK: no barrier across a wheel track (±1.2 m, 0.5 m steps, bumper height) or across the
+  // straight path between the lane points (6 m out) of any two car roads meeting at a graph node
+  const acrossT = [], acrossJ = [];
+  for (const e of G.edges.values()) {
+    if (e.kind !== 'road' || e.rank < 2) continue;
+    for (const lat of [-1.2, 1.2]) {
+      let px = NaN, pz = NaN;
+      for (let d = 0; d <= e.length; d += 0.5) {
+        G.pointAt(e, Math.min(e.length, d + 1.5), 0, Q1); G.pointAt(e, Math.max(0, d - 1.5), 0, Q0); G.pointAt(e, d, 0, P);
+        let tx = Q1.x - Q0.x, tz = Q1.z - Q0.z; const l = Math.hypot(tx, tz) || 1; tx /= l; tz /= l;
+        const x = P.x - tz * lat, z = P.z + tx * lat;
+        if (px === px && crosses(px, pz, x, z, P.y - 0.1)) acrossT.push({ x: Math.round(x), z: Math.round(z), br: e.brunnel, cls: e.cls, name: e.name, d: Math.round(d), len: Math.round(e.length), v: 1 });
+        px = x; pz = z;
+      }
+    }
+  }
+  for (const nd of G.nodes.values()) {
+    const ends = [];
+    for (const id of nd.edges) {
+      const e = G.edges.get(id);
+      if (!e || e.kind !== 'road' || e.rank < 2) continue;
+      const fromA = e.a === nd.id, sd = Math.min(6, e.length / 2);
+      G.pointAt(e, fromA ? sd : e.length - sd, 0, P);
+      G.pointAt(e, fromA ? Math.max(0, sd - 1) : Math.min(e.length, e.length - sd + 1), 0, Q0);
+      let tx = P.x - Q0.x, tz = P.z - Q0.z; const l = Math.hypot(tx, tz) || 1; tx /= l; tz /= l;
+      const off = Math.min(e.halfWidth / 2, 1.9);
+      for (const lat of [-off, off]) ends.push({ x: P.x - tz * lat, z: P.z + tx * lat, y: P.y, e });
+    }
+    for (let i = 0; i < ends.length; i++) for (let j = i + 1; j < ends.length; j++) {
+      const a = ends[i], c = ends[j];
+      if (a.e === c.e) continue;
+      if (crosses(a.x, a.z, c.x, c.z, Math.min(a.y, c.y) - 0.1)) acrossJ.push({ x: Math.round(nd.x), z: Math.round(nd.z), br: a.e.brunnel + '/' + c.e.brunnel, cls: a.e.cls, name: a.e.name + ' / ' + c.e.name, v: 1 });
+    }
+  }
   for (const e of G.edges.values()) {
     if (e.kind !== 'road' || e.rank < 2) continue;
     const hw = e.halfWidth;
@@ -127,5 +161,7 @@
     barriers: nBarriers, edgeBehindBarrier: edgeProt, edgeUnprotOver12cm: edgeUnprot.length, edgeUnprotFrac: +(edgeUnprot.length / Math.max(1, edgePts)).toFixed(4),
     edgeUnprotOver40cm: edgeUnprot.filter((o) => Math.abs(o.dh) > 0.4).length, edgeUnprotDrops: edgeUnprot.filter((o) => o.dh < 0).length, edgeUnprotUp: edgeUnprot.filter((o) => o.dh > 0).length,
     edgeUnprotAbs: pcs(Object.values(unprot).flat()), edgeUnprotByKind: Object.fromEntries(Object.entries(unprot).map(([k, a]) => [k, 'n=' + a.length + ' ' + pcs(a)])),
-    edgeOuterStepsOver12cm: edgeOuter, edgeUnprotClusters: cluster(edgeUnprot, (o) => o.dh) };
+    edgeOuterStepsOver12cm: edgeOuter, edgeUnprotClusters: cluster(edgeUnprot, (o) => o.dh),
+    barriersAcrossTracks: acrossT.length, barriersAcrossTracksClusters: cluster(acrossT, (o) => o.v),
+    barriersAcrossJunctions: acrossJ.length, barriersAcrossJunctionsClusters: cluster(acrossJ, (o) => o.v) };
 })()

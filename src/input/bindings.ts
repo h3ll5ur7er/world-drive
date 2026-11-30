@@ -30,6 +30,7 @@ export type Action =
   | 'lookBack'
   | 'reset'
   | 'cycleTransmission'
+  | 'enterExit'
   | 'parking'
   | 'parkingBay'
   | 'pause';
@@ -65,9 +66,10 @@ export const BINDINGS: Binding[] = [
   { action: 'toggleEngine', label: 'Ignition (start / stop engine)', keys: ['KeyI'], gamepad: 'Start', group: 'Gearbox' },
   { action: 'indicatorLeft', label: 'Indicator left', keys: ['KeyZ', 'Comma'], gamepad: 'D-pad left', group: 'Lights & signals' },
   { action: 'indicatorRight', label: 'Indicator right', keys: ['KeyX', 'Period'], gamepad: 'D-pad right', group: 'Lights & signals' },
-  { action: 'hazard', label: 'Hazard lights', keys: ['KeyF'], gamepad: 'D-pad down', group: 'Lights & signals' },
+  { action: 'hazard', label: 'Hazard lights', keys: ['KeyV'], gamepad: 'D-pad down', group: 'Lights & signals' },
   { action: 'toggleLights', label: 'Headlights', keys: ['KeyL'], gamepad: '', group: 'Lights & signals' },
   { action: 'horn', label: 'Horn', keys: ['KeyH'], gamepad: 'L3', group: 'Lights & signals' },
+  { action: 'enterExit', label: 'Get out of / into the car', keys: ['KeyF'], gamepad: 'RB', group: 'View & game' },
   { action: 'cycleCamera', label: 'Change camera', keys: ['KeyC'], gamepad: 'Y', group: 'View & game' },
   { action: 'lookBack', label: 'Look back (hold)', keys: ['KeyB'], gamepad: 'R3', group: 'View & game' },
   { action: 'reset', label: 'Reset car onto the road', keys: ['Backspace'], gamepad: 'Back', group: 'View & game' },

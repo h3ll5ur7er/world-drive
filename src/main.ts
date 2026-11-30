@@ -13,17 +13,21 @@ import { GeoFrame, headingDeg } from './core/geo';
 import { ParkingPractice, type ParkingKind } from './game/parking';
 import {
   makeGroundHit,
+  type DriveInput,
   type GroundSampler,
   type Settings,
   type TransmissionMode,
   type VehicleTelemetry,
 } from './core/types';
 import { InputManager } from './input';
+import { DrivingExam } from './exam';
 import { Navigator, type NavUi } from './nav';
+import { Walker } from './onfoot';
 import { Pedestrians } from './pedestrians';
 import { RoadSigns, type PlayerRuleState } from './signs';
 import { NO_RULES, type RoadRules } from './sim/rules';
 import { ActorRegistry, makeActor, type Actor } from './sim/actors';
+import { TaxiGame, type ExamResult, type FareApi, type TaxiUi } from './taxi';
 import { Traffic } from './traffic';
 import { UI, loadSettings, saveSettings, type HudFrame, type Place } from './ui';
 import { Vehicle } from './vehicle';
@@ -54,6 +58,14 @@ interface Session {
   pedestrians: Pedestrians;
   nav: Navigator;
   signs: SignsSystem;
+  walker: Walker;
+  /** the driver is out of the car */
+  onFoot: boolean;
+  /** the parked taxi as seen by other road users while the driver walks */
+  parked: Actor;
+  taxi: TaxiGame;
+  exam: DrivingExam;
+  examOffered: boolean;
   ready: boolean;
 }
 
@@ -151,6 +163,9 @@ class Game {
     const s = this.session;
     if (!s) return;
     this.session = null;
+    s.exam.dispose();
+    s.taxi.dispose();
+    s.walker.dispose();
     s.nav.dispose();
     s.signs.dispose();
     s.traffic.dispose();
@@ -267,6 +282,35 @@ class Game {
         settings: () => this.settings,
         toast,
       });
+      const walker = new Walker({ scene, rapier: RAPIER, physics, ground: world, camera: this.camera }, new THREE.Vector3());
+      const fareApi = pedestrians as unknown as Partial<FareApi>;
+      const navigate = (place: Place | null) => void nav.setDestination(place, vehicle.telemetry);
+      const nearestRoad = (x: number, z: number, maxDist: number, streetsOnly?: boolean) =>
+        world.nearestRoad(x, z, maxDist, streetsOnly);
+      const taxi = new TaxiGame({
+        frame,
+        fares: {
+          requestFares: (x, z, minDist, maxDist, count) => fareApi.requestFares?.(x, z, minDist, maxDist, count) ?? [],
+          alight: (x, z, heading, seed) => fareApi.alight?.(x, z, heading, seed),
+        },
+        nearestRoad,
+        placeNameAt: (x, z) => world.placeNameAt(x, z),
+        navigate,
+        rules: signs.player,
+        settings: () => this.settings,
+        toast,
+      });
+      const exam = new DrivingExam({
+        graph: world.graph,
+        nearestRoad,
+        toLatLon: (x, z) => frame.toLatLon(x, z),
+        navigate,
+        guidance: () => nav.guidance,
+        rules: signs.player,
+        parking,
+        settings: () => this.settings,
+        toast,
+      });
       const session: Session = {
         frame,
         scene,
@@ -283,6 +327,12 @@ class Game {
         pedestrians,
         nav,
         signs,
+        walker,
+        onFoot: false,
+        parked: makeActor('car', DEFAULT_CAR.length / 2, DEFAULT_CAR.width / 2),
+        taxi,
+        exam,
+        examOffered: false,
         ready: false,
       };
       this.session = session;
@@ -298,6 +348,7 @@ class Game {
       this.acc = 0;
       this.last = performance.now();
       this.setHint(startHint(settings.transmission), 9000);
+      this.offerExam(session);
       setHash(place.lat, place.lon);
     } catch (err) {
       console.error(err);
@@ -346,7 +397,9 @@ class Game {
     else s.vehicle.teleport(x, z, 0);
     s.vehicle.updateTelemetry(0);
     s.car.update(s.vehicle.telemetry, 0);
+    this.seatDriver(s);
     if (snapCamera) s.rig.reset(s.vehicle.telemetry);
+    s.taxi?.reset();
     s.traffic?.clear();
     s.pedestrians?.clear();
     s.signs?.resetPlayer();
@@ -377,14 +430,15 @@ class Game {
   private resetCar(): void {
     const s = this.session;
     if (!s || !s.ready) return;
-    const p = s.vehicle.telemetry.position;
-    // "reset" means: back onto the closest road, whatever it is
+    // "reset" means: back onto the closest road, whatever it is. On foot it brings the taxi to the driver
+    // (who stays where they are), so a car left far away can be called.
+    const p = s.onFoot ? s.walker.position : s.vehicle.telemetry.position;
     const road = s.world.nearestRoad(p.x, p.z, 600);
     if (road) {
       s.vehicle.teleport(road.x, road.z, road.heading, this.roadHeight(s, road));
       s.vehicle.updateTelemetry(0);
       s.car.update(s.vehicle.telemetry, 0);
-      s.rig.reset(s.vehicle.telemetry);
+      if (!s.onFoot) s.rig.reset(s.vehicle.telemetry);
       this.waterTime = 0;
     } else this.spawnAt(s, p.x, p.z, true);
     if (this.ui.paused) this.ui.setPaused(false);
@@ -497,7 +551,8 @@ class Game {
 
     const tel = s.vehicle.telemetry;
     if (!paused) {
-      s.vehicle.setInput(input);
+      // on foot the car stays parked: handbrake on, no driver input
+      s.vehicle.setInput(s.onFoot ? parkedInput(input) : input);
       this.acc += dt;
       let steps = 0;
       while (this.acc >= PHYSICS_DT && steps < MAX_SUBSTEPS) {
@@ -513,19 +568,50 @@ class Game {
       guard('parking', () => s.parking.update(tel, dt));
       // publish the player to the other road users, then let them move
       const pl = s.player;
-      pl.x = tel.position.x;
-      pl.y = tel.position.y;
-      pl.z = tel.position.z;
-      pl.vx = tel.velocity.x;
-      pl.vz = tel.velocity.z;
       FWD.set(0, 0, -1).applyQuaternion(tel.quaternion);
-      pl.heading = Math.atan2(FWD.x, -FWD.z);
+      const carHeading = Math.atan2(FWD.x, -FWD.z);
+      if (s.onFoot) {
+        // the walking driver is what traffic has to look out for; the taxi is a parked car
+        const w = s.walker;
+        pl.x = w.position.x;
+        pl.y = w.position.y;
+        pl.z = w.position.z;
+        pl.vx = Math.sin(w.heading) * w.speed;
+        pl.vz = -Math.cos(w.heading) * w.speed;
+        pl.heading = w.heading;
+        pl.halfLength = 0.3;
+        pl.halfWidth = 0.3;
+        const pk = s.parked;
+        pk.x = tel.position.x;
+        pk.y = tel.position.y;
+        pk.z = tel.position.z;
+        pk.heading = carHeading;
+      } else {
+        pl.x = tel.position.x;
+        pl.y = tel.position.y;
+        pl.z = tel.position.z;
+        pl.vx = tel.velocity.x;
+        pl.vz = tel.velocity.z;
+        pl.heading = carHeading;
+        pl.halfLength = DEFAULT_CAR.length / 2;
+        pl.halfWidth = DEFAULT_CAR.width / 2;
+      }
       guard('navigation', () => s.nav.update(tel, dt));
+      guard('taxi', () => s.taxi.update(tel, dt, s.onFoot));
+      guard('exam', () => {
+        const result = s.exam.update(tel, dt);
+        if (result) this.finishExam(s, result);
+      });
     }
 
     s.car.update(tel, paused ? 0 : dt);
-    s.rig.update(tel, input, dt);
-    s.car.setInteriorView(s.rig.interior);
+    if (s.onFoot) {
+      if (!paused) guard('walker', () => s.walker.update(input, dt));
+      s.car.setInteriorView(false);
+    } else {
+      s.rig.update(tel, input, dt);
+      s.car.setInteriorView(s.rig.interior);
+    }
     // after the camera moved, so "out of sight" spawn checks use this frame's view
     if (!paused) {
       // each of these is optional to the drive itself: a failure in one must not stop the others or the frame
@@ -534,19 +620,85 @@ class Game {
       guard('pedestrians', () => s.pedestrians.update(tel, dt, this.camera));
     }
 
-    this.focus.copy(tel.position);
+    this.focus.copy(s.onFoot ? s.walker.position : tel.position);
     s.world.update(this.focus, dt);
     s.env.update(this.focus, this.camera, dt);
-    this.audio.update(tel, paused ? 0 : dt, { interior: s.rig.interior });
+    this.audio.update(tel, paused ? 0 : dt, { interior: !s.onFoot && s.rig.interior });
 
     if (s.ready) this.updateHud(s, dt, now);
 
-    if (this.settings.mirrors) s.car.renderMirrors(this.renderer, s.scene);
+    if (this.settings.mirrors && !s.onFoot) s.car.renderMirrors(this.renderer, s.scene);
     this.renderer.render(s.scene, this.camera);
   }
 
+  /** World position of the driver's door (left side of the car), 0.9 m out. */
+  private doorPosition(s: Session, out: THREE.Vector3): THREE.Vector3 {
+    const tel = s.vehicle.telemetry;
+    return out
+      .set(-(DEFAULT_CAR.width / 2 + 0.9), 0, 0.2)
+      .applyQuaternion(tel.quaternion)
+      .add(tel.position);
+  }
+
+  /** Get out of the car (only when it stands still) or back in (only when next to it). */
+  private toggleOnFoot(s: Session): void {
+    const tel = s.vehicle.telemetry;
+    const door = this.doorPosition(s, DOOR);
+    if (!s.onFoot) {
+      if (Math.abs(tel.speed) > 0.8) {
+        this.ui.toast('Stop the car before getting out', 2500, 'warn');
+        return;
+      }
+      FWD.set(0, 0, -1).applyQuaternion(tel.quaternion);
+      const wheelY = tel.position.y - DEFAULT_CAR.height / 2 + DEFAULT_CAR.rideHeight - DEFAULT_CAR.wheelRadius;
+      s.walker.enter(door.x, door.z, Math.atan2(FWD.x, -FWD.z), wheelY);
+      s.onFoot = true;
+      s.actors.add(s.parked);
+    } else {
+      if (s.walker.position.distanceTo(door) > 3.2) {
+        this.ui.toast('Walk up to your taxi to get in', 2500);
+        return;
+      }
+      s.walker.leave();
+      s.onFoot = false;
+      s.actors.remove(s.parked);
+      s.rig.reset(tel);
+    }
+  }
+
+  /** Back in the driver's seat without walking there (teleports, world reloads). */
+  private seatDriver(s: Session): void {
+    if (!s.onFoot) return;
+    s.walker.leave();
+    s.onFoot = false;
+    s.actors.remove(s.parked);
+  }
+
+  /** First drive of a career: offer the driving exam. */
+  private offerExam(s: Session): void {
+    if (s.examOffered || s.taxi.profile.licensed) return;
+    s.examOffered = true;
+    const ui = this.ui as unknown as Partial<TaxiUi>;
+    if (!ui.showExamIntro) return; // UI for it not present: stay unlicensed until it is
+    ui.showExamIntro(
+      () => {
+        if (!s.exam.start(s.vehicle.telemetry)) {
+          this.ui.toast('No suitable test route here — you start with a provisional rating', 5000, 'warn');
+          s.taxi.setExamResult(null);
+        }
+      },
+      () => s.taxi.setExamResult(null),
+    );
+  }
+
+  private finishExam(s: Session, result: ExamResult): void {
+    s.taxi.setExamResult(result);
+    (this.ui as unknown as Partial<TaxiUi>).showExamResult?.(result, () => {});
+  }
+
   private handleActions(s: Session, input: ReturnType<InputManager['poll']>): void {
-    if (input.cycleCamera) s.rig.cycle();
+    if (input.enterExit) this.toggleOnFoot(s);
+    if (input.cycleCamera && !s.onFoot) s.rig.cycle();
     if (input.reset) this.resetCar();
     if (input.cycleTransmission) {
       const order: TransmissionMode[] = ['manual-autoclutch', 'manual', 'automatic'];
@@ -623,6 +775,16 @@ class Game {
     f.roadName = this.roadName;
     f.placeName = this.placeName;
     f.fps = this.fps;
+    f.onFoot = s.onFoot;
+    // taxi / exam / on-foot HUD (methods appear on the UI as that part lands)
+    const tui = this.ui as unknown as Partial<TaxiUi>;
+    tui.setExam?.(s.exam.active ? s.exam.hud : null);
+    tui.setTaxi?.(s.exam.active ? null : s.taxi.hud);
+    if (tui.setPrompt) {
+      let prompt = '';
+      if (s.onFoot) prompt = s.walker.position.distanceTo(this.doorPosition(s, DOOR)) <= 3.2 ? 'F — get in' : '';
+      tui.setPrompt(prompt);
+    }
     f.speedLimit = s.signs.player.speedLimit;
     f.speeding = s.signs.player.speeding;
     f.hint = now < this.hintUntil ? this.hint : s.parking.hint;
@@ -631,6 +793,24 @@ class Game {
 }
 
 const FWD = new THREE.Vector3();
+const DOOR = new THREE.Vector3();
+
+/** Driver input for an unattended car: everything released, handbrake on. */
+const PARKED: Partial<DriveInput> = {};
+function parkedInput(live: DriveInput): DriveInput {
+  const p = PARKED as DriveInput;
+  if (p.handbrake !== 1) {
+    Object.assign(p, live);
+    for (const k of Object.keys(p) as (keyof DriveInput)[]) {
+      const v = p[k];
+      if (typeof v === 'boolean') (p[k] as boolean) = false;
+      else if (typeof v === 'number') (p[k] as number) = 0;
+    }
+    p.gearSelect = null;
+    p.handbrake = 1;
+  }
+  return p;
+}
 
 /** What the game needs from the signs module. */
 type SignsSystem = RoadRules & {

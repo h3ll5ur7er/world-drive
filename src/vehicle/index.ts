@@ -383,7 +383,7 @@ export class Vehicle {
       throttle: 0, brake: 0, clutch: 0, handbrake: 0, steer: 0, steerAnalog: false,
       shiftUp: false, shiftDown: false, gearSelect: null, toggleEngine: false,
       indicatorLeft: false, indicatorRight: false, hazard: false, toggleLights: false,
-      horn: false, cycleCamera: false, reset: false, cycleTransmission: false,
+      horn: false, cycleCamera: false, reset: false, cycleTransmission: false, enterExit: false,
       lookBack: false, lookX: 0, lookY: 0, pause: false,
     };
     this.teleport(0, 0, 0);

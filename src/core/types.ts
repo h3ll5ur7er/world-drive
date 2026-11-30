@@ -313,6 +313,8 @@ export interface DriveInput {
   cycleCamera: boolean;
   reset: boolean;
   cycleTransmission: boolean;
+  /** get out of / into the vehicle (edge-triggered) */
+  enterExit: boolean;
   lookBack: boolean;
   /** -1..1 free-look yaw / pitch from right stick or mouse */
   lookX: number;

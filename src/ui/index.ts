@@ -44,6 +44,8 @@ export interface HudFrame {
   placeName: string;
   fps: number;
   hint: string;
+  /** the driver is walking: hide the driving instruments */
+  onFoot?: boolean;
   /** speed limit at the car in m/s (0 or undefined = unknown) and whether the driver is over it */
   speedLimit?: number;
   speeding?: boolean;

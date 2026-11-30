@@ -176,7 +176,7 @@ const tel: VehicleTelemetry = {
 const input: DriveInput = {
   throttle: 0, brake: 0, clutch: 0, handbrake: 0, steer: 0, steerAnalog: false, shiftUp: false, shiftDown: false, gearSelect: null,
   toggleEngine: false, indicatorLeft: false, indicatorRight: false, hazard: false, toggleLights: false, horn: false, cycleCamera: false,
-  reset: false, cycleTransmission: false, lookBack: P.get('back') === '1', lookX: num('lookX', 0), lookY: num('lookY', 0), pause: false,
+  reset: false, cycleTransmission: false, enterExit: false, lookBack: P.get('back') === '1', lookX: num('lookX', 0), lookY: num('lookY', 0), pause: false,
 };
 const st = { x: num('x', 0), z: num('z', 0), h: (num('heading', 0) * Math.PI) / 180, v: num('speed', 0), steer: num('steer', 0), spin: 0, time: 0 };
 const ind = (P.get('ind') ?? 'off') as VehicleTelemetry['indicators'];
