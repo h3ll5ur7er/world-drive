@@ -428,6 +428,11 @@ export class Vehicle {
     }
   }
 
+  /** electronic stability control on/off at runtime (default from tuning.stabilityControl = true) */
+  setStabilityControl(on: boolean): void {
+    this.tuning.stabilityControl = on;
+  }
+
   setSteeringAssist(on: boolean): void {
     this.assist = on;
   }

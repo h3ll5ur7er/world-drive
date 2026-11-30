@@ -27,6 +27,8 @@ async function main() {
   const t0 = frame.tileAt(0, 0, CHUNK_ZOOM);
   const t = { z: t0.z, x: t0.x + tOff[0], y: t0.y + tOff[1] };
   const tiles: [number, number][] = P.get('one') ? [[t.x, t.y]] : [[t.x, t.y], [t.x, t.y - 1]];
+  // &grid=1: all 9 tiles around the start (as the game loads them)
+  if (P.get('grid')) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if (!(dx === 0 && (dy === 0 || dy === -1))) tiles.push([t.x + dx, t.y + dy]);
   const b0 = frame.tileBounds(CHUNK_ZOOM, t.x, t.y);
   const size = b0.maxX - b0.minX;
   const cell = size / TERRAIN_RES[quality];
@@ -516,7 +518,7 @@ function wheelScan(built: Built[]) {
     return false;
   };
   let n = 0, km = 0;
-  const steps: { dh: number; x: number; z: number; br: string; cls: string; name: string; d: number; len: number; end: boolean }[] = [];
+  const steps: { dh: number; x: number; z: number; br: string; cls: string; name: string; d: number; len: number; end: boolean; px: number; pz: number; ph: number; h: number }[] = [];
   const low: { gap: number; x: number; z: number; br: string; cls: string; name: string }[] = [];
   for (const bt of built)
     for (const ge of (bt.rc as any).graphEdges()) {
@@ -543,7 +545,7 @@ function wheelScan(built: Built[]) {
           // discontinuity = change of the per-step rise (a steady grade is not a step)
           const dh = prev === prev ? h - prev : NaN;
           if (dh === dh && prevDh === prevDh && Math.abs(dh - prevDh) > 0.06)
-            steps.push({ dh: +(dh - prevDh).toFixed(2), x: +x.toFixed(1), z: +z.toFixed(1), br: ge.brunnel, cls: ge.cls, name: ge.name, d: Math.round(d), len: Math.round(len), end: d < 3 || d > len - 3 });
+            steps.push({ dh: +(dh - prevDh).toFixed(2), x: +x.toFixed(1), z: +z.toFixed(1), br: ge.brunnel, cls: ge.cls, name: ge.name, d: Math.round(d), len: Math.round(len), end: d < 3 || d > len - 3, px: +(x - dx * 0.25).toFixed(2), pz: +(z - dz * 0.25).toFixed(2), ph: prev, h });
           prevDh = dh;
           if (d % 2 === 0 && smp(x, z, h + 2.6) && hit.height - h > 0.3) low.push({ gap: +(hit.height - h).toFixed(2), x: Math.round(x), z: Math.round(z), br: ge.brunnel, cls: ge.cls, name: ge.name });
           prev = h;
@@ -561,6 +563,18 @@ function wheelScan(built: Built[]) {
   log(`  plain small steps e.g. ${ex.filter((_, i) => i % Math.max(1, Math.floor(ex.length / 8)) === 0).slice(0, 8).map((o) => `${o.x},${o.z} ${o.dh} ${o.cls} "${o.name}" d=${o.d}/${o.len}`).join(' | ')}`);
   const big = steps.slice().sort((a, b) => Math.abs(b.dh) - Math.abs(a.dh)).slice(0, 8);
   log(`  biggest: ${big.map((o) => `${o.x},${o.z} ${o.dh} ${o.cls}/${o.br} "${o.name}" d=${o.d}/${o.len}`).join(' | ')}`);
+  const nd = Number(P.get('detail') ?? 0);
+  if (nd) {
+    // details of the biggest steps: covering items before / at the step (chunk containing the point)
+    const seen = new Set<string>();
+    const lst = steps.slice().sort((a, b) => Math.abs(b.dh) - Math.abs(a.dh)).filter((o) => { const k = `${Math.round(o.x / 15)},${Math.round(o.z / 15)}`; if (seen.has(k)) return false; seen.add(k); return Math.abs(o.dh) >= Number(P.get('dmin') ?? 0); });
+    for (const o of lst.slice(Number(P.get('d0') ?? 0), Number(P.get('d0') ?? 0) + nd)) {
+      const bt = built.find((b) => o.x >= b.vc.bounds.minX && o.x < b.vc.bounds.maxX && o.z >= b.vc.bounds.minZ && o.z < b.vc.bounds.maxZ)!;
+      const q = (bt.rc as any).queries;
+      const fmt = (x: number, z: number) => q.debugAt(x, z).map((d: any) => { const e = bt.net.edges[d[1]]; return `${d[0]}#${d[1]}${e.chain ? '/' + e.chain : ''}=${d[2].toFixed(2)}`; }).join(' ');
+      log(`  STEP ${o.dh} at ${o.x},${o.z} ${o.cls}/${o.br} "${o.name}" d=${o.d}/${o.len}: prev ${o.ph.toFixed(2)} → ${o.h.toFixed(2)} | before [${fmt(o.px, o.pz)}] | at [${fmt(o.x, o.z)}]`);
+    }
+  }
   log(`  step clusters: ${cl(steps, (o) => o.dh, (o) => `${o.cls}/${o.br} "${o.name}" d=${o.d}/${o.len}`)}`);
   log(`CHECK low-clearance: ${low.filter((o) => o.gap < 2.2).length} within 0.3–2.2 m, ${low.filter((o) => o.gap >= 2.2).length} within 2.2–4.1 m; ${cl(low.filter((o) => o.gap < 2.2), (o) => o.gap, (o) => `${o.cls}/${o.br} "${o.name}"`)}`);
 }

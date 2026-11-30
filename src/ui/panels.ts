@@ -36,10 +36,11 @@ const PEDESTRIANS: { value: Density; title: string; note: string }[] = [
   { value: 'busy', title: 'Busy', note: 'Crowded pavements (costs some performance).' },
 ];
 
-const TOGGLES: { key: 'showMinimap' | 'showInputs' | 'steeringAssist' | 'mirrors' | 'voiceGuidance'; title: string; note: string }[] = [
+const TOGGLES: { key: 'showMinimap' | 'showInputs' | 'steeringAssist' | 'stabilityControl' | 'mirrors' | 'voiceGuidance'; title: string; note: string }[] = [
   { key: 'showMinimap', title: 'Minimap', note: 'Rotating street map in the corner (M opens the big map).' },
   { key: 'showInputs', title: 'Pedal & steering bars', note: 'Shows throttle, brake, clutch and steering — handy while learning the clutch.' },
   { key: 'steeringAssist', title: 'Steering assist', note: 'Keyboard steering gets gentler at speed.' },
+  { key: 'stabilityControl', title: 'Stability control (ESC)', note: 'Brakes single wheels to catch slides, like every modern car. Turn off to practise without it.' },
   { key: 'mirrors', title: 'Mirrors', note: 'Rear-view and side mirrors (costs some performance).' },
   { key: 'voiceGuidance', title: 'Voice guidance', note: 'Spoken turn-by-turn directions while navigating.' },
 ];

@@ -184,6 +184,7 @@ class Game {
       const vehicle = new Vehicle(RAPIER, physics, world, DEFAULT_CAR);
       vehicle.setTransmission(settings.transmission);
       vehicle.setSteeringAssist(settings.steeringAssist);
+      vehicle.setStabilityControl(settings.stabilityControl);
       const car = new CarVisual(DEFAULT_CAR, { mirrors: settings.mirrors });
       car.setNight(env.isNight);
       scene.add(car.group);
@@ -399,6 +400,9 @@ class Game {
         break;
       case 'steeringAssist':
         s?.vehicle.setSteeringAssist(next.steeringAssist);
+        break;
+      case 'stabilityControl':
+        s?.vehicle.setStabilityControl(next.stabilityControl);
         break;
       case 'masterVolume':
         this.audio.setVolume(next.masterVolume);

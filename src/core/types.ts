@@ -150,8 +150,10 @@ export function makeGroundHit(): GroundHit {
 export interface GroundSampler {
   /**
    * Fills `out`; returns false (and leaves a flat fallback in `out`) if no data is loaded at (x,z).
-   * `yHint` disambiguates stacked surfaces (bridge over road): the highest surface that is not
-   * more than ~1.5 m above `yHint` wins. Omit it to get the topmost surface.
+   * `yHint` disambiguates stacked surfaces (bridge over road, tunnel under a hill): the highest surface
+   * at most ~0.6 m above `yHint` wins (what a wheel at that height stands on or can climb); if there is
+   * none, the lowest surface within ~1.5 m above it. Omit it to get the topmost surface. To ask for what
+   * lies below a point, pass `point − 1.5`.
    */
   sample(x: number, z: number, out: GroundHit, yHint?: number): boolean;
   /** Convenience: height only (0 if not loaded). */
@@ -348,6 +350,8 @@ export interface Settings {
   pedestrians: Density;
   /** spoken turn-by-turn instructions while navigating */
   voiceGuidance: boolean;
+  /** electronic stability control (ESC): brakes single wheels to stop slides */
+  stabilityControl: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -364,4 +368,5 @@ export const DEFAULT_SETTINGS: Settings = {
   traffic: 'normal',
   pedestrians: 'normal',
   voiceGuidance: true,
+  stabilityControl: true,
 };
