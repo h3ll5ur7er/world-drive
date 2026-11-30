@@ -42,8 +42,8 @@ export interface RoadStyle {
   key: string;
 }
 
-const ASPHALT = 0x3d3d3f;
-const ASPHALT_MINOR = 0x434244;
+const ASPHALT = 0x454547;
+const ASPHALT_MINOR = 0x4c4b4c;
 const PATH_PAVED = 0x8c8a84;
 const PATH_UNPAVED = 0xa08d6e;
 const GRAVEL = 0x8f8068;

@@ -98,8 +98,12 @@ const FRAG_BODY = /* glsl */ `
     float g1 = texture2D(uRoadGrain, wp * 0.23).r;
     float g2 = texture2D(uRoadGrain, wp * 0.041 + 0.31).g;
     float g3 = texture2D(uRoadGrain, wp * 0.0067 + 0.73).b;
-    float grain = (g1 - 0.5) * 0.30 + (g2 - 0.5) * 0.20 + (g3 - 0.5) * 0.28;
-    diffuseColor.rgb *= 1.0 + grain;
+    float g4 = texture2D(uRoadGrain, wp * 0.9 + 0.17).r;
+    float grain = (g1 - 0.5) * 0.45 + (g4 - 0.5) * 0.35 + (g2 - 0.5) * 0.30 + (g3 - 0.5) * 0.35;
+    // occasional darker repair patches / tar seams
+    float patchy = smoothstep(0.66, 0.72, g2) * 0.10 + smoothstep(0.72, 0.76, g3) * 0.08;
+    diffuseColor.rgb *= (1.0 + grain) * (1.0 - patchy);
+    diffuseColor.rgb *= vec3(1.0 + (g3 - 0.5) * 0.05, 1.0, 1.0 - (g3 - 0.5) * 0.05);
     float c = floor(vMark.w + 0.5);
     if (c > 0.5) {
       float lat = vMark.x;

@@ -63,6 +63,9 @@ export interface Edge {
   dips?: number[];
   /** not built at all (e.g. deep pedestrian tunnels) */
   hidden?: boolean;
+  /** edge end (edgeId*2+end) continuing straight on at the start / end node, or -1: rows there share a mitred tangent */
+  p0: number;
+  p1: number;
 }
 
 export interface NetNode {
@@ -104,6 +107,8 @@ export class RoadNet {
   nodes: NetNode[] = [];
   edges: Edge[] = [];
   fillets: Fillet[] = [];
+  /** build timings (ms): graph, geometry, segments+grid, chains, junctions */
+  timing: number[] = [];
   /** coarse grid over segments (build-time queries) */
   grid!: Grid;
   /** edge ends of nodes that need a round cap (all non-clip ends) */
@@ -125,13 +130,20 @@ export class RoadNet {
     this.bounds = vc.bounds;
     this.hf = hf;
     this.es = es;
+    const t: number[] = [performance.now()];
     this.buildGraph(vc.roads, opts);
+    t.push(performance.now());
     for (const e of this.edges) this.processGeometry(e, opts);
+    t.push(performance.now());
     this.buildSegments();
     this.grid = this.segGrid();
+    t.push(performance.now());
     this.chains();
     this.applyDips();
+    t.push(performance.now());
     this.junctions();
+    t.push(performance.now());
+    this.timing = t.slice(1).map((v, i) => +(v - t[i]).toFixed(1));
   }
 
   // ───────────────────────────── graph ─────────────────────────────
@@ -172,17 +184,14 @@ export class RoadNet {
       const p = f.points;
       const np = p.length;
       // roundabouts come as closed two-way rings: make them counter-clockwise one-way loops
-      let ring = false;
       if (np >= 16 && p[0] === p[np - 2] && p[1] === p[np - 1] && f.oneway === 0 && f.brunnel === 'none' &&
         f.cls !== 'path' && f.cls !== 'rail' && f.cls !== 'transit' && f.cls !== 'pier' && f.cls !== 'track') {
         let area = 0; // map orientation: x east, n = -z north
         for (let i = 0; i + 2 < np; i += 2) area += p[i] * -p[i + 3] - p[i + 2] * -p[i + 1];
-        ring = true;
         f = { ...f, oneway: area >= 0 ? 1 : -1 };
       }
       const style = styleFor(f);
       if (!style) continue;
-      void ring;
       const pts: number[] = [];
       for (let i = 0; i < p.length; i += 2) {
         const x = p[i], z = p[i + 1];
@@ -315,6 +324,8 @@ export class RoadNet {
         trim1: 0,
         tint: 1,
         sink: null,
+        p0: -1,
+        p1: -1,
       });
     }
     // rebuild node ends for edges
@@ -610,7 +621,7 @@ export class RoadNet {
       const st = stopsOf.get(e.id)!;
       let k = 0;
       let minRaw = Infinity;
-      const g = e.style.kind === 'rail' ? 0.05 : e.style.kind === 'road' && e.style.prio >= 2 ? 0.1 : 0.25;
+      const g = e.style.kind === 'rail' ? 0.05 : e.style.kind === 'road' && e.style.prio >= 2 ? (e.chain === 'tunnel' ? 0.12 : 0.1) : 0.25;
       const bndHi = new Float64Array(e.n).fill(Infinity), bndLo = new Float64Array(e.n).fill(-Infinity);
       for (let i = 0; i < e.n; i++) {
         const s = e.s[i];
@@ -780,6 +791,14 @@ export class RoadNet {
     }
   }
 
+  /** Mark two edge ends as continuing each other straight through a node. */
+  private pair(a: number, b: number): void {
+    const ea = this.edges[a >> 1], eb = this.edges[b >> 1];
+    if (ea === eb || Math.abs(ea.style.hw - eb.style.hw) > 0.05) return;
+    if (a & 1) ea.p1 = b; else ea.p0 = b;
+    if (b & 1) eb.p1 = a; else eb.p0 = a;
+  }
+
   /** Make branch `b` (non-master) adapt to the master road surface near its end. */
   private addBlend(b: Branch, mseg: Int32Array, mdx: number, mdz: number, hwM: number): void {
     const e = this.edges[b.end >> 1];
@@ -841,7 +860,7 @@ export class RoadNet {
         let gap = b.ang - a.ang;
         if (gap <= 0) gap += Math.PI * 2;
         const sa = edges[a.end >> 1].style, sb = edges[b.end >> 1].style;
-        if (gap < 0.25 || gap > 2.97) continue;
+        if (gap < 0.5 || gap > 2.97) continue;
         const roadA = sa.kind === 'road', roadB = sb.kind === 'road';
         if (roadA !== roadB || sa.kind === 'rail' || sb.kind === 'rail') continue;
         const r = Math.min(sa.fillet, sb.fillet);
@@ -850,7 +869,10 @@ export class RoadNet {
       }
       if (br.length === 2) {
         const dot = br[0].dx * br[1].dx + br[0].dz * br[1].dz;
-        if (dot < -0.85) continue; // straight continuation: no blend needed
+        if (dot < -0.85) {
+          this.pair(br[0].end, br[1].end);
+          continue; // straight continuation: no blend needed
+        }
       }
       // master: highest priority, most collinear pair, deterministic tie-breaks
       let maxP = 0;
@@ -870,6 +892,7 @@ export class RoadNet {
       let mdx: number, mdz: number;
       if (pa >= 0) {
         master.push(cand[pa], cand[pb]);
+        if (bestS > 0.85 + 1e-9 || cand[pa].dx * cand[pb].dx + cand[pa].dz * cand[pb].dz < -0.85) this.pair(cand[pa].end, cand[pb].end);
         mdx = cand[pa].dx - cand[pb].dx;
         mdz = cand[pa].dz - cand[pb].dz;
         const l = Math.hypot(mdx, mdz) || 1;

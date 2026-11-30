@@ -63,24 +63,44 @@ export class HeightField {
     for (let k = 0; k < w.length; k++) w[k] /= ws;
     // horizontal pass: rows of the full raw block, columns of the output
     const tmp = new Float32Array(nx * H);
-    for (let r = 0; r < H; r++) {
-      const ro = r * W;
-      const to = r * nx;
-      for (let c = 0; c < nx; c++) {
-        let s = 0;
-        const o = ro + c;
-        for (let k = 0; k <= 2 * K; k++) s += w[k] * raw[o + k];
-        tmp[to + c] = s;
-      }
-    }
     const out = (this.data = new Float32Array(nx * nz));
-    for (let r = 0; r < nz; r++) {
-      const oo = r * nx;
-      for (let c = 0; c < nx; c++) {
-        let s = 0;
-        let o = r * nx + c;
-        for (let k = 0; k <= 2 * K; k++, o += nx) s += w[k] * tmp[o];
-        out[oo + c] = s;
+    if (K === 4) {
+      // unrolled symmetric 9-tap kernel (the common case)
+      const w0 = w[4], w1 = w[5], w2 = w[6], w3 = w[7], w4 = w[8];
+      for (let r = 0; r < H; r++) {
+        let o = r * W + 4;
+        const to = r * nx;
+        for (let c = 0; c < nx; c++, o++)
+          tmp[to + c] = w0 * raw[o] + w1 * (raw[o - 1] + raw[o + 1]) + w2 * (raw[o - 2] + raw[o + 2]) +
+            w3 * (raw[o - 3] + raw[o + 3]) + w4 * (raw[o - 4] + raw[o + 4]);
+      }
+      const n1 = nx, n2 = 2 * nx, n3 = 3 * nx, n4 = 4 * nx;
+      for (let r = 0; r < nz; r++) {
+        let o = (r + 4) * nx;
+        const oo = r * nx;
+        for (let c = 0; c < nx; c++, o++)
+          out[oo + c] = w0 * tmp[o] + w1 * (tmp[o - n1] + tmp[o + n1]) + w2 * (tmp[o - n2] + tmp[o + n2]) +
+            w3 * (tmp[o - n3] + tmp[o + n3]) + w4 * (tmp[o - n4] + tmp[o + n4]);
+      }
+    } else {
+      for (let r = 0; r < H; r++) {
+        const ro = r * W;
+        const to = r * nx;
+        for (let c = 0; c < nx; c++) {
+          let s = 0;
+          const o = ro + c;
+          for (let k = 0; k <= 2 * K; k++) s += w[k] * raw[o + k];
+          tmp[to + c] = s;
+        }
+      }
+      for (let r = 0; r < nz; r++) {
+        const oo = r * nx;
+        for (let c = 0; c < nx; c++) {
+          let s = 0;
+          let o = r * nx + c;
+          for (let k = 0; k <= 2 * K; k++, o += nx) s += w[k] * tmp[o];
+          out[oo + c] = s;
+        }
       }
     }
   }

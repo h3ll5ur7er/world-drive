@@ -7,7 +7,7 @@
  */
 import type { GroundHit } from '../../core/types';
 import { Grid } from './grid';
-import { distSeg, fadeW, type RoadNet } from './network';
+import { fadeW, type RoadNet } from './network';
 
 /** Junction fill triangles (flat arrays) used by sample(). */
 export interface FillTris {
@@ -28,11 +28,11 @@ export interface DeformParams {
 }
 
 /** terrain sits this far below road ribbons (roads have skirts) */
-const ROAD_DEPTH = 0.2;
+const ROAD_DEPTH = 0.15;
 /** paths / tracks-less strips / rail beds have no skirts: keep the terrain just below */
 const PATH_DEPTH = 0.07;
 /** stride of the packed deform segment array */
-const DP = 11;
+const DP = 12;
 
 export class RoadQueries {
   readonly net: RoadNet;
@@ -112,6 +112,26 @@ export class RoadQueries {
       db[k * 4 + 3] = Math.max(net.sz0[k], net.sz1[k]) + r;
     }
     this.dg.build(db, nS);
+    // packed per-segment data for deform(): x0 z0 dx dz L lim hw T0 T1 s0 kind ends (T = blended centreline height − depth)
+    const dp = (this.dp = new Float64Array(nS * DP));
+    this.dEdgeOf = net.sEdge;
+    for (const e of net.edges) {
+      if (e.n < 2) continue;
+      const ch = e.chain;
+      const depth = ch === 'bridge' ? 0.35 : ch === 'pier' ? 0.8 : e.style.kind === 'road' ? ROAD_DEPTH : PATH_DEPTH;
+      const kind = ch === 'bridge' || ch === 'pier' ? 2 : ch === 'tunnel' ? 1 : 0;
+      let hPrev = net.heightOnSeg(e.seg0, e.x[0], e.z[0]);
+      for (let i = 0; i < e.n - 1; i++) {
+        const k = e.seg0 + i;
+        const hNext = net.heightOnSeg(k, e.x[i + 1], e.z[i + 1]);
+        const o = k * DP;
+        dp[o] = net.sx0[k]; dp[o + 1] = net.sz0[k]; dp[o + 2] = net.sdx[k]; dp[o + 3] = net.sdz[k]; dp[o + 4] = net.slen[k];
+        dp[o + 5] = e.style.hw + this.eInf[e.id]; dp[o + 6] = e.style.hw;
+        dp[o + 7] = hPrev - depth; dp[o + 8] = hNext - depth; dp[o + 9] = net.ss0[k]; dp[o + 10] = kind;
+        dp[o + 11] = (i === 0 ? 1 : 0) + (i === e.n - 2 ? 2 : 0);
+        hPrev = hNext;
+      }
+    }
   }
 
   /** Height of road item `it` (segment or fill triangle) at (x,z); NaN if (x,z) is not on it. */
@@ -261,103 +281,85 @@ export class RoadQueries {
     const g = this.dg;
     const c = g.cellOf(x, z);
     if (c < 0) return raw;
-    const net = this.net;
-    const edges = net.edges;
-    
+    const P = this.dp;
+    const dE = this.dEdge, dD = this.dDist, dT = this.dT, dS0 = this.dS0, dK = this.dKind;
+    const R0 = this.cell + 0.05;
     let m = 0;
     let cap = Infinity;
-    const mCut = this.mCut, mFill = this.mFill;
-    const sx0 = net.sx0, sz0 = net.sz0, sdx = net.sdx, sdz = net.sdz, slen = net.slen, sEdge = net.sEdge, eLim = this.eLim;
     for (let q = g.start[c], q1 = g.start[c + 1]; q < q1; q++) {
       const k = g.items[q];
-      const ei = sEdge[k];
-      const rx = x - sx0[k], rz = z - sz0[k];
-      const tp = rx * sdx[k] + rz * sdz[k];
-      const L = slen[k];
+      const o = k * DP;
+      const rx = x - P[o], rz = z - P[o + 1];
+      const ddx = P[o + 2], ddz = P[o + 3], L = P[o + 4];
+      const tp = rx * ddx + rz * ddz;
       const t = tp < 0 ? 0 : tp > L ? L : tp;
-      const px = rx - sdx[k] * t, pz = rz - sdz[k] * t;
+      const px = rx - ddx * t, pz = rz - ddz * t;
       const d2 = px * px + pz * pz;
-      const lim = eLim[ei];
+      const lim = P[o + 5];
       if (d2 > lim * lim) continue;
-      const e = edges[ei];
-      const hw = e.style.hw;
-      // Hard cap: the vertex must stay below every ribbon point within mCut of it (any terrain
-      // triangle overlapping the ribbon has all its vertices within that distance). Exact over
-      // the part of this segment whose ribbon lies within the disc.
-      // Square footprint (±cell, Chebyshev) = union of the terrain triangles touching this vertex
-      // for any diagonal split, grown by the half width: clip the centreline segment to it.
-      const R = this.cell + hw + 0.05;
+      const hw = P[o + 6];
+      const T0 = P[o + 7], dTdt = L > 0 ? (P[o + 8] - T0) / L : 0;
+      // Hard cap: the vertex must stay below every ribbon point inside the footprint of the terrain
+      // triangles touching it (for any diagonal split that is the square ±cell, Chebyshev). Clip
+      // the centreline segment to that square grown by the half width; the profile is linear on it.
+      const R = R0 + hw;
       if (d2 < 2 * R * R) {
-        let ta = 0, tb = L;
-        const ddx = sdx[k], ddz = sdz[k];
-        // Liang–Barsky against |rx - ddx·t| ≤ R, |rz - ddz·t| ≤ R
-        if (Math.abs(ddx) < 1e-12) { if (Math.abs(rx) > R) tb = -1; }
-        else {
+        // first / last segment of an edge: the round cap continues the end grade (see heightOnSeg)
+        const ext = P[o + 11];
+        let ta = ext === 1 || ext === 3 ? -hw : 0, tb = ext >= 2 ? L + hw : L;
+        if (ddx > 1e-12 || ddx < -1e-12) {
           let a = (rx - R) / ddx, b = (rx + R) / ddx;
           if (a > b) { const tt = a; a = b; b = tt; }
           if (a > ta) ta = a;
           if (b < tb) tb = b;
-        }
-        if (Math.abs(ddz) < 1e-12) { if (Math.abs(rz) > R) tb = -1; }
-        else {
+        } else if (rx > R || rx < -R) tb = -1;
+        if (ddz > 1e-12 || ddz < -1e-12) {
           let a = (rz - R) / ddz, b = (rz + R) / ddz;
           if (a > b) { const tt = a; a = b; b = tt; }
           if (a > ta) ta = a;
           if (b < tb) tb = b;
-        }
+        } else if (rz > R || rz < -R) tb = -1;
         if (ta <= tb) {
-          let ha: number, hb: number;
-          if (e.b0 === null && e.b1 === null) {
-            const h0 = net.sh0[k], dh = (net.sh1[k] - h0) / (L || 1);
-            ha = h0 + dh * ta;
-            hb = h0 + dh * tb;
-          } else {
-            ha = net.heightOnSeg(k, sx0[k] + sdx[k] * ta, sz0[k] + sdz[k] * ta);
-            hb = net.heightOnSeg(k, sx0[k] + sdx[k] * tb, sz0[k] + sdz[k] * tb);
-          }
-          const ch = e.chain;
-          const depth = ch === 'bridge' ? 0.35 : ch === 'pier' ? 0.8 : e.style.kind === 'road' ? ROAD_DEPTH : PATH_DEPTH;
-          const mh = (ha < hb ? ha : hb) - depth;
+          const mh = T0 + dTdt * (dTdt > 0 ? ta : tb);
           if (mh < cap) cap = mh;
         }
       }
+      const kind = P[o + 10];
+      if (kind === 2) continue; // bridges / piers: cap only
+      const ei = this.dEdgeOf[k];
       const d = Math.sqrt(d2) - hw;
-      const sa = net.ss0[k] + t;
+      const sa = P[o + 9] + t;
       let j = 0;
       while (j < m && !(dE[j] === ei && Math.abs(dS0[j] - sa) < 25)) j++;
       if (j < m) {
-        if (d < dD[j]) { dD[j] = d; dS[j] = k; dS0[j] = sa; }
+        if (d < dD[j]) { dD[j] = d; dT[j] = T0 + dTdt * t; dS0[j] = sa; }
       } else if (m < dE.length) {
-        dE[m] = ei; dD[m] = d; dS[m] = k; dS0[m] = sa; m++;
+        dE[m] = ei; dD[m] = d; dT[m] = T0 + dTdt * t; dS0[m] = sa; dK[m] = kind; m++;
       }
     }
-    if (this.debug) for (let j = 0; j < m; j++) this.debug.push([edges[dE[j]].style.key, dE[j], dD[j], net.heightOnSeg(dS[j], x, z)]);
-    if (m === 0) return raw;
-    let sw = 0, swt = 0;
-    for (let j = 0; j < m; j++) {
-      const e = edges[dE[j]];
-      const d = dD[j];
-      const H = net.heightOnSeg(dS[j], x, z);
-      const ch = e.chain;
-      if (ch === 'bridge' || ch === 'pier') {
-        continue; // bridges / piers: cap only (above)
+    if (this.debug) for (let j = 0; j < m; j++) this.debug.push([this.net.edges[dE[j]].style.key, dE[j], dD[j], dT[j]]);
+    let h = raw;
+    if (m > 0) {
+      const mCut = this.mCut, mFill = this.mFill;
+      let sw = 0, swt = 0;
+      for (let j = 0; j < m; j++) {
+        const d = dD[j];
+        const T = dT[j];
+        const diff = raw - T;
+        let w: number;
+        if (diff > 0) {
+          const B = dK[j] === 1 ? Math.min(25, Math.max(4, diff * 0.8)) : Math.min(8, Math.max(3, diff * 0.6 + 3));
+          w = fadeW(d, mCut, B);
+        } else {
+          const B = Math.min(8, Math.max(3, -diff * 0.6 + 3));
+          w = fadeW(d, mFill, B);
+        }
+        sw += w;
+        swt += w * (T - raw);
       }
-      const T = H - (e.style.kind === 'road' ? ROAD_DEPTH : PATH_DEPTH);
-      const diff = raw - T;
-      let w: number;
-      if (diff > 0) {
-        const B = ch === 'tunnel' ? Math.min(25, Math.max(4, diff * 0.8)) : Math.min(8, Math.max(3, diff * 0.6 + 3));
-        w = fadeW(d, mCut, B);
-      } else {
-        const B = Math.min(8, Math.max(3, -diff * 0.6 + 3));
-        w = fadeW(d, mFill, B);
-      }
-      sw += w;
-      swt += w * (T - raw);
+      h = raw + (sw > 1 ? swt / sw : swt);
     }
-    let h = raw + (sw > 1 ? swt / sw : swt);
-    if (h > cap) h = cap;
-    return h;
+    return h > cap ? cap : h;
   }
 
   nearestRoad(

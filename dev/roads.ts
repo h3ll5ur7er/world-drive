@@ -81,6 +81,8 @@ async function main() {
     times.sort((a, b) => a - b);
     log(`chunk ${vc.tx}/${vc.ty}: ${st.features} features → ${st.edges} edges, ${st.segments} segs, ${st.vertices} verts, ${st.triangles} tris; build min ${times[0].toFixed(1)} / median ${times[times.length >> 1].toFixed(1)} ms (best run: hf ${st.msHeightField.toFixed(1)}, net ${st.msNetwork.toFixed(1)}, index ${st.msIndex.toFixed(1)}, mesh ${st.msMesh.toFixed(1)})`);
     scene.add(rc.group);
+    log('  net timing [graph, geometry, segs+grid, chains, junctions]: ' + JSON.stringify((rc as any).net.timing));
+    log('  meshes: ' + rc.group.children.map((m: any) => `${m.name}:${m.geometry.attributes.position.count}`).join(' '));
     const td0 = performance.now();
     const terr = buildTerrain(vc, rc, elev, cell);
     log(`  terrain ${terr.N}² cells, deform pass ${(performance.now() - td0).toFixed(1)} ms (incl. sampleRaw)`);
@@ -317,7 +319,7 @@ function placeCamera(view: string, nth: number, built: Built[], cam: THREE.Persp
     const at = (P.get('at') ?? '').split(',').map(Number);
     for (const bt of view === 'border' ? built.slice(0, 1) : built)
       for (const e of bt.net.edges) {
-        if (!e.style.drivable || e.chain) continue;
+        if (!e.style.drivable || e.chain || e.style.prio < Number(P.get('minp') ?? 0)) continue;
         for (let i = 0; i + 1 < e.n; i++) {
           if (!e.inside[i] || !e.inside[i + 1]) continue;
           let score = 0;
@@ -347,7 +349,7 @@ function placeCamera(view: string, nth: number, built: Built[], cam: THREE.Persp
       const sp = built[0].rc.nearestRoad(sx, sz, 30) ?? built[built.length - 1].rc.nearestRoad(sx, sz, 30);
       if (view === 'border' && sp) { const fwd = Math.cos(sp.heading) > 0; void fwd; }
       let px = sx, pz = sz, hd = Math.atan2(fx * dir, -fz * dir);
-      if (sp && (view === 'driver' || view === 'border')) { px = sp.x; pz = sp.z; hd = view === 'border' && Math.cos(sp.heading) < 0 ? sp.heading + Math.PI : sp.heading; log(`  nearestRoad: ${sp.cls} "${sp.name}" y ${sp.y.toFixed(2)} heading ${(sp.heading * 180 / Math.PI).toFixed(0)}° dist ${sp.dist.toFixed(2)}`); }
+      if (sp && (view === 'driver' || view === 'border' || P.get('eye'))) { px = sp.x; pz = sp.z; hd = view === 'border' && Math.cos(sp.heading) < 0 ? sp.heading + Math.PI : sp.heading; log(`  nearestRoad: ${sp.cls} "${sp.name}" y ${sp.y.toFixed(2)} heading ${(sp.heading * 180 / Math.PI).toFixed(0)}° dist ${sp.dist.toFixed(2)}`); }
       const gy = ground(px, pz);
       pos = new THREE.Vector3(px, gy + Number(P.get('eyeh') ?? 1.2), pz);
       target = new THREE.Vector3(px + Math.sin(hd) * 40, gy + 1.2 + Number(P.get('pitch') ?? -2), pz - Math.cos(hd) * 40);

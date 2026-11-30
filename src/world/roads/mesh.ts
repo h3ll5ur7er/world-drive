@@ -157,7 +157,7 @@ export function buildFillets(net: RoadNet): { polys: FilletPoly[]; tris: FillTri
       cx = (ra * nbz - rb * naz) / det;
       cz = (nax * rb - nbx * ra) / det;
       const ta = cx * A.dx + cz * A.dz, tb = cx * B.dx + cz * B.dz;
-      if (ta >= 0 && tb >= 0 && ta <= limA && tb <= limB) { ok = true; break; }
+      if (ta >= 0 && tb >= 0 && ta <= limA && tb <= limB && ta < 2.5 * r + ha + hb && tb < 2.5 * r + ha + hb) { ok = true; break; }
       r *= 0.55;
     }
     if (!ok || r < 0.3) continue;
@@ -187,7 +187,7 @@ export function buildFillets(net: RoadNet): { polys: FilletPoly[]; tris: FillTri
     let da = a1 - a0;
     while (da > Math.PI) da -= Math.PI * 2;
     while (da < -Math.PI) da += Math.PI * 2;
-    const steps = Math.max(2, Math.ceil(Math.abs(da) / 0.2));
+    const steps = Math.max(2, Math.ceil(Math.abs(da) / 0.28));
     for (let k = 0; k <= steps; k++) {
       const a = a0 + (da * k) / steps;
       add(Cx + Math.cos(a) * r, Cz + Math.sin(a) * r);
@@ -332,10 +332,27 @@ export function buildMeshes(
         const l = Math.hypot(qx, qz) || 1; qx /= l; qz /= l;
         tx += qx; tz += qz;
       }
+      // straight-through joins: share the mitred tangent with the continuing edge (seamless)
+      const pr = i === 0 ? e.p0 : i === e.n - 1 ? e.p1 : -1;
+      let joinCos = 1;
+      if (pr >= 0) {
+        const f = edges[pr >> 1];
+        const fs = pr & 1 ? f.seg0 + f.n - 2 : f.seg0;
+        const vx = pr & 1 ? -net.sdx[fs] : net.sdx[fs], vz = pr & 1 ? -net.sdz[fs] : net.sdz[fs]; // out of the node
+        const own = i === 0 ? 1 : -1; // own direction pointing out of the node is ±(segment dir)
+        const sg = i === 0 ? e.seg0 : e.seg0 + e.n - 2;
+        const ux = net.sdx[sg] * own, uz = net.sdz[sg] * own;
+        // travel tangent along this edge at the node
+        tx = (ux - vx) * own; tz = (uz - vz) * own;
+        const tl2 = Math.hypot(tx, tz) || 1;
+        tx /= tl2; tz /= tl2;
+        joinCos = Math.max(0.65, Math.abs(tx * net.sdx[sg] + tz * net.sdz[sg]));
+      }
       const tl = Math.hypot(tx, tz) || 1;
       tx /= tl; tz /= tl;
       let miter = 1;
       if (usePrev && useNext) miter = 1 / Math.max(0.65, tx * qx + tz * qz);
+      else if (pr >= 0) miter = 1 / joinCos;
       rows.push({
         x: e.x[i], z: e.z[i], lx: -tz * miter, lz: tx * miter, h: e.h[i], s: e.s[i],
         seg: e.seg0 + Math.min(i, e.n - 2), sink: !!e.sink && e.sink[i] === 1,
@@ -399,16 +416,20 @@ export function buildMeshes(
       bridgeStructure(e, rows);
       return;
     }
-    // skirts: embankment-like verge strips hiding the gap down to the (deformed) terrain
-    const base = s.kind === 'road' ? 0.9 : 0.25;
+    // skirts: embankment-like verge strips hiding the gap down to the (deformed) terrain. On
+    // level ground the terrain sits just below the edge and no skirt is needed; on grades the
+    // terrain under a ribbon edge can be up to ~grade × cell lower.
+    const base = s.kind === 'road' ? 0.35 : 0.15;
     const skDepth = rows.map((r) => {
       const g = Math.abs(net.sh1[r.seg] - net.sh0[r.seg]) / (net.slen[r.seg] || 1);
       return Math.min(3, base + g * opts.cell * 1.5);
     });
-    const needSkirt = s.kind === 'road' || skDepth.some((d) => d > 0.4);
-    for (const side of needSkirt ? [-1, 1] : []) {
+    const SK_MIN = 0.45;
+    for (const side of [-1, 1]) {
       let pt = -1, pb = -1;
       for (let k = 0; k < rows.length; k++) {
+        const need = isRoad || skDepth[k] > SK_MIN || (k > 0 && skDepth[k - 1] > SK_MIN) || (k + 1 < rows.length && skDepth[k + 1] > SK_MIN);
+        if (!need) { pt = -1; continue; }
         const r = rows[k];
         const ex = r.x + r.lx * s.hw * side, ez = r.z + r.lz * s.hw * side;
         const h = H(r.seg, ex, ez) - (r.sink ? 0.04 : 0);
@@ -568,14 +589,28 @@ export function buildMeshes(
     mb.quad(t0, t1, t3, t2, 0, 1, 0);
   }
 
+  /** shared-vertex loft of an open profile polyline [lat, dy, nLat, nY]* (smooth normals) */
+  function loftSmooth(mb: MB, rows: Row[], prof: number[][], col: THREE.Color) {
+    let prev: number[] | null = null;
+    for (const r of rows) {
+      const ll = Math.hypot(r.lx, r.lz) || 1;
+      const ux = r.lx / ll, uz = r.lz / ll;
+      const ids = prof.map(([l, y, nl, ny]) => mb.v(r.x + r.lx * l, r.h + y, r.z + r.lz * l, ux * nl, ny, uz * nl, col));
+      if (prev) for (let k = 0; k + 1 < ids.length; k++) {
+        const nl = prof[k][2] + prof[k + 1][2], ny = prof[k][3] + prof[k + 1][3];
+        mb.quad(prev[k], prev[k + 1], ids[k], ids[k + 1], ux * nl, ny, uz * nl);
+      }
+      prev = ids;
+    }
+  }
+
   function rails(rows: Row[]) {
     // break rails at level crossings (rows lying on a road surface)
     let run: Row[] = [];
-    const prof: number[][] = [];
-    for (const g of [-0.7175, 0.7175])
-      prof.push([g - 0.036, 0.02, g - 0.036, 0.17, -1, 0], [g - 0.036, 0.17, g + 0.036, 0.17, 0, 1], [g + 0.036, 0.17, g + 0.036, 0.02, 1, 0]);
     const flush = () => {
-      if (run.length >= 2) loft(st, run, prof, railCol);
+      if (run.length >= 2)
+        for (const g of [-0.7175, 0.7175])
+          loftSmooth(st, run, [[g - 0.036, 0.02, -1, 0.2], [g - 0.036, 0.17, -0.6, 0.8], [g + 0.036, 0.17, 0.6, 0.8], [g + 0.036, 0.02, 1, 0.2]], railCol);
       run = [];
     };
     for (const r of rows) {
@@ -595,8 +630,13 @@ export function buildMeshes(
       if (nd.clip || (end ? e.b1 : e.b0)) continue; // blended branch ends lie inside the master road
       if (nd.x < b.minX || nd.x > b.maxX || nd.z < b.minZ || nd.z > b.maxZ) continue;
       const seg = end ? e.seg0 + e.n - 2 : e.seg0;
-      const col = srgb(e.style.color, e.tint);
       const hw = e.style.hw;
+      // outward direction of the end (away from the ribbon)
+      const ox2 = end ? net.sdx[seg] : -net.sdx[seg], oz2 = end ? net.sdz[seg] : -net.sdz[seg];
+      // no cap where the ribbon continues seamlessly into a partner edge (shared mitred row)
+      const pr = end ? e.p1 : e.p0;
+      if (pr >= 0 && !edges[pr >> 1].hidden) continue;
+      const col = srgb(e.style.color, e.tint);
       const sink = !!e.sink && e.sink[end ? e.n - 1 : 0] === 1;
       const hAt = (x: number, z: number) => {
         const h = H(seg, x, z);
@@ -607,11 +647,16 @@ export function buildMeshes(
       const hc = hAt(nd.x, nd.z);
       normalAt(seg, nd.x, nd.z, hc, true);
       const c0 = L0.v(nd.x, hc, nd.z, nrm[0], nrm[1], nrm[2], col);
-      const deadEnd = nd.ends.length === 1 && !e.chain && e.style.kind === 'road';
+      const capGrade = Math.abs(net.sh1[seg] - net.sh0[seg]) / (net.slen[seg] || 1);
+      const deadEnd = nd.ends.length === 1 && !e.chain && 0.35 + capGrade * opts.cell * 1.5 > 0.45;
+      const capSk = Math.min(3, 0.35 + capGrade * opts.cell * 1.5);
       const ring: number[] = [];
       const skT: number[] = [], skB: number[] = [];
-      for (let k = 0; k <= discSteps; k++) {
-        const a = (k / discSteps) * Math.PI * 2;
+      // half disc beyond the end (the ribbon itself covers the other half)
+      const a0 = Math.atan2(oz2, ox2) - Math.PI / 2;
+      const hs = discSteps >> 1;
+      for (let k = 0; k <= hs; k++) {
+        const a = a0 + (k / hs) * Math.PI;
         const ca = Math.cos(a), sa = Math.sin(a);
         const x = nd.x + ca * hw, z = nd.z + sa * hw;
         const h = hAt(x, z);
@@ -619,13 +664,13 @@ export function buildMeshes(
         ring.push(L0.v(x, h, z, nrm[0], nrm[1], nrm[2], col));
         if (deadEnd) {
           skT.push(L0.v(x, h, z, ca * 0.8, 0.6, sa * 0.8, skirtCol));
-          skB.push(L0.v(x + ca * 0.6, h - 1.3, z + sa * 0.6, ca * 0.8, 0.6, sa * 0.8, skirtCol));
+          skB.push(L0.v(x + ca * capSk * 0.9, h - capSk, z + sa * capSk * 0.9, ca * 0.8, 0.6, sa * 0.8, skirtCol));
         }
       }
-      for (let k = 0; k < discSteps; k++) {
+      for (let k = 0; k < hs; k++) {
         L0.tri(c0, ring[k], ring[k + 1], 0, 1, 0);
         if (deadEnd) {
-          const a = ((k + 0.5) / discSteps) * Math.PI * 2;
+          const a = a0 + ((k + 0.5) / hs) * Math.PI;
           L0.quad(skT[k], skT[k + 1], skB[k], skB[k + 1], Math.cos(a), 0, Math.sin(a));
         }
       }
