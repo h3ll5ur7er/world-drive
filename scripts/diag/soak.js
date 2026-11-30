@@ -7,7 +7,7 @@
   const H = 1 / 120;
   const inp = { ...g.input.poll(0) };
   for (const k in inp) if (typeof inp[k] === 'boolean') inp[k] = false;
-  Object.assign(inp, { throttle: 0, brake: 0, clutch: 0, handbrake: 0, steer: 0, gearSelect: null, steerAnalog: true, lookX: 0, lookY: 0 });
+  Object.assign(inp, { throttle: 0, brake: 0, clutch: 0, handbrake: 0, steer: 0, gearSelect: null, steerAnalog: true, steerDevice: 'wheel', lookX: 0, lookY: 0 });
   const P = { x: 0, y: 0, z: 0, tx: 0, tz: 0 };
   const hit = { height: 0, nx: 0, ny: 1, nz: 0, surface: 0, onRoad: false };
   const home = { x: tel.position.x, z: tel.position.z };
@@ -88,7 +88,7 @@
     pickStart(); place();
     inp.brake = 1; for (let i = 0; i < 60; i++) step(); inp.brake = 0;
     const odo0 = tel.odometer;
-    let n = 0, lost = 0, frozen = 0, lastEvt = -9, simT = 0, maxVy = 0, launches = 0, stuckT = 0, stuck = 0;
+    let n = 0, lost = 0, frozen = 0, lastEvt = -9, simT = 0, maxVy = 0, launches = 0, stuckT = 0, stuck = 0, onLane = 0, offLaneKm = 0;
     const air = [0, 0, 0, 0];
     const target = kmPer * 1000;
     while (tel.odometer - odo0 < target && n < 120 * 60 * 6) {
@@ -123,7 +123,7 @@
       look(15, P); const ax = P.x - p.x, az = P.z - p.z;
       look(40, P); const bx = P.x - p.x, bz = P.z - p.z;
       const turn = Math.abs(Math.atan2(ax * bz - az * bx, ax * bx + az * bz));
-      const vMax = Math.min(kmh / 3.6, Math.sqrt((0.35 * 9.81 * 25) / Math.max(turn, 0.05)));
+      const vMax = Math.min(kmh / 3.6, Math.sqrt((0.3 * 9.81 * 25) / Math.max(turn, 0.05)));
       const err = vMax - sp;
       inp.throttle = Math.max(0, Math.min(1, err * 0.4));
       inp.brake = err < -1.5 ? Math.min(1, -err * 0.15) : 0;
@@ -140,11 +140,12 @@
       if (p.y - hit.height - 0.726 > 0.5) ev = ev || 'high';
       if (ev && sp > 3 && simT - lastEvt > 2 && simNow - placedAt > 1.5) {
         lastEvt = simT; launches++;
-        events.push({ kmh, ev, x: +p.x.toFixed(1), z: +p.z.toFixed(1), y: +p.y.toFixed(2), v: +(sp * 3.6).toFixed(0), vy: +lv.y.toFixed(2), rot: +rp.toFixed(2), road: `${E.cls}/${E.brunnel} "${E.name}"`, ground: [0, 1, 2, 3].map(groundUnder) });
+        if (latErr < 2.5) onLane++;
+        events.push({ kmh, ev, lat: +latErr.toFixed(1), x: +p.x.toFixed(1), z: +p.z.toFixed(1), y: +p.y.toFixed(2), v: +(sp * 3.6).toFixed(0), vy: +lv.y.toFixed(2), rot: +rp.toFixed(2), road: `${E.cls}/${E.brunnel} "${E.name}"`, ground: [0, 1, 2, 3].map(groundUnder) });
       }
     }
     const km = (tel.odometer - odo0) / 1000;
-    results.push({ kmh, km: +km.toFixed(2), simS: +simT.toFixed(0), meanKmh: +(km / simT * 3600).toFixed(0), launches, perKm: +(launches / Math.max(km, 0.01)).toFixed(2), lost, stuck, frozen, maxVy: +maxVy.toFixed(2) });
+    results.push({ kmh, onLaneLaunches: onLane, onLanePerKm: +(onLane / Math.max(km, 0.01)).toFixed(2), km: +km.toFixed(2), simS: +simT.toFixed(0), meanKmh: +(km / simT * 3600).toFixed(0), launches, perKm: +(launches / Math.max(km, 0.01)).toFixed(2), lost, stuck, frozen, maxVy: +maxVy.toFixed(2) });
   }
   return { results, events: events.slice(0, 40) };
 })()
