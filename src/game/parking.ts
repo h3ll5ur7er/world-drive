@@ -227,7 +227,9 @@ export class ParkingPractice {
     for (let i = 1; i < count; i++) {
       const qx = px + Math.sin(ph) * STEP, qz = pz - Math.cos(ph) * STEP;
       const r = ctx.nearestRoad(qx, qz, 4, streetsOnly);
-      if (!r || r.dist > 1.5 || r.cls === 'track' || Math.abs(angDiff(r.heading, ph)) > 20 * DEG) {
+      // `r.dist` is measured to the centreline; what matters is that the lane point continues our lane
+      // (on wide roads the lane itself is > 1.5 m from the centreline)
+      if (!r || Math.hypot(r.x - qx, r.z - qz) > 1.5 || r.cls === 'track' || Math.abs(angDiff(r.heading, ph)) > 20 * DEG) {
         stations.push({ x: qx, z: qz, y: stations[i - 1].y, heading: ph, kerb: NaN });
         px = qx;
         pz = qz;
