@@ -179,7 +179,7 @@ export const DEFAULT_PARAMS: SimParams = {
   riskyProb: 0.05,
   midBlockProb: 0.14,
   idleProb: 0.05,
-  standProb: 0.1,
+  standProb: 0.07,
   pairProb: 0.2,
 };
 
@@ -227,6 +227,7 @@ export class PedSim {
   private candVer = -1;
   private time = 0;
   private followT = 0;
+  private warm = 0;
   private px = 0;
   private pz = 0;
 
@@ -301,6 +302,13 @@ export class PedSim {
     if (this.followT <= 0) {
       this.followT = 0.25;
       this.follow();
+    }
+
+    // pre-compute path/road crossings of nearby paths, a couple per frame (keeps lane starts cheap)
+    for (let k = 0, n = this.candEdges.length; k < 2 && n > 0; k++) {
+      this.warm = (this.warm + 1) % n;
+      const e = this.candEdges[this.warm];
+      if (e.kind === 'path' && e.alive) this.pathCrossings(e);
     }
 
     // population control
@@ -841,7 +849,11 @@ export class PedSim {
 
   private pathX = new WeakMap<GraphEdge, PathCrossings>();
 
-  /** Find where path `e` runs over a road carriageway (coarse per sample, then refined every metre). */
+  /**
+   * Where path `e` runs over a road carriageway without a shared node:
+   * segment–centreline intersections (± the road's half width along the path),
+   * plus path ends lying on a carriageway. Cached per edge.
+   */
   pathCrossings(e: GraphEdge): PathCrossings {
     let pc = this.pathX.get(e);
     if (pc) return pc;
@@ -849,57 +861,79 @@ export class PedSim {
     this.pathX.set(e, pc);
     if (e.brunnel !== 'none') return pc;
     const g = this.graph;
-    const onRoad = (s: number): GraphEdge | null => {
-      g.pointAt(e, s, 0, EP);
-      const hit = g.nearestEdge(EP.x, EP.z, 10, 'road');
-      if (!hit) return null;
-      const r = hit.edge;
-      if (r.brunnel !== 'none' || Math.abs(EP.y - r.y[0]) > 30) return null;
-      return hit.dist < r.halfWidth + 0.3 ? r : null;
-    };
-    let inside: GraphEdge | null = null;
-    let start = 0;
-    const n = e.n;
-    for (let i = 0; i < n - 1; i++) {
-      const sa = e.s[i];
-      const sb = e.s[i + 1];
-      // coarse test: both ends far from any road → skip the segment
-      let near = false;
-      for (const sv of [sa, sb]) {
-        g.pointAt(e, sv, 0, EP);
-        const hit = g.nearestEdge(EP.x, EP.z, 12, 'road');
-        if (hit && hit.dist < hit.edge.halfWidth + 4.2) near = true;
-      }
-      if (!near && !inside) continue;
-      const steps = Math.max(1, Math.ceil((sb - sa) * 2));
-      for (let k = i === 0 ? 0 : 1; k <= steps; k++) {
-        const sv = sa + ((sb - sa) * k) / steps;
-        const r = onRoad(sv);
-        if (r && !inside) {
-          inside = r;
-          start = sv;
-        } else if (!r && inside) {
-          pc.s0.push(start);
-          pc.s1.push(sv);
-          pc.road.push(inside);
-          inside = null;
+    const near = this.near;
+    const ex = e.x;
+    const ez = e.z;
+    for (let i = 0; i + 1 < e.n; i++) {
+      const ax = ex[i];
+      const az = ez[i];
+      const dx = ex[i + 1] - ax;
+      const dz = ez[i + 1] - az;
+      const segLen = Math.sqrt(dx * dx + dz * dz);
+      if (segLen < 1e-6) continue;
+      near.length = 0;
+      g.edgesNear(ax + dx * 0.5, az + dz * 0.5, segLen * 0.5 + 10, near);
+      for (let q = 0; q < near.length; q++) {
+        const r = near[q];
+        if (r.kind !== 'road' || r.brunnel !== 'none') continue;
+        for (let k = 0; k + 1 < r.n; k++) {
+          const bx = r.x[k];
+          const bz = r.z[k];
+          const fx = r.x[k + 1] - bx;
+          const fz = r.z[k + 1] - bz;
+          const den = dx * fz - dz * fx;
+          if (Math.abs(den) < 1e-9) continue;
+          const t = ((bx - ax) * fz - (bz - az) * fx) / den; // along the path segment
+          const u = ((bx - ax) * dz - (bz - az) * dx) / den; // along the road segment
+          if (t < 0 || t > 1 || u < 0 || u > 1) continue;
+          if (Math.abs(e.y[i] + (e.y[i + 1] - e.y[i]) * t - (r.y[k] + (r.y[k + 1] - r.y[k]) * u)) > 3) continue; // over/under
+          const fl = Math.sqrt(fx * fx + fz * fz) || 1;
+          const sin = Math.abs(den) / (segLen * fl);
+          const half = Math.min(25, (r.halfWidth + 0.3) / Math.max(sin, 0.2));
+          const sc = e.s[i] + segLen * t;
+          pc.s0.push(Math.max(0, sc - half));
+          pc.s1.push(Math.min(e.length, sc + half));
+          pc.road.push(r);
         }
       }
     }
-    if (inside) {
-      pc.s0.push(start);
-      pc.s1.push(e.length);
-      pc.road.push(inside);
+    near.length = 0;
+    // path ends resting on a carriageway (no vertex shared with the road)
+    for (const atEnd of [false, true]) {
+      const sEnd = atEnd ? e.length : 0;
+      g.pointAt(e, sEnd, 0, EP);
+      const hit = g.nearestEdge(EP.x, EP.z, 12, 'road');
+      if (!hit || hit.edge.brunnel !== 'none' || hit.dist >= hit.edge.halfWidth + 0.3) continue;
+      const node = g.nodes.get(atEnd ? e.b : e.a);
+      if (node && node.edges.length > 1) continue; // a real junction: handled by the node logic
+      let d = 0;
+      for (; d < 20; d += 0.5) {
+        g.pointAt(e, atEnd ? e.length - d : d, 0, EP);
+        const h2 = g.nearestEdge(EP.x, EP.z, 12, 'road');
+        if (!h2 || h2.dist >= h2.edge.halfWidth + 0.3) break;
+      }
+      pc.s0.push(atEnd ? Math.max(0, e.length - d) : 0);
+      pc.s1.push(atEnd ? e.length : Math.min(e.length, d));
+      pc.road.push(hit.edge);
     }
-    // merge intervals separated by a sliver (dual carriageways, splitter islands)
-    for (let i = pc.s0.length - 1; i > 0; i--) {
-      if (pc.s0[i] - pc.s1[i - 1] < 2) {
-        pc.s1[i - 1] = pc.s1[i];
-        pc.s0.splice(i, 1);
-        pc.s1.splice(i, 1);
-        pc.road.splice(i, 1);
+    // sort + merge overlapping / nearly touching intervals (dual carriageways, splitter islands)
+    const idx = pc.s0.map((_, i) => i).sort((a, b) => pc!.s0[a] - pc!.s0[b]);
+    const s0: number[] = [];
+    const s1: number[] = [];
+    const road: GraphEdge[] = [];
+    for (const i of idx) {
+      const n = s0.length;
+      if (n && pc.s0[i] - s1[n - 1] < 2) {
+        if (pc.s1[i] > s1[n - 1]) s1[n - 1] = pc.s1[i];
+      } else {
+        s0.push(pc.s0[i]);
+        s1.push(pc.s1[i]);
+        road.push(pc.road[i]);
       }
     }
+    pc.s0 = s0;
+    pc.s1 = s1;
+    pc.road = road;
     return pc;
   }
 

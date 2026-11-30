@@ -339,7 +339,7 @@ export class BayExercise {
     if (this.started || inRow) for (const pk of this.parked) if (rectGap(c, pk.corners) < 0.3) return 'closeCar';
 
     if (this.started && a.angleDeg < 75) {
-      if (a.angleDeg > 18) return 'turn'; // cue a little early: the wheel takes a moment to straighten
+      if (a.angleDeg > 6) return 'turn'; // cue a little early: the wheel takes a moment to straighten
       // straight in the bay axis: centred enough to just reverse straight back?
       const off = Math.abs(g.left - g.right) / 2;
       if (off > (bay.width - spec.width) / 2 + 0.05) return 'offCentre';
