@@ -3,6 +3,7 @@
 //   &speed=kmh &rpm= &gear=-1..6 &trans=manual|manual-autoclutch|automatic &ind=left|right|hazard
 //   &hint=text &mobile=1 &static=1 (freeze animation) &stalled=1 &lights=1 &hand=1 &q=search-text
 //   state=navigate (pause menu "Navigate to…" view)   &pin=1 (map: pre-select a point)
+//   &limit=50 (speed limit in the display units) &speeding=1 &toasts=1 (instructor toasts burst)
 //   &nav=turn|roundabout|fork|then|arrive|reroute|uturn|merge|exit (fake route + guidance card) &units=mph
 import * as THREE from 'three';
 import { DEFAULT_CAR, DEFAULT_START, SOURCES } from '../src/core/config';
@@ -214,6 +215,20 @@ let last = performance.now();
 let blinkT = 0;
 const hint = P.get('hint') ?? '';
 const frame: HudFrame = { tel, lat, lon, headingDeg: heading, roadName: 'Bahnhofstrasse', placeName: 'Thun', fps: 60, hint };
+if (P.has('limit')) frame.speedLimit = num('limit', 0) / (settings.units === 'mph' ? 2.236936 : 3.6);
+frame.speeding = P.get('speeding') === '1';
+// window.setLimit(kmhOrMph, speeding) for manual checks of the pop animation
+(window as unknown as { setLimit: (v: number, sp?: boolean) => void }).setLimit = (v, sp = false) => {
+  frame.speedLimit = v / (settings.units === 'mph' ? 2.236936 : 3.6);
+  frame.speeding = sp;
+};
+if (P.get('toasts') === '1')
+  setTimeout(() => {
+    ui.toast('Red light — you must stop before the stop line', 9000, 'warn');
+    setTimeout(() => ui.toast('You did not stop at the stop sign', 9000, 'warn'), 150);
+    setTimeout(() => ui.toast('Route to Spiez: 12 km · 14 min', 9000), 300);
+    setTimeout(() => ui.toast('You did not stop at the stop sign', 9000, 'warn'), 450);
+  }, 200);
 
 function step(now: number) {
   const dt = Math.min(0.1, (now - last) / 1000);
