@@ -308,6 +308,7 @@ class Game {
         rules: signs.player,
         settings: () => this.settings,
         toast,
+        examActive: () => exam.active,
       });
       const exam = new DrivingExam({
         graph: world.graph,

@@ -446,7 +446,7 @@ export class PerfGovernor {
     this.ringHead = (this.ringHead + 1) % LONG_RING;
     const gpu = this.gpu.lastMs;
     const outside = Math.max(0, dt - cpu - (Number.isFinite(gpu) ? gpu : 0));
-    if (!note && outside > 30 && outside > 0.5 * dt) note = 'between frames (async work / GC / uploads)';
+    if (!note && outside > 30 && outside > 0.5 * dt) note = Number.isFinite(gpu) ? 'outside frame: async/GC' : 'outside frame: GPU/async/GC';
     s.used = true;
     s.t = Math.round((now - this.t0) / 100) / 10;
     s.ms = Math.round(dt * 10) / 10;

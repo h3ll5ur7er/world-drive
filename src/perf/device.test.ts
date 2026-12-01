@@ -54,3 +54,15 @@ describe('tiers and defaults', () => {
     expect(defaultsFor(dev({}))).toEqual({});
   });
 });
+
+import { shortGpu } from './device';
+describe('shortGpu', () => {
+  it('extracts model names', () => {
+    expect(shortGpu('ANGLE (NVIDIA, NVIDIA GeForce RTX 3070 (0x00002484) Direct3D11 vs_5_0 ps_5_0, D3D11)')).toBe('GeForce RTX 3070');
+    expect(shortGpu('ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)')).toBe('SwiftShader');
+    expect(shortGpu('ANGLE (ARM, Mali-G78 MP14, OpenGL ES 3.2)')).toBe('Mali-G78 MP14');
+    expect(shortGpu('Adreno (TM) 650')).toBe('Adreno 650');
+    expect(shortGpu('ANGLE (Intel, Intel(R) UHD Graphics 620 (0x00005917) Direct3D11 vs_5_0 ps_5_0, D3D11)')).toBe('UHD Graphics 620');
+    expect(shortGpu('')).toBe('?gpu');
+  });
+});

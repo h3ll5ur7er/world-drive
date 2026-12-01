@@ -133,11 +133,15 @@ function rendererString(given?: WebGLRenderingContext | WebGL2RenderingContext |
 
 /** Short label for the overlay, e.g. "phone · Mali-G78 MP14 · 8c 8GB dpr2.6" */
 export function deviceLabel(i: DeviceInfo): string {
-  let g = i.gpu
-    .replace(/^ANGLE \(([^,]*),\s*/, '')
-    .replace(/\s*\(0x[0-9a-f]+\)/gi, '')
-    .replace(/,?\s*(OpenGL|Direct3D|Vulkan|Metal).*$/i, '')
-    .replace(/\)$/, '');
-  if (g.length > 26) g = g.slice(0, 26);
-  return `${i.tier} · ${g || '?gpu'} · ${i.cores || '?'}c ${i.memoryGB ? i.memoryGB + 'GB' : '?GB'} dpr${+i.dpr.toFixed(2)}`;
+  return `${i.tier} · ${shortGpu(i.gpu)} · ${i.cores || '?'}c ${i.memoryGB ? i.memoryGB + 'GB' : '?GB'} dpr${+i.dpr.toFixed(2)}`;
+}
+
+/** "ANGLE (NVIDIA, NVIDIA GeForce RTX 3070 (0x…) Direct3D11 …)" → "GeForce RTX 3070" */
+export function shortGpu(gpu: string): string {
+  if (!gpu) return '?gpu';
+  const m = gpu.match(
+    /(Mali-[\w-]+(?: MP\d+| MC\d+)?|Immortalis-[\w-]+|Adreno[^,)]*?\d{3,4}|PowerVR [\w ]+?(?=[,)]|$)|Xclipse \d+|Apple (?:M\d+(?: Pro| Max| Ultra)?|GPU)|GeForce [\w ]+?(?=\s*[,(]|\s+Direct|\s+OpenGL|$)|Quadro [\w ]+?(?=\s*[,(]|$)|Radeon[\w() ]*?(?=\s*[,(]|\s+Direct|\s+OpenGL|$)|Iris[^,(]*?(?=\s*[,(]|\s+Direct|$)|U?HD Graphics(?: \d+)?|Arc[^,(]*?(?=\s*[,(]|$)|SwiftShader|llvmpipe)/i,
+  );
+  const s = (m ? m[1] : gpu.replace(/^ANGLE \(/, '')).replace(/\(TM\)|\(R\)/gi, '').replace(/\s+/g, ' ').trim();
+  return s.length > 24 ? s.slice(0, 24) : s;
 }
