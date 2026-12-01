@@ -9,6 +9,7 @@
 import * as THREE from 'three';
 import type { Quality } from '../../core/types';
 import { SKY_UNIFORMS } from './skyState';
+import { SHADOW_CASTER_LAYER, setSceneryQuality, updateScenery } from '../scenery/lodState';
 
 export { SKY_UNIFORMS };
 
@@ -27,6 +28,9 @@ const SHADOW: Record<Quality, { size: number; half: number; radius: number }> = 
 };
 
 const DEG = Math.PI / 180;
+
+/** phones/tablets: cap the shadow map at 2048 */
+const IS_MOBILE = typeof navigator !== 'undefined' && (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent)));
 
 // Sky keyframes by sun altitude (degrees). Colours are sRGB hex, scaled by `k` (linear multiplier).
 interface SkyKey {
@@ -53,6 +57,10 @@ varying vec3 vDir;
 void main() {
   vDir = position;
   vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  #ifdef SKY_AT_FAR
+  // on the far plane: drawn after the opaque scene, early-z rejects every covered pixel
+  p.z = p.w;
+  #endif
   gl_Position = p;
 }
 `;
@@ -152,6 +160,12 @@ export class Environment {
   /** direction the direct light comes from (sun, or moon at night) */
   private lightDir = new THREE.Vector3(0, 1, 0);
   private shadowHalf = 55;
+  private shadowSkip = 0;
+  /** number of shadow-map renders requested so far (diagnostics) */
+  shadowUpdates = 0;
+  private lastShadowFocus = new THREE.Vector3(Infinity, 0, 0);
+  private lastShadowTarget = new THREE.Vector3(Infinity, 0, 0);
+  private lastShadowLight = new THREE.Vector3();
   private tmpV = new THREE.Vector3();
   private tmpV2 = new THREE.Vector3();
   private basisX = new THREE.Vector3();
@@ -171,8 +185,14 @@ export class Environment {
     renderer.toneMappingExposure = 1.0;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFShadowMap;
+    // shadow map re-rendered on demand (see update(): every frame while the focus moves)
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = true;
+    const reversed = renderer.capabilities.reversedDepthBuffer === true;
+    setSceneryQuality(this.quality);
 
-    // sky dome (drawn first, no depth)
+    // sky dome: drawn LAST at the far plane (depth test, no depth write) so it only shades
+    // uncovered pixels; with a reversed depth buffer fall back to drawing it first without depth
     this.skyUniforms = {
       uSunDir: SKY_UNIFORMS.uSunDir,
       uZenith: SKY_UNIFORMS.uSkyZenith,
@@ -191,13 +211,14 @@ export class Environment {
       vertexShader: SKY_VS,
       fragmentShader: SKY_FS,
       side: THREE.BackSide,
-      depthTest: false,
+      depthTest: !reversed,
       depthWrite: false,
       fog: false,
+      defines: reversed ? {} : { SKY_AT_FAR: 1 },
     });
-    this.sky = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 24), this.skyMat);
+    this.sky = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), this.skyMat);
     this.sky.name = 'sky';
-    this.sky.renderOrder = -1000;
+    this.sky.renderOrder = reversed ? -1000 : 1e6;
     this.sky.frustumCulled = false;
     this.sky.scale.setScalar(1000);
     scene.add(this.sky);
@@ -211,6 +232,9 @@ export class Environment {
     sc.far = 1200;
     this.sun.shadow.bias = -0.0003;
     this.sun.shadow.normalBias = 0.04;
+    // layer 0 = everything; SHADOW_CASTER_LAYER = building shadow proxies (invisible to normal cameras)
+    sc.layers.enable(0);
+    sc.layers.enable(SHADOW_CASTER_LAYER);
     scene.add(this.sun);
     scene.add(this.sun.target);
     this.applyShadowQuality();
@@ -258,8 +282,9 @@ export class Environment {
     const s = SHADOW[this.quality];
     this.shadowHalf = s.half;
     const sh = this.sun.shadow;
-    if (sh.mapSize.x !== s.size) {
-      sh.mapSize.set(s.size, s.size);
+    const size = IS_MOBILE ? Math.min(s.size, 2048) : s.size;
+    if (sh.mapSize.x !== size) {
+      sh.mapSize.set(size, size);
       if (sh.map) {
         sh.map.dispose();
         (sh as unknown as { map: THREE.WebGLRenderTarget | null }).map = null;
@@ -277,6 +302,8 @@ export class Environment {
   setQuality(q: Quality): void {
     this.quality = q;
     this.applyShadowQuality();
+    setSceneryQuality(q);
+    this.renderer.shadowMap.needsUpdate = true;
   }
 
   /** Sun altitude/azimuth for local solar time. Returns altitude in degrees; writes sunDirection. */
@@ -412,6 +439,26 @@ export class Environment {
     this.sun.position.set(wx + L.x * 600, wy + L.y * 600, wz + L.z * 600);
     this.sun.target.updateMatrixWorld();
 
+    // shadow map update policy: every frame while the focus (car) moves or the light/box changed,
+    // otherwise every 2nd frame (every 3rd below 45 fps) for other moving casters (traffic)
+    const sm = this.renderer.shadowMap;
+    this.shadowSkip++;
+    const moved = this.lastShadowFocus.distanceToSquared(focus) > 0.15 * 0.15;
+    const boxMoved = this.lastShadowTarget.distanceToSquared(this.sun.target.position) > 1e-6;
+    const lightMoved = this.lastShadowLight.distanceToSquared(L) > 1e-8;
+    const interval = dt > 1 / 45 ? 3 : 2;
+    if (moved || boxMoved || lightMoved || this.shadowSkip >= interval) {
+      sm.needsUpdate = true;
+      this.shadowSkip = 0;
+      this.lastShadowFocus.copy(focus);
+      this.lastShadowTarget.copy(this.sun.target.position);
+      this.lastShadowLight.copy(L);
+      this.shadowUpdates++;
+    }
+
+    // scenery LOD (trees) + building shadow casters limited to the shadow box (+ margin for tall buildings / low sun)
+    updateScenery(this.tmpV, cx, cz, this.shadowHalf * 1.42 + 30 + Math.min(120, 25 / Math.max(0.2, L.y)));
+
     // refresh the image-based lighting when the time of day changed (throttled)
     this.envAge += dt;
     if (this.envDirty && this.envAge > 0.5) this.refreshEnvMap();
@@ -423,6 +470,7 @@ export class Environment {
   }
 
   dispose(): void {
+    this.renderer.shadowMap.autoUpdate = true;
     this.scene.remove(this.sky, this.sun, this.sun.target, this.hemi);
     if (this.scene.fog === this.fog) this.scene.fog = null;
     if (this.envRT && this.scene.environment === this.envRT.texture) this.scene.environment = null;

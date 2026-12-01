@@ -13,6 +13,7 @@ import * as THREE from 'three';
 import earcut from 'earcut';
 import type { BuildingFeature, GroundSampler, PrismCollider, Quality } from '../../core/types';
 import { SKY_UNIFORMS } from '../environment/skyState';
+import { SHADOW_CASTER_LAYER } from './lodState';
 import { FACADE_STYLES, FacadeStyle, getFacadeTexture, getRoofTexture } from './textures';
 import { FloatBuf, IndexBuf, Slicer, clipRingHalfPlane, hashPos, ringArea } from './util';
 
@@ -488,7 +489,8 @@ export class BuildingBuilder {
     for (const m of [walls, roofs]) {
       if (!m) continue;
       m.position.set(this.cx, 0, this.cz);
-      m.castShadow = true;
+      // the visible meshes never cast: per-chunk proxies near the shadow box do (BuildingCasters)
+      m.castShadow = false;
       m.receiveShadow = true;
       m.matrixAutoUpdate = false;
       m.updateMatrix();
@@ -504,23 +506,38 @@ export async function buildBuildings(
   cz: number,
   quality: Quality,
   slicer: Slicer,
-): Promise<{ meshes: THREE.Mesh[]; prisms: PrismCollider[]; stats: BuildingStats }> {
+): Promise<{ meshes: THREE.Mesh[]; casters: BuildingCasters; prisms: PrismCollider[]; stats: BuildingStats }> {
   const t0 = performance.now();
   const bb = new BuildingBuilder(ground, cx, cz, quality);
+  // per building: wall index range, roof index range, centre x/z (local), radius
+  const ranges: number[] = [];
   for (let i = 0; i < features.length; i++) {
     const f = features[i];
     if (f.inCore === false) continue;
+    const w0 = bb.wi.length, r0 = bb.ri.length, p0 = bb.prisms.length;
     try {
       bb.add(f);
     } catch (e) {
       console.warn('[scenery] building failed', f.id, e);
     }
+    if (bb.prisms.length > p0 && (bb.wi.length > w0 || bb.ri.length > r0)) {
+      const ring = bb.prisms[bb.prisms.length - 1].ring;
+      let mx = 0, mz = 0;
+      for (let k = 0; k < ring.length; k += 2) (mx += ring[k]), (mz += ring[k + 1]);
+      mx /= ring.length / 2;
+      mz /= ring.length / 2;
+      let rad = 0;
+      for (let k = 0; k < ring.length; k += 2) rad = Math.max(rad, Math.hypot(ring[k] - mx, ring[k + 1] - mz));
+      ranges.push(w0, bb.wi.length, r0, bb.ri.length, mx - cx, mz - cz, rad);
+    }
     if ((i & 7) === 7 && slicer.due()) await slicer.yield('buildings');
   }
   const { walls, roofs } = bb.build();
   const meshes = [walls, roofs].filter((m): m is THREE.Mesh => !!m);
+  const casters = new BuildingCasters(walls, roofs, new Float32Array(ranges), cx, cz);
   return {
     meshes,
+    casters,
     prisms: bb.prisms,
     stats: {
       buildings: bb.stats.buildings,
@@ -530,6 +547,112 @@ export async function buildBuildings(
       ms: performance.now() - t0,
     },
   };
+}
+
+// ───────────────────────────── shadow casters ─────────────────────────────
+
+/**
+ * Shadow-only proxies of a chunk's walls and roofs: they share the visible
+ * meshes' vertex buffers but have their own index buffer, refilled with only
+ * the buildings near the shadow box. They live on SHADOW_CASTER_LAYER, which
+ * only the sun's shadow camera renders, so the shadow pass never draws a
+ * whole 1.7 km chunk of buildings.
+ */
+export class BuildingCasters {
+  readonly group = new THREE.Group();
+  private meshes: { mesh: THREE.Mesh; src: Uint16Array | Uint32Array; dst: Uint16Array | Uint32Array; slot: number }[] = [];
+  private lastX = Infinity;
+  private lastZ = Infinity;
+  private lastR = -1;
+  /** triangles currently in the shadow proxies */
+  triangles = 0;
+
+  constructor(
+    walls: THREE.Mesh | null,
+    roofs: THREE.Mesh | null,
+    private ranges: Float32Array,
+    private cx: number,
+    private cz: number,
+  ) {
+    const mk = (src: THREE.Mesh | null, slot: number) => {
+      if (!src) return;
+      const sg = src.geometry;
+      const sIdx = sg.index!.array as Uint16Array | Uint32Array;
+      const dst = sIdx instanceof Uint16Array ? new Uint16Array(sIdx.length) : new Uint32Array(sIdx.length);
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', sg.getAttribute('position'));
+      const ia = new THREE.BufferAttribute(dst, 1);
+      ia.setUsage(THREE.DynamicDrawUsage);
+      g.setIndex(ia);
+      g.setDrawRange(0, 0);
+      const m = new THREE.Mesh(g, getCasterMaterial());
+      m.name = src.name + '-shadow';
+      m.layers.set(SHADOW_CASTER_LAYER);
+      m.castShadow = true;
+      m.receiveShadow = false;
+      m.frustumCulled = false;
+      m.visible = false;
+      m.position.copy(src.position);
+      m.matrixAutoUpdate = false;
+      m.updateMatrix();
+      this.group.add(m);
+      this.meshes.push({ mesh: m, src: sIdx, dst, slot });
+    };
+    mk(walls, 0);
+    mk(roofs, 2);
+  }
+
+  /** Keep only buildings within `r` (+ their radius) of (x, z) world. */
+  update(x: number, z: number, r: number): void {
+    const lx = x - this.cx, lz = z - this.cz;
+    const dx = lx - this.lastX, dz = lz - this.lastZ;
+    if (dx * dx + dz * dz < 64 && Math.abs(r - this.lastR) < 1) return;
+    this.lastX = lx;
+    this.lastZ = lz;
+    this.lastR = r;
+    const R = this.ranges;
+    this.triangles = 0;
+    for (const e of this.meshes) {
+      let n = 0;
+      for (let k = 0; k < R.length; k += 7) {
+        const ex = R[k + 4] - lx, ez = R[k + 5] - lz, rr = r + R[k + 6];
+        if (ex * ex + ez * ez > rr * rr) continue;
+        const a = R[k + e.slot], b = R[k + e.slot + 1];
+        if (b > a) {
+          e.dst.set(e.src.subarray(a, b), n);
+          n += b - a;
+        }
+      }
+      const g = e.mesh.geometry;
+      g.setDrawRange(0, n);
+      e.mesh.visible = n > 0;
+      if (n > 0) {
+        const ia = g.index!;
+        ia.clearUpdateRanges();
+        ia.addUpdateRange(0, n);
+        ia.needsUpdate = true;
+      }
+      this.triangles += n / 3;
+    }
+  }
+
+  dispose(): void {
+    // positions are shared with (and disposed by) the visible meshes; only the index is ours
+    for (const e of this.meshes) {
+      e.mesh.geometry.deleteAttribute('position');
+      e.mesh.geometry.dispose();
+    }
+    this.group.clear();
+  }
+}
+
+let casterMat: THREE.MeshBasicMaterial | null = null;
+function getCasterMaterial(): THREE.MeshBasicMaterial {
+  if (!casterMat) {
+    casterMat = new THREE.MeshBasicMaterial({ colorWrite: false });
+    casterMat.name = 'building-shadow-proxy';
+  }
+  return casterMat;
 }
 
 // ───────────────────────────── materials ─────────────────────────────
@@ -618,5 +741,7 @@ export function getRoofMaterial(): THREE.MeshStandardMaterial {
 export function disposeBuildingMaterials(): void {
   wallMat?.dispose();
   roofMat?.dispose();
+  casterMat?.dispose();
   wallMat = roofMat = null;
+  casterMat = null;
 }

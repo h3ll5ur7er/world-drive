@@ -4,6 +4,7 @@ import type { VehicleTelemetry } from '../core/types';
 import type { RoadSpawn } from '../world/roads';
 import {
   examRating,
+  JOB_PAY,
   JOB_RANGE,
   loadProfile,
   recordVisit,
@@ -210,7 +211,9 @@ describe('fare lifecycle', () => {
     const dest = h.game.destination!;
     expect(dest.job).toBe('local');
     expect(h.navs.at(-1)).toMatchObject({ name: dest.name });
-    const t = TARIFFS.CHF;
+    const base = TARIFFS.CHF;
+    const k = JOB_PAY.local;
+    const t = { ...base, flag: base.flag * k, perKm: base.perKm * k, perMin: base.perMin * k };
     expect(h.game.hud.fare).toBeCloseTo(t.flag);
 
     // wait 60 s at the kerb: one minute of waiting time
@@ -223,7 +226,7 @@ describe('fare lifecycle', () => {
     expect(h.game.hud.phase).toBe('arrived');
     const r = h.game.hud.receipt!;
     const expected = t.flag + t.perKm * km + t.perMin * (60.1 + 0.1) / 60;
-    expect(r.fare).toBeCloseTo(roundCash(expected, t), 1);
+    expect(r.fare).toBeCloseTo(roundCash(expected, base), 1);
     expect(r.total).toBeCloseTo(r.fare + r.tip, 5);
     expect(r.stars).toBeGreaterThanOrEqual(1);
     expect(r.distance).toBeCloseTo(km * 1000, 0);
@@ -231,7 +234,8 @@ describe('fare lifecycle', () => {
     expect(h.navs.at(-1)).toBeNull();
     expect(h.game.profile.trips).toBe(1);
     expect(h.game.profile.ratedTrips).toBe(1);
-    expect(h.game.profile.cash).toBeCloseTo((r.total / t.perUsd), 1);
+    expect(h.game.profile.cash).toBeCloseTo((r.total / base.perUsd), 1);
+    expect(JSON.parse(h.store.getItem(STORAGE_KEY)!).cash).toBeCloseTo(h.game.profile.cash); // persisted at once
     expect(h.game.hud.cash).toBeCloseTo(r.total, 1);
     expect(h.game.profile.visited.map((v) => v.name)).toContain('Thun');
     expect(h.game.profile.visited.find((v) => v.name === 'Thun')!.trips).toBe(1);
@@ -520,12 +524,34 @@ describe('persistence', () => {
     expect(() => h.game.setExamResult(null)).not.toThrow();
   });
 
-  it('ledger books income and refuses overspending', () => {
-    const h = harness({ profile: { licensed: true, cash: 10 } });
-    expect(h.game.ledger.spend(20, 'new tyres')).toBe(false);
-    expect(h.game.ledger.spend(4, 'car wash')).toBe(true);
-    expect(h.game.profile.cash).toBe(6);
-    expect(h.game.ledger.entries.at(-1)).toMatchObject({ amount: -4, reason: 'car wash' });
+  it('ledger books income and refuses overspending (local currency, persisted at once)', () => {
+    const h = harness({ profile: { licensed: true, cash: 10 } }); // USD 10 = CHF 8.80
+    expect(h.game.hud.cash).toBeCloseTo(8.8);
+    expect(h.game.spend(20, 'new tyres')).toBe(false);
+    expect(h.game.profile.cash).toBe(10);
+    expect(h.game.spend(4.4, 'car wash')).toBe(true);
+    expect(h.game.profile.cash).toBeCloseTo(5);
+    expect(h.game.hud.cash).toBeCloseTo(4.4);
+    expect(h.game.ledger.entries.at(-1)).toMatchObject({ amount: -5, reason: 'car wash' });
+    h.game.earn(88, 'bonus');
+    expect(JSON.parse(h.store.getItem(STORAGE_KEY)!).cash).toBeCloseTo(105);
+  });
+
+  it('modifiers scale comfort, fares and tips', () => {
+    const run = (mods: { comfort: number; fareMultiplier: number; tipMultiplier: number }) => {
+      const h = harness({ profile: { licensed: true, rating: 3 } });
+      h.ctx.modifiers = () => mods;
+      boardOne(h);
+      const fare = h.game.hud.fare;
+      h.tel.accelLong = -0.9;
+      h.tel.speed = 10;
+      h.step(10);
+      return { fare, mood: h.game.hud.passenger!.mood };
+    };
+    const stock = run({ comfort: 1, fareMultiplier: 1, tipMultiplier: 1 });
+    const lux = run({ comfort: 2, fareMultiplier: 1.5, tipMultiplier: 2 });
+    expect(lux.fare).toBeCloseTo(stock.fare * 1.5);
+    expect(lux.mood).toBeGreaterThanOrEqual(stock.mood);
   });
 });
 

@@ -12,6 +12,7 @@ import type { RoadSpawn } from '../world/roads';
 import {
   defaultStorage,
   examRating,
+  JOB_PAY,
   geoDistance,
   Ledger,
   loadProfile,
@@ -32,7 +33,7 @@ import { pickWeighted } from './rng';
 import type { CareerProfile, ExamResult, FareApi, FareHandle, TaxiHudState, TripReceipt } from './types';
 
 export * from './types';
-export { TIERS, JOB_RANGE, STORAGE_KEY, type JobType, type Tier, type LedgerEntry } from './career';
+export { TIERS, JOB_RANGE, JOB_PAY, STORAGE_KEY, type JobType, type Tier, type LedgerEntry } from './career';
 export { TRAITS } from './passenger';
 export { TARIFFS, regionAt, type Tariff } from './region';
 export { pickAirportDestination, type Destination } from './destinations';
@@ -61,7 +62,16 @@ export interface TaxiContext {
   storage?: KeyValueStore | null;
   /** true while the driving exam runs: the taxi job pauses ('off') */
   examActive?: () => boolean;
+  /** upgrades / car: comfort scales passenger discomfort (2 = half the upset), fare and tip multipliers. Defaults 1. */
+  modifiers?: () => TaxiModifiers;
 }
+
+export interface TaxiModifiers {
+  comfort: number;
+  fareMultiplier: number;
+  tipMultiplier: number;
+}
+const NO_MODIFIERS: TaxiModifiers = { comfort: 1, fareMultiplier: 1, tipMultiplier: 1 };
 
 // ── tuning ──
 /** stop within this distance of a waving fare to pick them up */
@@ -174,7 +184,10 @@ export class TaxiGame {
     const o = ctx.frame.toLatLon(0, 0);
     this.region = regionAt(o.lat, o.lon);
     this.tariff = this.region.tariff;
-    this.ledger = new Ledger(() => this.data, this.now, () => this.markDirty());
+    this.ledger = new Ledger(() => this.data, this.now, () => {
+      this.saveNow();
+      this.refreshCareerHud();
+    });
     this.refreshCareerHud();
     this.hud.phase = this.data.licensed ? 'cruising' : 'off';
   }
@@ -197,6 +210,29 @@ export class TaxiGame {
   /** current tariff (local currency) */
   get currentTariff(): Readonly<Tariff> {
     return this.tariff;
+  }
+
+  /** Add cash (amount in the local currency shown on the HUD). Persisted at once. */
+  earn(amount: number, reason: string): void {
+    this.ledger.earn(this.toUsd(amount), reason);
+  }
+
+  /** Pay for something (local currency). false, and nothing booked, if the cash is not enough. Persisted at once. */
+  spend(amount: number, reason: string): boolean {
+    return this.ledger.spend(this.toUsd(amount), reason);
+  }
+
+  /** USD (the profile's cash unit) → local currency, and back. */
+  toLocal(usd: number): number {
+    return usd * this.tariff.perUsd;
+  }
+  toUsd(local: number): number {
+    return Math.round((local / this.tariff.perUsd) * 100) / 100;
+  }
+
+  private mods(): TaxiModifiers {
+    const m = this.ctx.modifiers?.() ?? NO_MODIFIERS;
+    return m;
   }
 
   /** The exam was taken (or skipped: pass null): grants the licence and sets the initial rating. */
@@ -412,7 +448,7 @@ export class TaxiGame {
     this.mood = new Mood(p);
     this.dest = dest;
     this.seed = h.seed;
-    this.rateMul = p.spec.payMul * (dest.airport ? AIRPORT_MUL : 1);
+    this.rateMul = p.spec.payMul * JOB_PAY[dest.job] * (dest.airport ? AIRPORT_MUL : 1);
     this.waitTime = 0;
     this.expected = 30 + (dest.distance * DETOUR) / JOB_SPEED[job];
     this.bestDist = dest.distance;
@@ -443,7 +479,8 @@ export class TaxiGame {
 
   private meter(distance: number, wait: number): number {
     const t = this.tariff;
-    return (t.flag + (t.perKm * distance) / 1000 + (t.perMin * wait) / 60) * this.rateMul;
+    const fm = this.mods().fareMultiplier;
+    return (t.flag + (t.perKm * distance) / 1000 + (t.perMin * wait) / 60) * this.rateMul * (fm > 0 ? fm : 1);
   }
 
   private updateRide(tel: VehicleTelemetry, dt: number, onFoot: boolean, dOdo: number): void {
@@ -498,6 +535,7 @@ export class TaxiGame {
     mi.elapsed = hud.tripTime;
     mi.expected = this.expected;
     mi.away = this.awayTime > 20;
+    mood.comfort = this.mods().comfort;
     mood.step(mi, dt);
 
     if (!this.giveUp) {
@@ -571,7 +609,8 @@ export class TaxiGame {
     if (ok) p.info.mood = Math.min(1, p.info.mood + arrivalBonus(p.info.trait, onTime));
     const stars = ok ? starsFromMood(p.info.mood) : 1;
     const fare = ok ? roundCash(hud.fare, this.tariff) : 0;
-    const tip = ok ? roundCash(tipFor(hud.fare, p.info.mood, p), this.tariff) : 0;
+    const tm = this.mods().tipMultiplier;
+    const tip = ok ? roundCash(tipFor(hud.fare, p.info.mood, p) * (tm > 0 ? tm : 1), this.tariff) : 0;
     const d = this.data;
     const oldRating = d.rating;
     const oldTier = tierIndex(d.rating, d.ratedTrips);
@@ -581,8 +620,8 @@ export class TaxiGame {
     d.distanceKm += hud.tripDistance / 1000;
     const ll = this.ctx.frame.toLatLon(this.cx, this.cz);
     recordVisit(d.visited, this.ctx.placeNameAt(this.cx, this.cz), ll.lat, ll.lon, ok);
-    if (fare + tip > 0) this.ledger.credit(Math.round(((fare + tip) / this.tariff.perUsd) * 100) / 100, `Ride to ${dest.name}`);
     this.markDirty();
+    if (fare + tip > 0) this.ledger.earn(this.toUsd(fare + tip), `Ride to ${dest.name}`);
 
     const receipt: TripReceipt = {
       fare,

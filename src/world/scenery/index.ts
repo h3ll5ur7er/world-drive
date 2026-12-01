@@ -8,10 +8,13 @@ import { buildBuildings, disposeBuildingMaterials, BUILDING_UNIFORMS, type Build
 import { disposeBuildingTextures } from './textures';
 import { buildTrees, disposeTreeShared, type TreeStats } from './trees';
 import { Slicer } from './util';
+import { registerLod, unregisterLod, type LodUpdatable } from './lodState';
+import { disposeTreeLodShared } from './treeLod';
 import { disposeWaterShared } from './water';
 
 export { buildWater, type WaterChunk, type WaterStats } from './water';
 export { BUILDING_UNIFORMS };
+export { updateScenery, setSceneryQuality, LOD as SCENERY_LOD, SHADOW_CASTER_LAYER } from './lodState';
 
 export interface SceneryChunk {
   readonly group: THREE.Group;
@@ -21,6 +24,8 @@ export interface SceneryChunk {
   readonly cylinders: CylinderCollider[];
   /** build diagnostics */
   readonly stats: SceneryStats;
+  /** live LOD diagnostics: tree triangles submitted (before frustum culling), building triangles in the shadow proxies */
+  lodInfo(): { treeTriangles: number; shadowBuildingTriangles: number };
   dispose(): void;
 }
 
@@ -55,13 +60,24 @@ export async function buildScenery(vc: VectorChunk, ground: GroundSampler, opts:
 
   const bld = await buildBuildings(vc.buildings, ground, cx, cz, opts.quality, slicer);
   for (const m of bld.meshes) group.add(m);
+  group.add(bld.casters.group);
   if (slicer.due()) await slicer.yield('building-meshes');
 
   const tr = await buildTrees(vc, ground, opts, slicer);
-  for (const m of tr.meshes) group.add(m);
+  if (tr.lod) group.add(tr.lod.group);
   slicer.finish('tree-meshes');
 
-  const meshes: THREE.Mesh[] = [...bld.meshes, ...tr.meshes];
+  const lod = tr.lod;
+  const casters = bld.casters;
+  const updatable: LodUpdatable = {
+    updateLod(cam, sx, sz, sr, d) {
+      lod?.update(cam, d);
+      casters.update(sx, sz, sr);
+    },
+  };
+  registerLod(updatable);
+
+  let disposed = false;
   return {
     group,
     prisms: bld.prisms,
@@ -75,12 +91,17 @@ export async function buildScenery(vc: VectorChunk, ground: GroundSampler, opts:
       maxSliceMs: slicer.maxSlice,
       maxSliceStep: slicer.maxLabel,
     },
+    lodInfo() {
+      return { treeTriangles: lod ? lod.submittedTriangles() : 0, shadowBuildingTriangles: casters.triangles };
+    },
     dispose() {
-      // geometries are per chunk; materials / tree geometries are shared
-      for (const m of meshes) {
-        if (m instanceof THREE.InstancedMesh) m.dispose();
-        else m.geometry.dispose();
-      }
+      if (disposed) return;
+      disposed = true;
+      unregisterLod(updatable);
+      // geometries are per chunk; materials / tree base geometries are shared
+      casters.dispose();
+      for (const m of bld.meshes) m.geometry.dispose();
+      lod?.dispose();
       group.clear();
     },
   };
@@ -91,6 +112,7 @@ export function disposeSceneryShared(): void {
   disposeBuildingMaterials();
   disposeBuildingTextures();
   disposeTreeShared();
+  disposeTreeLodShared();
   disposeWaterShared();
 }
 
@@ -101,6 +123,9 @@ export function disposeSceneryShared(): void {
  *   identity and may be moved freely (floating origin).
  * - Materials read SKY_UNIFORMS (environment/skyState.ts): water colours/sun
  *   and window lights at night follow the Environment automatically.
- * - InstancedMesh.dispose() only frees instance buffers; the shared tree
- *   geometry is freed by disposeSceneryShared().
+ * - LOD: Environment.update() calls updateScenery(camera, shadow box) every
+ *   frame, which swaps tree LOD buffers per cell and limits building shadow
+ *   casters to the shadow box. Without an Environment, call updateScenery().
+ * - Building shadows come from proxy meshes on SHADOW_CASTER_LAYER (only the
+ *   sun's shadow camera has that layer enabled).
  */

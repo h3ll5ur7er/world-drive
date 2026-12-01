@@ -43,7 +43,7 @@ export const TRAITS: Readonly<Record<FareTrait, TraitSpec>> = {
   strict: { label: 'Stickler for rules', startMood: 0.7, generosity: 0.08, gThreshold: 0.45, gSens: 0.15, speeding: 0.01, infringement: 0.25, impact: 0.05, horn: 0.004, late: 0.003, smooth: 0.001, brisk: 0, patience: 1.5, onFoot: 0.008, payMul: 1 },
   relaxed: { label: 'Relaxed', startMood: 0.8, generosity: 0.12, gThreshold: 0.55, gSens: 0.08, speeding: 0.002, infringement: 0.03, impact: 0.025, horn: 0.001, late: 0.0015, smooth: 0.002, brisk: 0, patience: 1.8, onFoot: 0.003, payMul: 1 },
   tourist: { label: 'Tourist', startMood: 0.75, generosity: 0.25, gThreshold: 0.35, gSens: 0.3, speeding: 0.006, infringement: 0.05, impact: 0.04, horn: 0.003, late: 0.001, smooth: 0.004, brisk: 0, patience: 2.2, onFoot: 0.004, payMul: 1 },
-  vip: { label: 'VIP', startMood: 0.7, generosity: 0.3, gThreshold: 0.3, gSens: 0.4, speeding: 0.015, infringement: 0.12, impact: 0.08, horn: 0.01, late: 0.006, smooth: 0.002, brisk: 0, patience: 1.25, onFoot: 0.015, payMul: 1.6 },
+  vip: { label: 'VIP', startMood: 0.7, generosity: 0.3, gThreshold: 0.3, gSens: 0.4, speeding: 0.015, infringement: 0.12, impact: 0.08, horn: 0.01, late: 0.006, smooth: 0.002, brisk: 0, patience: 1.25, onFoot: 0.015, payMul: 2 },
 };
 
 /** Ordinary (non-VIP) trait mix. */
@@ -157,6 +157,8 @@ export class Mood {
   impacts = 0;
   harsh = 0;
   late = false;
+  /** comfort modifier (upgrades / luxury car): divides discomfort losses, multiplies smooth-ride gains. 1 = stock */
+  comfort = 1;
 
   constructor(readonly p: Passenger) {}
 
@@ -181,6 +183,7 @@ export class Mood {
     this.sayAge += dt;
     if (info.say && this.sayAge > SAY_SHOW) info.say = '';
     let m = info.mood;
+    const c = this.comfort > 0.1 ? this.comfort : 0.1;
 
     if (i.onFoot) {
       this.onFootTime += dt;
@@ -194,22 +197,22 @@ export class Mood {
       const g = Math.sqrt(i.accelLong * i.accelLong + i.accelLat * i.accelLat);
       const excess = g - s.gThreshold;
       if (excess > 0) {
-        m -= excess * s.gSens * dt;
+        m -= (excess * s.gSens * dt) / c;
         this.harsh += excess * dt;
         if (excess > 0.15) this.say('hardG');
       }
       if (i.speeding) {
-        m -= s.speeding * dt;
+        m -= (s.speeding * dt) / c;
         if (s.speeding >= 0.01) this.say('speeding');
       }
       if (i.horn && s.horn > 0) {
-        m -= s.horn * dt;
+        m -= (s.horn * dt) / c;
         this.say('horn');
       }
       // smooth / brisk driving rewards
       const legal = !i.speeding;
       if (i.speed > 3 && g < 0.15 && legal) {
-        m += s.smooth * dt;
+        m += s.smooth * dt * c;
         this.smoothTime += dt;
         if (this.smoothTime > 45 && s.smooth >= 0.003 && m > 0.7) {
           if (this.p.info.trait === 'tourist' ? this.say('chat') : this.say('smooth')) this.smoothTime = 0;
@@ -228,7 +231,7 @@ export class Mood {
     // collisions (count one event per bump; the impact can span a few frames)
     this.impactCool -= dt;
     if (i.impact > 1.5 && this.impactCool <= 0) {
-      m -= Math.min(0.5, i.impact * s.impact);
+      m -= Math.min(0.5, (i.impact * s.impact) / c);
       this.impacts++;
       this.impactCool = 0.6;
       this.say('impact', true);

@@ -152,6 +152,13 @@ export function tierProgress(rating: number, ratedTrips: number): number {
 }
 
 /** Distance band (metres, straight line from the pickup) of each job type. */
+/**
+ * Payout multiplier on the (plausible local) meter tariff per job type: the game economy. Local hops stay small,
+ * long runs pay big so purchases of ~2 000 (first upgrades) … 25 000 (better car) … 150 000+ (aircraft) are reached
+ * over hours of play. Rough CHF/h: Rookie ~800, City ~1 000, Intercity ~2 000, Airport VIP ~8 000–10 000.
+ */
+export const JOB_PAY: Readonly<Record<JobType, number>> = { local: 3, crosstown: 6, intercity: 10, airport: 25 };
+
 export const JOB_RANGE: Readonly<Record<JobType, readonly [number, number]>> = {
   local: [300, 1200],
   crosstown: [1000, 4000],
@@ -215,8 +222,9 @@ export interface LedgerEntry {
 }
 
 /**
- * Cash book. Cash is score for now; upgrades (a shop) hook in via `spend()` and `onChange`.
- * Amounts are in USD (the profile's currency-neutral unit).
+ * Cash book: every cash change goes through `earn()` / `spend()` with a reason. Upgrades (a shop) hook in via
+ * `spend()` and `onChange`. Amounts here are in USD (the profile's currency-neutral unit); TaxiGame.earn/spend take
+ * the local currency shown on the HUD and convert.
  */
 export class Ledger {
   readonly entries: LedgerEntry[] = [];
@@ -224,12 +232,13 @@ export class Ledger {
   constructor(
     private readonly profile: () => CareerProfile,
     private readonly now: () => number,
+    /** called after every booking (the game persists at once) */
     private readonly changed: () => void,
   ) {}
   get balance(): number {
     return this.profile().cash;
   }
-  credit(amount: number, reason: string): void {
+  earn(amount: number, reason: string): void {
     if (!(amount > 0)) return;
     this.post(amount, reason);
   }
