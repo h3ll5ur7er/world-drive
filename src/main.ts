@@ -128,6 +128,10 @@ class Game {
         this.audio.setPaused(paused);
       },
       onResetCar: () => this.resetCar(),
+      onPromptAction: () => {
+        const s = this.session;
+        if (s && s.ready && !this.ui.paused) this.toggleOnFoot(s);
+      },
       onNavigate: (place) => {
         const s = this.session;
         if (s && s.ready) void s.nav.setDestination(place, s.vehicle.telemetry);
@@ -755,6 +759,7 @@ class Game {
     this.infoTimer -= dt;
     if (this.infoTimer <= 0) {
       this.infoTimer = 0.4;
+      (this.ui as unknown as Partial<TaxiUi>).setCareer?.(s.taxi.profile);
       const road = s.world.nearestRoad(p.x, p.z, 25);
       this.roadName = road ? road.name : '';
       this.placeName = s.world.placeNameAt(p.x, p.z);

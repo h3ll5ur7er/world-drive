@@ -3,6 +3,7 @@
  */
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { TREE_UNIFORMS } from './lodState';
 import { hash2 } from './util';
 
 // ───────────────────────────── geometry ─────────────────────────────
@@ -44,7 +45,9 @@ function jitter(g: THREE.BufferGeometry, amount: number, seed: number): THREE.Bu
   return g;
 }
 
-const TRUNK: [number, number, number] = [0.075, 0.055, 0.04];
+export const TRUNK: [number, number, number] = [0.075, 0.055, 0.04];
+/** sRGB foliage colours: conifer, broadleaf, poplar (shared with the mid/far LODs) */
+export const FOLIAGE_HEX = [0x26422a, 0x3f5f28, 0x46672c];
 
 function makeSpecies(): THREE.BufferGeometry[] {
   const lin = (hex: number) => new THREE.Color(hex);
@@ -55,7 +58,7 @@ function makeSpecies(): THREE.BufferGeometry[] {
     new THREE.ConeGeometry(0.175, 0.42, 6, 1, true).translate(0, 0.38 + 0.21, 0).rotateY(0.45),
     new THREE.ConeGeometry(0.115, 0.36, 5, 1, true).translate(0, 0.64 + 0.18, 0).rotateY(0.9),
   ];
-  const needle = lin(0x26422a);
+  const needle = lin(FOLIAGE_HEX[0]);
   const conifer = mergeGeometries([
     colorize(cTrunk, () => TRUNK),
     ...cones.map((g) =>
@@ -68,7 +71,7 @@ function makeSpecies(): THREE.BufferGeometry[] {
 
   // broadleaf: unit height, two jittered blobs
   const bTrunk = new THREE.CylinderGeometry(0.025, 0.04, 0.5, 4, 1, true).translate(0, 0.25, 0);
-  const leaf = lin(0x3f5f28);
+  const leaf = lin(FOLIAGE_HEX[1]);
   const blob = (r: number, x: number, y: number, z: number, sy: number, seed: number) => {
     const g = new THREE.IcosahedronGeometry(r, 0);
     jitter(g, r * 0.35, seed);
@@ -86,7 +89,7 @@ function makeSpecies(): THREE.BufferGeometry[] {
 
   // poplar: narrow
   const pTrunk = new THREE.CylinderGeometry(0.018, 0.028, 0.3, 4, 1, true).translate(0, 0.15, 0);
-  const pleaf = lin(0x46672c);
+  const pleaf = lin(FOLIAGE_HEX[2]);
   const pg = new THREE.IcosahedronGeometry(0.5, 0);
   jitter(pg, 0.12, 41);
   pg.scale(0.2, 0.78, 0.2).translate(0, 0.6, 0);
@@ -113,6 +116,22 @@ export function getTreeMaterial(): THREE.MeshStandardMaterial {
   if (!treeMat) {
     treeMat = new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.95, metalness: 0 });
     treeMat.name = 'trees';
+    // near LOD: instances farther than uTreeLod.x collapse to a point (the mid LOD draws them)
+    treeMat.onBeforeCompile = (sh) => {
+      sh.uniforms.uTreeCam = TREE_UNIFORMS.uTreeCam;
+      sh.uniforms.uTreeLod = TREE_UNIFORMS.uTreeLod;
+      sh.vertexShader = sh.vertexShader
+        .replace('#include <common>', '#include <common>\nuniform vec3 uTreeCam;\nuniform vec4 uTreeLod;')
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+#ifdef USE_INSTANCING
+  vec3 tBase = (modelMatrix * vec4(instanceMatrix[3].xyz, 1.0)).xyz;
+  if (distance(tBase, uTreeCam) > uTreeLod.x) transformed = vec3(0.0);
+#endif`,
+        );
+    };
+    treeMat.customProgramCacheKey = () => 'wd-trees-near-v1';
   }
   return treeMat;
 }

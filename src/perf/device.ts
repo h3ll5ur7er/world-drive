@@ -29,7 +29,8 @@ export function classifyGpu(s: string): GpuClass {
   if (/apple m\d+ (pro|max|ultra)/i.test(s)) return 'apple-pro';
   if (/apple/i.test(s)) return 'apple';
   if (/nvidia|geforce|rtx|gtx|quadro|radeon\s*(\(tm\)\s*)?(rx|pro|r9|vii|hd 7|r7)|arc\(tm\) a|arc a\d|firepro/i.test(s)) return 'discrete';
-  if (/intel.*hd graphics( \d{3,4})?\b(?!.*iris)|gma|g45|ironlake/i.test(s) && !/uhd|iris|xe/i.test(s)) return 'integrated-old';
+  // Intel 'HD Graphics' (no number) or 2000–5999 (Sandy Bridge … Broadwell), GMA: pre-2015 iGPUs
+  if (/intel.*\bhd graphics(\s+[2-5]\d{3})?(?!\s*\d)/i.test(s) || /\bgma\b|g45|ironlake/i.test(s)) return 'integrated-old';
   if (/intel|uhd|iris|xe graphics|radeon\s*(\(tm\)\s*)?graphics|vega \d|amd custom gpu|radeon \d{3}m|mesa|adreno.*x1/i.test(s)) return 'integrated';
   return 'unknown';
 }
