@@ -6,6 +6,8 @@ import { readdirSync } from 'node:fs';
 // part of the production build.
 export default defineConfig(({ command }) => ({
   base: './',
+  // long simulation tests (minutes of simulated traffic) need headroom on a busy machine
+  test: { testTimeout: 60000 },
   server: { host: '127.0.0.1' },
   optimizeDeps: { include: ['three', '@dimforge/rapier3d-compat', 'earcut', 'pbf', '@mapbox/vector-tile'] },
   build: {

@@ -110,6 +110,16 @@ describe('Walker movement', () => {
     expect(r2.walker.position.x).toBeGreaterThan(5);
   });
 
+  test('low frame rate (4 fps): same speed, still stopped by the wall', () => {
+    const r = rig(flat(), box(0, 1.5, -8, 10, 1.5, 0.1));
+    r.input.throttle = 1;
+    for (let i = 0; i < 12; i++) r.walker.update(r.input, 0.25);
+    expect(r.walker.speed).toBeCloseTo(WALK_SPEED, 2);
+    r.input.clutch = 1;
+    for (let i = 0; i < 20; i++) r.walker.update(r.input, 0.25);
+    expect(r.walker.position.z).toBeGreaterThan(-8 + 0.4 - 0.05);
+  });
+
   test('stops at a building trimesh', () => {
     // a 4×4×6 m box building as a trimesh (like the world's static chunk meshes), 6 m north
     const build = (w: RAPIER.World) => {

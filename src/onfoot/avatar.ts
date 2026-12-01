@@ -54,7 +54,7 @@ function capGeometry(): THREE.BufferGeometry {
     g.dispose();
   }
   // band: a ring of alternating yellow / black quads just above the head's widest part
-  const seg = 16;
+  const seg = 28;
   for (let i = 0; i < seg; i++) {
     const a0 = (i / seg) * Math.PI * 2;
     const a1 = ((i + 1) / seg) * Math.PI * 2;

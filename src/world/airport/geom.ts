@@ -1,0 +1,108 @@
+/** Small 2D geometry helpers for the airport module (build time only). */
+
+/** Clip a convex polygon [x,z,...] to the half plane coord(axis) ≥ v (keepGreater) or ≤ v. */
+function clipAxis(src: number[], axis: 0 | 1, v: number, keepGreater: boolean): number[] {
+  const out: number[] = [];
+  const n = src.length >> 1;
+  if (!n) return out;
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    const ax = src[2 * i], az = src[2 * i + 1], bx = src[2 * j], bz = src[2 * j + 1];
+    const ca = (axis === 0 ? ax : az) - v, cb = (axis === 0 ? bx : bz) - v;
+    const ina = keepGreater ? ca >= 0 : ca <= 0;
+    const inb = keepGreater ? cb >= 0 : cb <= 0;
+    if (ina) out.push(ax, az);
+    if (ina !== inb) {
+      const t = ca / (ca - cb);
+      if (axis === 0) out.push(v, az + (bz - az) * t);
+      else out.push(ax + (bx - ax) * t, v);
+    }
+  }
+  return out;
+}
+
+export interface Box {
+  minX: number;
+  minZ: number;
+  maxX: number;
+  maxZ: number;
+}
+
+/**
+ * Cut a convex polygon along a world-aligned grid of cell size S, restricted to `box`; calls
+ * `emit` with each non-empty convex piece (≥ 3 vertices). Pieces share the grid lines, so a
+ * surface following a smooth height function is sampled at consistent positions.
+ */
+export function tessellate(poly: number[], S: number, box: Box, emit: (piece: number[]) => void): void {
+  let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i < poly.length; i += 2) {
+    const x = poly[i], z = poly[i + 1];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  if (maxX <= box.minX || minX >= box.maxX || maxZ <= box.minZ || minZ >= box.maxZ) return;
+  const z0 = Math.max(minZ, box.minZ), z1 = Math.min(maxZ, box.maxZ);
+  for (let r = Math.floor(z0 / S); r * S < z1; r++) {
+    const za = Math.max(r * S, box.minZ), zb = Math.min((r + 1) * S, box.maxZ);
+    if (zb - za < 1e-6) continue;
+    let slab = clipAxis(poly, 1, za, true);
+    slab = clipAxis(slab, 1, zb, false);
+    if (slab.length < 6) continue;
+    let sx0 = Infinity, sx1 = -Infinity;
+    for (let i = 0; i < slab.length; i += 2) {
+      if (slab[i] < sx0) sx0 = slab[i];
+      if (slab[i] > sx1) sx1 = slab[i];
+    }
+    sx0 = Math.max(sx0, box.minX);
+    sx1 = Math.min(sx1, box.maxX);
+    for (let c = Math.floor(sx0 / S); c * S < sx1; c++) {
+      const xa = Math.max(c * S, box.minX), xb = Math.min((c + 1) * S, box.maxX);
+      if (xb - xa < 1e-6) continue;
+      let p = clipAxis(slab, 0, xa, true);
+      p = clipAxis(p, 0, xb, false);
+      if (p.length < 6) continue;
+      // drop near-duplicate consecutive vertices
+      const q: number[] = [];
+      for (let i = 0; i < p.length; i += 2) {
+        const n = q.length;
+        if (n && Math.abs(q[n - 2] - p[i]) < 1e-4 && Math.abs(q[n - 1] - p[i + 1]) < 1e-4) continue;
+        q.push(p[i], p[i + 1]);
+      }
+      while (q.length >= 4 && Math.abs(q[0] - q[q.length - 2]) < 1e-4 && Math.abs(q[1] - q[q.length - 1]) < 1e-4) q.length -= 2;
+      if (q.length >= 6 && Math.abs(polyArea(q)) > 1e-4) emit(q);
+    }
+  }
+}
+
+/** Signed area (positive = counter-clockwise in x/z with +z down, i.e. the shoelace sum). */
+export function polyArea(p: number[] | Float32Array): number {
+  let a = 0;
+  const n = p.length >> 1;
+  for (let i = 0, j = n - 1; i < n; j = i++) a += p[2 * j] * p[2 * i + 1] - p[2 * i] * p[2 * j + 1];
+  return a * 0.5;
+}
+
+/** Point in polygon (even-odd over all rings). */
+export function pointInRings(rings: Float32Array[], x: number, z: number): boolean {
+  let inside = false;
+  for (const r of rings) {
+    const n = r.length >> 1;
+    for (let i = 0, j = n - 1; i < n; j = i++) {
+      const xi = r[2 * i], zi = r[2 * i + 1], xj = r[2 * j], zj = r[2 * j + 1];
+      if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+    }
+  }
+  return inside;
+}
+
+/** Distance from (x,z) to segment (ax,az)-(bx,bz). */
+export function segDist(x: number, z: number, ax: number, az: number, bx: number, bz: number): number {
+  const dx = bx - ax, dz = bz - az;
+  const l2 = dx * dx + dz * dz;
+  let t = l2 > 0 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  const ex = ax + dx * t - x, ez = az + dz * t - z;
+  return Math.sqrt(ex * ex + ez * ez);
+}

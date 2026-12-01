@@ -146,12 +146,36 @@ export class Walker {
     if (!this.isActive) return;
     dt = fin(dt);
     if (dt <= 0) return;
-    if (dt > 0.1) dt = 0.1;
+    if (dt > 0.25) dt = 0.25;
     this.time += dt;
     const p = this.position;
     if (!Number.isFinite(p.x + p.y + p.z)) p.copy(this.last);
     this.last.copy(p);
+    // fixed-size sub-steps (≤ 1/20 s) keep collisions and steps exact at low frame rates
+    const n = Math.ceil(dt / 0.05 - 1e-9);
+    let follow = 0;
+    for (let i = 0; i < n; i++) follow = this.step(input, dt / n);
 
+    // actual speed along the heading (walls stop the walker)
+    const hx = Math.sin(this.heading);
+    const hz = -Math.cos(this.heading);
+    const dx = p.x - this.last.x;
+    const dz = p.z - this.last.z;
+    const along = dx * hx + dz * hz;
+    const sp = Math.hypot(dx, dz) / dt;
+    this.speed = along >= 0 ? sp : -sp;
+
+    this.avatar.update(p.x, p.y, p.z, this.heading, along, sp, dt, this.time);
+    if (this.driveCamera)
+      this.cam.update(p.x, p.y, p.z, this.heading, follow, fin(input.lookX), fin(input.lookY), input.lookBack, dt);
+  }
+
+  /** One movement sub-step; returns the camera follow rate for this kind of control. */
+  private step(input: DriveInput, dt: number): number {
+    const p = this.position;
+    const x0 = p.x;
+    const y0 = p.y;
+    const z0 = p.z;
     // ── intent ──
     const steer = Math.max(-1, Math.min(1, fin(input.steer)));
     const fwd = clamp01(fin(input.throttle)) - clamp01(fin(input.brake));
@@ -172,7 +196,7 @@ export class Walker {
         targetSpeed = Math.min(RUN_SPEED, s) * clamp01(Math.cos(d) * 1.3 + 0.3);
       }
       this.turnRate = 0;
-      follow = Math.abs(this.speed) > 0.3 ? 1.2 : 0;
+      follow = Math.abs(this.cmdSpeed) > 0.3 ? 1.2 : 0;
     } else {
       this.analogMode = false;
       // tank controls, with a little angular smoothing
@@ -235,20 +259,11 @@ export class Walker {
         this.vy = 0;
       }
     } else this.vy = 0;
-    if (!Number.isFinite(p.x + p.y + p.z)) p.copy(this.last);
-
-    // actual speed along the heading (walls stop the walker)
-    const dx = p.x - this.last.x;
-    const dz = p.z - this.last.z;
-    const along = dx * hx + dz * hz;
-    const sp = Math.hypot(dx, dz) / dt;
-    this.speed = along >= 0 ? sp : -sp;
+    if (!Number.isFinite(p.x + p.y + p.z)) p.set(x0, y0, z0);
     // pushing into a wall: let the commanded speed decay so walking away is immediate
+    const sp = Math.hypot(p.x - x0, p.z - z0) / dt;
     if (sp < Math.abs(this.cmdSpeed) * 0.2) this.cmdSpeed *= Math.exp(-dt * 6);
-
-    this.avatar.update(p.x, p.y, p.z, this.heading, along, sp, dt, this.time);
-    if (this.driveCamera)
-      this.cam.update(p.x, p.y, p.z, this.heading, follow, fin(input.lookX), fin(input.lookY), input.lookBack, dt);
+    return follow;
   }
 
   /** true when the last update used camera-relative (analogue) movement */

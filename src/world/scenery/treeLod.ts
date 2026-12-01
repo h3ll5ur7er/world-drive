@@ -2,7 +2,7 @@
  * Tree level of detail for one chunk.
  *
  *   near  (< LOD.near):  full species meshes (InstancedMesh ×3), cast shadows
- *   mid   (< LOD.mid):   one 12-triangle morphing shape, one draw call
+ *   mid   (< LOD.mid):   one 14-triangle morphing shape, one draw call
  *   far   (< LOD.far):   one camera-facing impostor quad per tree, one draw call,
  *                        shrinking to nothing between fadeStart and far
  *
@@ -340,12 +340,12 @@ let atlas: THREE.Texture | null = null;
 /** crown profile per species: yBottom, yRing, rRing, yTop (fractions of H; radius of W) — matches the near meshes */
 const SHAPES = [
   [0.1, 0.16, 0.24, 1.0],
-  [0.33, 0.62, 0.36, 0.97],
+  [0.34, 0.67, 0.36, 0.95],
   [0.18, 0.56, 0.11, 1.0],
 ];
 
 /**
- * Mid LOD base geometry: a 5-sided bipyramid crown (10 triangles) + a
+ * Mid LOD base geometry: a 6-sided bipyramid crown (12 triangles) + a
  * camera-facing trunk quad (2 triangles). Attributes: position = (ring dir x,
  * height fraction for the trunk, ring dir z), aPart = 0 bottom apex, 1 ring,
  * 2 top apex, 3 trunk.
@@ -354,7 +354,7 @@ function getMidGeometry(): THREE.BufferGeometry {
   if (midGeo) return midGeo;
   const pos: number[] = [];
   const part: number[] = [];
-  const S = 5;
+  const S = 6;
   const ring = (k: number): [number, number] => {
     const a = (k / S) * Math.PI * 2;
     return [Math.cos(a), Math.sin(a)];

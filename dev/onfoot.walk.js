@@ -1,6 +1,6 @@
 (() => {
   // Headless check of on-foot mode in the real game: walk N frames in 16 headings from the door and report
-  // where walls stopped the walker; then leave the walker standing just in front of the closest wall.
+  // where walls stopped the walker; then leave the walker standing in front of the closest wall farther than 3 m (not the taxi).
   const s = window.__game.session;
   const w = s.walker;
   const inp = { throttle: 1, brake: 0, clutch: 1, handbrake: 0, steer: 0, steerAnalog: false, shiftUp: false, shiftDown: false, gearSelect: null, toggleEngine: false, indicatorLeft: false, indicatorRight: false, hazard: false, toggleLights: false, horn: false, cycleCamera: false, reset: false, cycleTransmission: false, enterExit: false, lookBack: false, lookX: 0, lookY: 0, pause: false };
@@ -20,8 +20,14 @@
     }
     const d = Math.hypot(w.position.x - x0, w.position.z - z0);
     const r = { hd: +hd.toFixed(2), dist: +d.toFixed(1), dy: +(w.position.y - y0).toFixed(2), blocked: blockedAt >= 0, speed: +w.speed.toFixed(2), finite: Number.isFinite(w.position.x + w.position.y + w.position.z) };
+    if (r.blocked) {
+      // why: ground 0.8 m further on (loaded? height step?) — no ground reason means a collider stopped it
+      const g = { height: 0, nx: 0, ny: 1, nz: 0, surface: 0, onRoad: false };
+      const ok = s.world.sample(w.position.x + Math.sin(hd) * 0.8, w.position.z - Math.cos(hd) * 0.8, g, w.position.y);
+      r.ahead = ok ? +(g.height - w.position.y).toFixed(2) : 'unloaded';
+    }
     out.runs.push(r);
-    if (r.blocked && (!best || d < best.d)) best = { d, hd, x: w.position.x, y: w.position.y, z: w.position.z };
+    if (r.blocked && d > 3 && (!best || d < best.d)) best = { d, hd, x: w.position.x, y: w.position.y, z: w.position.z };
   }
   out.msPerUpdate = +((performance.now() - t0) / frames).toFixed(3);
   if (best) {
