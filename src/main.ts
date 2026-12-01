@@ -101,7 +101,8 @@ class Game {
   private focus = new THREE.Vector3();
 
   constructor() {
-    this.settings = loadSettings();
+    // first-time players get defaults that suit the device (phones: lower quality, fewer extras)
+    this.settings = PerfGovernor.applyDeviceDefaults(loadSettings());
     // ?q=low|medium|high overrides the stored quality for this page load (not persisted)
     const q = new URLSearchParams(location.search).get('q');
     if (q === 'low' || q === 'medium' || q === 'high') this.settings = { ...this.settings, quality: q };
@@ -435,6 +436,7 @@ class Game {
     s.car.update(s.vehicle.telemetry, 0);
     this.seatDriver(s);
     if (snapCamera) s.rig.reset(s.vehicle.telemetry);
+    this.perf.hold(3000);
     s.taxi?.reset();
     s.traffic?.clear();
     s.pedestrians?.clear();
@@ -593,6 +595,7 @@ class Game {
     if (!paused) {
       // on foot the car stays parked: handbrake on, no driver input
       s.vehicle.setInput(s.onFoot ? parkedInput(input) : input);
+      const endPhysics = this.perf.section('physics');
       this.acc += dt;
       let steps = 0;
       while (this.acc >= PHYSICS_DT && steps < MAX_SUBSTEPS) {
@@ -604,6 +607,8 @@ class Game {
       }
       if (steps === MAX_SUBSTEPS) this.acc = 0;
       s.vehicle.updateTelemetry(this.acc / PHYSICS_DT);
+      endPhysics();
+      const endGameplay = this.perf.section('gameplay');
       this.watchdogs(s, dt);
       guard('parking', () => s.parking.update(tel, dt));
       // publish the player to the other road users, then let them move
@@ -642,6 +647,7 @@ class Game {
         const result = s.exam.update(tel, dt);
         if (result) this.finishExam(s, result);
       });
+      endGameplay();
     }
 
     s.car.update(tel, paused ? 0 : dt);
@@ -655,20 +661,34 @@ class Game {
     // after the camera moved, so "out of sight" spawn checks use this frame's view
     if (!paused) {
       // each of these is optional to the drive itself: a failure in one must not stop the others or the frame
+      let end = this.perf.section('signs');
       guard('signs', () => s.signs.update(tel, dt, this.camera));
+      end();
+      end = this.perf.section('traffic');
       guard('traffic', () => s.traffic.update(tel, dt, this.camera));
+      end();
+      end = this.perf.section('pedestrians');
       guard('pedestrians', () => s.pedestrians.update(tel, dt, this.camera));
+      end();
     }
 
     this.focus.copy(s.onFoot ? s.walker.position : tel.position);
+    const endWorld = this.perf.section('world');
     s.world.update(this.focus, dt);
+    endWorld();
     s.env.update(this.focus, this.camera, dt);
     this.audio.update(tel, paused ? 0 : dt, { interior: !s.onFoot && s.rig.interior });
 
     if (s.ready) this.updateHud(s, dt, now);
 
-    if (this.settings.mirrors && !s.onFoot) s.car.renderMirrors(this.renderer, s.scene);
+    if (this.settings.mirrors && !s.onFoot) {
+      const endMirrors = this.perf.section('mirrors');
+      s.car.renderMirrors(this.renderer, s.scene);
+      endMirrors();
+    }
+    const endRender = this.perf.section('render');
     this.renderer.render(s.scene, this.camera);
+    endRender();
     this.perf.endFrame();
   }
 

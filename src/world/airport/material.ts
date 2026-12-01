@@ -62,7 +62,7 @@ function makeGrain(): THREE.Texture {
   return tex;
 }
 
-/** depth layers (pavement): taxiway < apron < OSM runway < dataset runways (longest on top) */
+/** depth layers (pavement): taxiway < apron < runways (taxiways / aprons / shorter runways are cut out of runway rectangles at build) */
 const DEPTH_BIAS = (expr: string) => /* glsl */ `
 #include <logdepthbuf_fragment>
 #if defined( USE_LOGARITHMIC_DEPTH_BUFFER )
@@ -145,6 +145,7 @@ const PAVE_FRAG_BODY = /* glsl */ `
       float sp = endA ? s : L - s;
       float bp = endA ? b : -b;
       float sc = clamp(hw / 22.5, 0.45, 1.0);
+      float gs = clamp(hw / 15.0, 0.6, 1.0);
       base = vec3(0.085, 0.085, 0.083);
       // rubber deposits in the touchdown zones
       float rub = smoothstep(60.0, 180.0, sp) * (1.0 - smoothstep(500.0, 900.0, sp)) * (1.0 - smoothstep(hw * 0.25, hw * 0.6, ahw));
@@ -166,13 +167,13 @@ const PAVE_FRAG_BODY = /* glsl */ `
         // designators
         float code = endA ? vRw.y : vRw.z;
         float c0 = mod(code, 16.0), c1 = mod(floor(code / 16.0), 16.0), c2 = floor(code / 256.0);
-        float W = 3.6 * sc, H = 9.0 * sc, t = 0.95 * sc, gap = 1.8 * sc;
-        float y0 = 36.0 + 12.0 * sc;
+        float W = 4.2 * gs, H = 9.0 * gs, t = 1.0 * gs, gap = 1.8 * gs;
+        float y0 = 36.0 + 12.0 * gs;
         vec2 aa = vec2(ab, as_);
         float zoneEnd = y0;
         if (c2 < 12.5) {
           paint = max(paint, apGlyph(c2, vec2(bp + W * 0.5, sp - y0), W, H, t, aa));
-          y0 += H + 6.0 * sc;
+          y0 += H + 6.0 * gs;
         }
         if (c0 < 9.5) {
           paint = max(paint, apGlyph(c0, vec2(bp + gap * 0.5 + W, sp - y0), W, H, t, aa));
@@ -228,7 +229,7 @@ export function pavementMaterial(): THREE.MeshStandardMaterial {
     );
     sh.fragmentShader = PAVE_FRAG_HEAD + sh.fragmentShader
       .replace('#include <color_fragment>', '#include <color_fragment>\n' + PAVE_FRAG_BODY)
-      .replace('#include <logdepthbuf_fragment>', DEPTH_BIAS('3.0e-5 + 1.2e-5 * (vPave.x < 0.5 ? 1.0 : vPave.x < 1.5 ? 0.0 : floor(vPave.x + 0.5))'))
+      .replace('#include <logdepthbuf_fragment>', DEPTH_BIAS('3.0e-5 + 6.0e-5 * (vPave.x < 0.5 ? 1.0 : vPave.x < 1.5 ? 0.0 : 2.0)'))
       .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n roughnessFactor = mix(roughnessFactor, 0.6, apPaint);');
   };
   m.customProgramCacheKey = () => 'world-drive-airport-pave-v1';
@@ -259,7 +260,7 @@ export function taxiLineMaterial(): THREE.MeshStandardMaterial {
         '#include <color_fragment>',
         '#include <color_fragment>\n { float aw = max(fwidth(vLine), 1e-3); float hwl = 0.18; diffuseColor.a *= clamp((hwl - abs(vLine)) / aw + 0.5, 0.0, 1.0) * clamp(2.0 * hwl / aw, 0.0, 1.0); }',
       )
-      .replace('#include <logdepthbuf_fragment>', DEPTH_BIAS('2.5e-4'));
+      .replace('#include <logdepthbuf_fragment>', DEPTH_BIAS('2.2e-4'));
   };
   m.customProgramCacheKey = () => 'world-drive-airport-line-v1';
   lineMat = m;

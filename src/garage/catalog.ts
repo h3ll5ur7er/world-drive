@@ -110,6 +110,7 @@ export const CARS: CarModel[] = [
     },
     tuning: {
       torqueCurve: engineCurve(380, 1600, 2600, 4800),
+      engineInertia: 0.28,
       clutchMaxTorque: 520,
       launchRpm: 1500,
       springPreloadFraction: 0.2,
@@ -151,6 +152,7 @@ export const CARS: CarModel[] = [
     },
     tuning: {
       torqueCurve: engineCurve(400, 1750, 2750, 5200),
+      engineInertia: 0.29,
       clutchMaxTorque: 540,
       launchRpm: 1600,
       comY: -0.12,
@@ -239,6 +241,7 @@ export const CARS: CarModel[] = [
     },
     tuning: {
       torqueCurve: engineCurve(560, 1900, 5300, 7000),
+      engineInertia: 0.4,
       clutchMaxTorque: 760,
       launchRpm: 2200,
       comY: -0.2,
@@ -281,6 +284,7 @@ export const CARS: CarModel[] = [
     },
     tuning: {
       torqueCurve: engineCurve(760, 1800, 4000, 6300),
+      engineInertia: 0.54,
       clutchMaxTorque: 1000,
       launchRpm: 1700,
       springPreloadFraction: 0.18,
@@ -322,6 +326,7 @@ export const CARS: CarModel[] = [
     },
     tuning: {
       torqueCurve: engineCurve(720, 3000, 6500, 8500),
+      engineInertia: 0.5,
       clutchMaxTorque: 950,
       launchRpm: 3000,
       frontWeight: 0.43,

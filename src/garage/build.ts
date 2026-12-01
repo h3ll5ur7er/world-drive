@@ -32,6 +32,8 @@ export function buildTuning(car: CarModel, up: UpgradeLevels): VehicleTuning {
     const f = ENGINE_TORQUE[e];
     o.torqueCurve = base.torqueCurve.map(([r, nm]) => [r, Math.round(nm * f * 10) / 10] as [number, number]);
     o.clutchMaxTorque = base.clutchMaxTorque * f;
+    // keep the torque / inertia ratio: the automated clutch needs it to re-engage after a shift
+    o.engineInertia = base.engineInertia * f;
   }
 
   const ty = lv(up.tyres);

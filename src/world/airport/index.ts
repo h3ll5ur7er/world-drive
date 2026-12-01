@@ -15,7 +15,7 @@ import { Surface, type AreaFeature, type GroundHit, type Quality, type VectorChu
 import type { ElevationSource } from '../../data/elevation';
 import type { Airport } from '../../flight/airports';
 import { AirportField, FIELD_DEM_REACH, RUNWAY_BLEND } from './field';
-import { pointInRings, polyArea, tessellate, type Box } from './geom';
+import { pointInRings, polyArea, splitConvex, tessellate, type Box } from './geom';
 import { lightMaterial, pavementMaterial, taxiLineMaterial } from './material';
 import { rectCorners, rectDistance, runwayGeo, runwaysTouching, type RunwayGeo } from './runways';
 
@@ -328,7 +328,64 @@ export function buildAirportChunk(
   const pos: number[] = [], nor: number[] = [], aPave: number[] = [], aRw: number[] = [], idx: number[] = [];
   let curKind = 0;
   let curRw: RunwayGeo | null = null;
+  /** pieces of lower layers are cut out of the rectangles of runways above them (no coplanar overlap) */
+  let cutFrom = 0;
   const emitPave = (piece: number[]) => {
+    let rest: number[] | null = piece;
+    for (let r = cutFrom; r < runways.length && rest; r++) {
+      const g = runways[r];
+      // quick reject: piece entirely outside the rectangle?
+      let minA = Infinity, maxA = -Infinity, minB = Infinity, maxB = -Infinity;
+      for (let i = 0; i < rest.length; i += 2) {
+        const px = rest[i] - g.cx, pz = rest[i + 1] - g.cz;
+        const a = px * g.ux + pz * g.uz, b = px * g.rx + pz * g.rz;
+        if (a < minA) minA = a;
+        if (a > maxA) maxA = a;
+        if (b < minB) minB = b;
+        if (b > maxB) maxB = b;
+      }
+      if (minA >= g.hl || maxA <= -g.hl || minB >= g.half || maxB <= -g.half) continue;
+      // peel off the parts beyond each of the four sides; what is left lies inside → dropped
+      const cuts: [number, number, number][] = [
+        [g.ux, g.uz, g.hl + g.cx * g.ux + g.cz * g.uz],
+        [-g.ux, -g.uz, g.hl - g.cx * g.ux - g.cz * g.uz],
+        [g.rx, g.rz, g.half + g.cx * g.rx + g.cz * g.rz],
+        [-g.rx, -g.rz, g.half - g.cx * g.rx - g.cz * g.rz],
+      ];
+      let cur: number[] = rest;
+      for (const [nx, nz, c] of cuts) {
+        const outP: number[] = [], inP: number[] = [];
+        splitConvex(cur, nx, nz, c, outP, inP);
+        if (outP.length >= 6 && Math.abs(polyArea(outP)) > 1e-3) emitPave2(outP, r + 1);
+        cur = inP;
+        if (cur.length < 6) break;
+      }
+      rest = null;
+    }
+    if (rest) emitRaw(rest);
+  };
+  const emitPave2 = (piece: number[], from: number) => {
+    const save = cutFrom;
+    cutFrom = from;
+    emitPave(piece);
+    cutFrom = save;
+  };
+  /** taxiway pieces lying entirely on an apron are not drawn (the apron is) */
+  const onApron = (x: number, z: number): boolean => {
+    const k = cellOf(x, z);
+    if (k < 0) return false;
+    for (let i = PL.start[k], i1 = PL.start[k + 1]; i < i1; i++) {
+      const e = PL.items[i];
+      if (areas[e >> 1].kind === 0 && inPoly(k, e, x, z)) return true;
+    }
+    return false;
+  };
+  const emitRaw = (piece: number[]) => {
+    if (curKind === 1) {
+      let all = true;
+      for (let i = 0; i < piece.length && all; i += 2) if (!onApron(piece[i], piece[i + 1])) all = false;
+      if (all) return;
+    }
     const base = pos.length / 3;
     const n = piece.length >> 1;
     for (let i = 0; i < n; i++) {
@@ -396,8 +453,10 @@ export function buildAirportChunk(
   runways.forEach((g, ri) => {
     curKind = 3 + ri;
     curRw = g;
+    cutFrom = ri + 1;
     tessellate(rectCorners(g), TESS, core, emitPave);
   });
+  cutFrom = 0;
   curRw = null;
 
   const group = new THREE.Group();

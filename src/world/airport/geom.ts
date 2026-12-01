@@ -106,3 +106,23 @@ export function segDist(x: number, z: number, ax: number, az: number, bx: number
   const ex = ax + dx * t - x, ez = az + dz * t - z;
   return Math.sqrt(ex * ex + ez * ez);
 }
+
+/** Split a convex polygon by the line nx·x + nz·z = c into the parts with value > c (`pos`) and ≤ c (`neg`). */
+export function splitConvex(src: number[], nx: number, nz: number, c: number, pos: number[], neg: number[]): void {
+  pos.length = 0;
+  neg.length = 0;
+  const n = src.length >> 1;
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    const ax = src[2 * i], az = src[2 * i + 1], bx = src[2 * j], bz = src[2 * j + 1];
+    const va = ax * nx + az * nz - c, vb = bx * nx + bz * nz - c;
+    if (va > 0) pos.push(ax, az);
+    else neg.push(ax, az);
+    if (va > 0 !== vb > 0) {
+      const t = va / (va - vb);
+      const x = ax + (bx - ax) * t, z = az + (bz - az) * t;
+      pos.push(x, z);
+      neg.push(x, z);
+    }
+  }
+}

@@ -359,7 +359,7 @@ export class AircraftVisual {
   readonly eye = new THREE.Vector3();
   private readonly props: THREE.Object3D[] = [];
   private readonly propBlades: THREE.Mesh[] = [];
-  private readonly discMat: THREE.MeshBasicMaterial | null = null;
+  private discMat: THREE.MeshBasicMaterial | null = null;
   private readonly flaps: THREE.Object3D[] = [];
   private readonly ailerons: THREE.Object3D[] = [];
   private elevator: THREE.Object3D | null = null;
@@ -619,7 +619,7 @@ export class AircraftVisual {
     }
     if (e.mount === 'wing') {
       const dm = keep(new THREE.MeshBasicMaterial({ color: 0x2a2a2a, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide }));
-      (this as { discMat: THREE.MeshBasicMaterial | null }).discMat = dm;
+      this.discMat = dm;
       const dg = keep(new THREE.RingGeometry(e.radius * 0.5, e.propRadius + 0.1, 32, 1));
       for (const p of this.props) {
         const d = new THREE.Mesh(dg, dm);
