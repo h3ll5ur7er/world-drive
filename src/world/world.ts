@@ -105,6 +105,8 @@ export class World implements GroundSampler {
   private nearStreaming = true;
   /** behind the loading screen: build in big slices */
   private initialLoad = false;
+  /** smoothed frame time, ms */
+  private frameMs = 16;
   private night = false;
   /** chunks kept loaded wherever the focus is (the destination airport) */
   private pinned = new Set<number>();
@@ -424,6 +426,7 @@ export class World implements GroundSampler {
       this.unloadFar();
     }
     if (!this.busy && this.queue.length) void this.pump();
+    if (dt > 0) this.frameMs += (Math.min(dt, 0.25) * 1000 - this.frameMs) * 0.1;
     this.terrain.update(focus, dt);
   }
 
@@ -518,7 +521,8 @@ export class World implements GroundSampler {
         quality,
         leftHandTraffic: this.leftHandTraffic,
         neighbours: neighbours.filter((n): n is VectorChunk => n !== null),
-        budgetMs: this.initialLoad ? 60 : 8,
+        // one slice per frame: about half a frame of work, so a slow device does not take forever
+        budgetMs: this.initialLoad ? 60 : Math.max(8, Math.min(40, this.frameMs * 0.5)),
       });
       if (this.disposed) {
         roads.dispose();
