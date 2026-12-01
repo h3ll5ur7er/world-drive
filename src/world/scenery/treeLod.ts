@@ -2,7 +2,7 @@
  * Tree level of detail for one chunk.
  *
  *   near  (< LOD.near):  full species meshes (InstancedMesh ×3), cast shadows
- *   mid   (< LOD.mid):   one 14-triangle morphing shape, one draw call
+ *   mid   (< LOD.mid):   one 18-triangle morphing shape, one draw call
  *   far   (< LOD.far):   one camera-facing impostor quad per tree, one draw call,
  *                        shrinking to nothing between fadeStart and far
  *
@@ -337,50 +337,65 @@ let midMat: THREE.ShaderMaterial | null = null;
 let farMat: THREE.ShaderMaterial | null = null;
 let atlas: THREE.Texture | null = null;
 
-/** crown profile per species: yBottom, yRing, rRing, yTop (fractions of H; radius of W) — matches the near meshes */
+/**
+ * crown profile per species (fractions of H; radii as fractions of W), matching the near meshes:
+ * bottom apex y, lower ring y + radius, upper ring y + radius, top apex y
+ */
 const SHAPES = [
-  [0.1, 0.16, 0.24, 1.0],
-  [0.34, 0.67, 0.36, 0.95],
-  [0.18, 0.56, 0.11, 1.0],
+  { yB: 0.1, y1: 0.13, r1: 0.24, y2: 0.55, r2: 0.135, yT: 1.0 }, // conifer: slightly concave cone
+  { yB: 0.36, y1: 0.5, r1: 0.34, y2: 0.8, r2: 0.29, yT: 0.98 }, // broadleaf: rounded crown
+  { yB: 0.18, y1: 0.38, r1: 0.11, y2: 0.78, r2: 0.1, yT: 1.0 }, // poplar: column
 ];
+const shapeVec = (k: number) => {
+  const s = SHAPES[k];
+  return `mat2x3(${s.yB}, ${s.y1}, ${s.r1}, ${s.y2}, ${s.r2}, ${s.yT})`;
+};
 
 /**
- * Mid LOD base geometry: a 6-sided bipyramid crown (12 triangles) + a
- * camera-facing trunk quad (2 triangles). Attributes: position = (ring dir x,
- * height fraction for the trunk, ring dir z), aPart = 0 bottom apex, 1 ring,
- * 2 top apex, 3 trunk.
+ * Mid LOD base geometry: a 4-sided crown with two rings offset by 45°
+ * (bottom fan 4 + band 8 + top fan 4 = 16 triangles; 8-sided silhouette) and
+ * a camera-facing trunk quad (2 triangles). Attributes: position = (ring dir
+ * x, height fraction for the trunk, ring dir z), aPart = 0 bottom apex,
+ * 1 lower ring, 2 upper ring, 3 top apex, 4 trunk.
  */
 function getMidGeometry(): THREE.BufferGeometry {
   if (midGeo) return midGeo;
   const pos: number[] = [];
   const part: number[] = [];
-  const S = 6;
-  const ring = (k: number): [number, number] => {
-    const a = (k / S) * Math.PI * 2;
+  const S = 4;
+  const ring = (k: number, off: number): [number, number] => {
+    const a = ((k + off) / S) * Math.PI * 2;
     return [Math.cos(a), Math.sin(a)];
   };
   // shape for winding checks (broadleaf proportions)
   const P = (p: number, dx: number, dz: number): THREE.Vector3 => {
     const sh = SHAPES[1];
-    if (p === 0) return new THREE.Vector3(0, sh[0], 0);
-    if (p === 2) return new THREE.Vector3(0, sh[3], 0);
-    return new THREE.Vector3(dx * sh[2], sh[1], dz * sh[2]);
+    if (p === 0) return new THREE.Vector3(0, sh.yB, 0);
+    if (p === 3) return new THREE.Vector3(0, sh.yT, 0);
+    if (p === 1) return new THREE.Vector3(dx * sh.r1, sh.y1, dz * sh.r1);
+    return new THREE.Vector3(dx * sh.r2, sh.y2, dz * sh.r2);
   };
-  const tri = (a: [number, number, number], b: [number, number, number], c: [number, number, number], outward: THREE.Vector3) => {
+  type V = [number, number, number];
+  const tri = (a: V, b: V, c: V) => {
     const A = P(a[0], a[1], a[2]), B = P(b[0], b[1], b[2]), C = P(c[0], c[1], c[2]);
     const nrm = B.clone().sub(A).cross(C.clone().sub(A));
-    const list = nrm.dot(outward) >= 0 ? [a, b, c] : [a, c, b];
+    const cen = A.clone().add(B).add(C).multiplyScalar(1 / 3);
+    const out = new THREE.Vector3(cen.x, cen.y - 0.66, cen.z); // from a point on the axis inside the crown
+    const list = nrm.dot(out) >= 0 ? [a, b, c] : [a, c, b];
     for (const v of list) {
       pos.push(v[1], 0, v[2]);
       part.push(v[0]);
     }
   };
   for (let k = 0; k < S; k++) {
-    const [ax, az] = ring(k);
-    const [bx, bz] = ring(k + 1);
-    const out = new THREE.Vector3((ax + bx) / 2, 0, (az + bz) / 2);
-    tri([1, ax, az], [1, bx, bz], [2, 0, 0], out.clone().setY(0.5));
-    tri([1, ax, az], [1, bx, bz], [0, 0, 0], out.clone().setY(-0.5));
+    const [ax, az] = ring(k, 0);
+    const [bx, bz] = ring(k + 1, 0);
+    const [cx, cz] = ring(k, 0.5);
+    const [dx, dz] = ring(k - 1, 0.5);
+    tri([1, ax, az], [1, bx, bz], [0, 0, 0]); // bottom fan
+    tri([2, cx, cz], [2, dx, dz], [3, 0, 0]); // top fan (upper ring k-½ .. k+½)
+    tri([1, ax, az], [1, bx, bz], [2, cx, cz]); // band
+    tri([1, ax, az], [2, cx, cz], [2, dx, dz]);
   }
   // trunk quad (x = side −1/1, y = height fraction 0/1); faces the camera in the shader
   const tq = [
@@ -389,7 +404,7 @@ function getMidGeometry(): THREE.BufferGeometry {
   ];
   for (const [sx, hy] of tq) {
     pos.push(sx, hy, 0);
-    part.push(3);
+    part.push(4);
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
@@ -445,26 +460,25 @@ void main() {
   float d = distance(base, uTreeCam);
   float keep = step(uTreeLod.x, d) * step(d, uTreeLod.y);
   float sp = iDim.z;
-  vec4 S = sp < 0.5 ? vec4(${SHAPES[0].join(', ')}) : sp < 1.5 ? vec4(${SHAPES[1].join(', ')}) : vec4(${SHAPES[2].join(', ')});
+  mat2x3 S = sp < 0.5 ? ${shapeVec(0)} : sp < 1.5 ? ${shapeVec(1)} : ${shapeVec(2)};
+  // S[0] = (yB, y1, r1), S[1] = (y2, r2, yT)
   float H = iDim.x, W = iDim.y;
   float cr = cos(iPos.w), sr = sin(iPos.w);
   vec3 local;
   vec3 col;
-  float shade = 1.0;
-  if (aPart > 2.5) {
+  if (aPart > 3.5) {
     // trunk quad facing the camera
     vec3 tc = uTreeCam - base;
     vec2 r2 = normalize(vec2(tc.z, -tc.x) + 1e-5);
     float hw = 0.035 * W;
-    vec3 w = base + vec3(r2.x, 0.0, r2.y) * position.x * hw + vec3(0.0, position.y * (S.x + 0.06) * H, 0.0);
-    local = w - base;
+    local = vec3(r2.x, 0.0, r2.y) * position.x * hw + vec3(0.0, position.y * (S[0].x + 0.06) * H, 0.0);
     col = uTrunk;
   } else {
-    float y = aPart < 0.5 ? S.x : aPart < 1.5 ? S.y : S.w;
-    float r = aPart > 0.5 && aPart < 1.5 ? S.z : 0.0;
+    float y = aPart < 0.5 ? S[0].x : aPart < 1.5 ? S[0].y : aPart < 2.5 ? S[1].x : S[1].z;
+    float r = aPart < 0.5 ? 0.0 : aPart < 1.5 ? S[0].z : aPart < 2.5 ? S[1].y : 0.0;
     vec2 dir = vec2(position.x * cr + position.z * sr, -position.x * sr + position.z * cr);
     local = vec3(dir.x * r * W, y * H, dir.y * r * W);
-    shade = aPart < 0.5 ? 0.55 : aPart < 1.5 ? 0.85 : 1.1;
+    float shade = aPart < 0.5 ? 0.55 : aPart < 1.5 ? 0.78 : aPart < 2.5 ? 0.98 : 1.1;
     vec3 f = sp < 0.5 ? uFoliage[0] : sp < 1.5 ? uFoliage[1] : uFoliage[2];
     float seed = iDim.w;
     float v = mod(seed, 97.0) / 97.0, v2 = mod(seed, 31.0) / 31.0;
@@ -595,7 +609,7 @@ function getAtlas(): THREE.Texture {
     const ox = sp * TW;
     const sh = SHAPES[sp];
     g.fillStyle = hex(trunkHex, 0.6);
-    g.fillRect(ox + TW * 0.47, Y(sh[0] + 0.08), TW * 0.06, Y(0) - Y(sh[0] + 0.08));
+    g.fillRect(ox + TW * 0.47, Y(sh.yB + 0.08), TW * 0.06, Y(0) - Y(sh.yB + 0.08));
     const f = FOLIAGE_HEX[sp];
     if (sp === 0) {
       // stacked tiers
@@ -622,15 +636,15 @@ function getAtlas(): THREE.Texture {
         g.fill();
       }
     } else {
-      const cy = (sh[0] + sh[3]) / 2;
-      const ry = (sh[3] - sh[0]) / 2;
+      const cy = (sh.yB + sh.yT) / 2;
+      const ry = (sh.yT - sh.yB) / 2;
       for (let k = 0; k < 26; k++) {
         const a = rnd() * Math.PI * 2;
         const rr = Math.sqrt(rnd()) * 0.75;
         const px = 0.5 + Math.cos(a) * rr * 0.36;
         const py = cy + Math.sin(a) * rr * ry * 0.8;
         const rad = (0.12 + rnd() * 0.1) * TW;
-        g.fillStyle = hex(f, 0.75 + (py - sh[0]) * 0.6 + (px - 0.5) * 0.5);
+        g.fillStyle = hex(f, 0.75 + (py - sh.yB) * 0.6 + (px - 0.5) * 0.5);
         g.beginPath();
         g.ellipse(ox + px * TW, Y(py), rad, rad * (sp === 2 ? 2.2 : 1.1) * (TH / TW) * 0.5, 0, 0, Math.PI * 2);
         g.fill();
