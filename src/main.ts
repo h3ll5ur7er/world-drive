@@ -477,6 +477,7 @@ class Game {
           s.traffic.setNight(s.env.isNight);
           s.pedestrians.setNight(s.env.isNight);
           s.signs.setNight(s.env.isNight);
+          s.walker.setNight(s.env.isNight);
         }
         break;
       case 'mirrors':
@@ -552,6 +553,7 @@ class Game {
     }
     this.perf.beginFrame();
 
+    this.input.setMode(s.onFoot ? 'foot' : 'drive');
     const input = this.input.poll(dt);
     const paused = this.ui.paused || !s.ready;
 
@@ -784,7 +786,7 @@ class Game {
     f.tel = tel;
     f.lat = ll.lat;
     f.lon = ll.lon;
-    f.headingDeg = headingDeg(FWD.x, FWD.z);
+    f.headingDeg = s.onFoot ? ((s.walker.cameraYaw * 180) / Math.PI + 360) % 360 : headingDeg(FWD.x, FWD.z);
     f.roadName = this.roadName;
     f.placeName = this.placeName;
     f.fps = this.fps;
