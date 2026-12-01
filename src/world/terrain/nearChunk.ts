@@ -226,6 +226,7 @@ export class NearChunk {
     for (let j = 0; j <= N; j++) heights.set(hb.subarray((j + 1) * B + 1, (j + 1) * B + 1 + V), j * V);
     this.heights = heights;
     this.hb = hb;
+    this.deformed = deformed;
     const lodSink = computeLodSink(heights, deformed, N);
     const geo = buildGridGeometry(N, maxX - minX, hb, computeSkirts(heights, lodSink, N), LOD_BLOCK, computeInnerSkirts(heights, lodSink, N));
     geo.setAttribute('lodSink', new THREE.BufferAttribute(lodSink, 2, true));
@@ -334,6 +335,7 @@ export class NearChunk {
     this.overlay = m;
     this.overlayKeys = new Int32Array(K);
     this.lid = lid;
+    this.recomputeLodSink();
   }
 
   clearOverlay(): void {
@@ -343,7 +345,9 @@ export class NearChunk {
       this.overlay = null;
     }
     this.overlayKeys = null;
+    const had = this.lid !== null;
     this.lid = null;
+    if (had && !this.disposed) this.recomputeLodSink();
   }
 
   /**
@@ -412,6 +416,51 @@ export class NearChunk {
   // conservative `lodSink` of the coarsest block touching the vertex. Physics always uses the full grid.
 
   private index: THREE.BufferAttribute | null = null;
+  /** vertices changed by deform (see computeLodSink) */
+  private deformed: Uint8Array | null = null;
+
+  /**
+   * Recompute the LOD sink (and skirt depths) against the VISIBLE surface: overlay (tunnel lid) heights where
+   * an overlay exists — coarse blocks must stay below the lid, not below the hidden trench floor.
+   */
+  private recomputeLodSink(): void {
+    if (!this.mesh || !this.deformed) return;
+    const N = this.N, V = N + 1;
+    let H = this.heights, def = this.deformed;
+    if (this.lid) {
+      H = this.heights.slice();
+      def = this.deformed.slice();
+      for (const [k, h] of this.lid) {
+        if (h > H[k]) H[k] = h;
+        def[k] = 1;
+      }
+    }
+    const geo = this.mesh.geometry;
+    const ls = computeLodSink(H, def, N);
+    const la = geo.getAttribute('lodSink') as THREE.BufferAttribute;
+    (la.array as Uint16Array).set(ls);
+    la.needsUpdate = true;
+    // skirt vertices hang from their grid vertex by the recomputed depths
+    const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+    const P = pos.array as Float32Array;
+    const edge = computeSkirts(H, ls, N), inner = computeInnerSkirts(H, ls, N);
+    const nGrid = V * V, n = N / LOD_BLOCK - 1;
+    for (let e = 0; e < 4; e++)
+      for (let k = 0; k <= N; k++) {
+        const i = e === 0 || e === 1 ? k : e === 2 ? 0 : N;
+        const j = e === 2 || e === 3 ? k : e === 0 ? 0 : N;
+        P[(nGrid + e * V + k) * 3 + 1] = P[(j * V + i) * 3 + 1] - edge[e * V + k];
+      }
+    for (let l = 0; l < 2 * n; l++) {
+      const dir = l < n ? 0 : 1, kk = (l % n) + 1;
+      for (let q = 0; q <= N; q++) {
+        const i = dir === 0 ? kk * LOD_BLOCK : q, j = dir === 0 ? q : kk * LOD_BLOCK;
+        P[(nGrid + 4 * V + l * V + q) * 3 + 1] = P[(j * V + i) * 3 + 1] - inner[l * V + q];
+      }
+    }
+    pos.needsUpdate = true;
+    geo.computeBoundingSphere();
+  }
   /** stride per block, row-major (bj * nb + bi) */
   blockStride = new Uint8Array(0);
   private lodDirty = true;

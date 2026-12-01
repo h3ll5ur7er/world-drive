@@ -1,15 +1,39 @@
 # Taxi Worldwide
 
-A browser driving simulator built from real-world open data: pick any place on
-Earth and drive there, with a proper manual gearbox and clutch.
+A browser taxi game built from real-world open data: pick any place on Earth,
+pass the driving test, carry passengers through the real streets, buy better
+cars — and fly your fares to other cities and countries.
 
 **Play:** https://h3ll5ur7er.github.io/world-drive/
 
 The idea: practising for the driving licence (parallel parking, manual
 shifting, hill starts) in an open-world game is useful — it would be even
-better on the streets you actually drive on. World Drive streams terrain,
-aerial imagery and OpenStreetMap data for wherever you are and builds the 3D
-world around the car on the fly. The default start is Thun, Switzerland.
+better on the streets you actually drive on. The game streams terrain, aerial
+imagery and OpenStreetMap data for wherever you are and builds the 3D world
+around you on the fly. The default start is Thun, Switzerland.
+
+## The game
+
+1. **Driving exam** — a guided test drive in your starting area (junctions,
+   speed limits, an emergency stop, parking) gives you your first rating as a
+   taxi driver.
+2. **Fares** — some pedestrians hail you. Each has a destination and a
+   character (in a hurry, nervous, strict, relaxed, tourist, VIP); the meter
+   runs on distance and time, and how you drive decides the tip and the stars.
+3. **Ranks** — a better rating brings longer rides: across town, to other
+   towns, then well-paying airport runs.
+4. **On foot** — `F` gets you out of the car and back in.
+5. **Flying** — your aircraft waits at the nearest airport (a rental at
+   first). Walk up to it, board, take off, file a flight plan (`G`) and
+   fast-forward the cruise (`J`) to any of ~2 700 airports worldwide; the
+   autopilot flies the approach until short final, the landing is yours and
+   is scored. Near an airport some fares are charter passengers: drive them
+   to the aircraft, fly them to their city and drive them the last stretch.
+6. **Garage** — money buys upgrades (engine, tyres, brakes, comfort, taxi
+   equipment), faster and more comfortable cars, and aircraft (piston twin,
+   turboprop, business jet).
+7. **Fast travel** — places you have worked in can be reached again from the
+   career screen.
 
 ## Features
 
@@ -53,7 +77,8 @@ world around the car on the fly. The default start is Thun, Switzerland.
 | `E` / `Q` | shift up / down — `1`–`6`, `R`, `N` select a gear directly |
 | `T` | transmission: manual / auto-clutch / automatic |
 | `I` | ignition |
-| `Z` / `X` / `F` | indicators left / right / hazards |
+| `Z` / `X` / `V` | indicators left / right / hazards |
+| `F` | get out of / into the car, board / leave the aircraft |
 | `L` / `H` | headlights / horn |
 | `C` / `B` | change camera / look back |
 | `K` / `J` | parking practice: parallel / reverse bay |
@@ -63,6 +88,23 @@ world around the car on the fly. The default start is Thun, Switzerland.
 | `Esc` | pause, settings, change location |
 
 The full list (including gamepad) is in the pause menu.
+
+### In the aircraft
+
+| | |
+|---|---|
+| `S` / `W` | pull up / push down |
+| `A` / `D` | roll |
+| `Q` / `E` | rudder, nose-wheel steering |
+| `Shift` / `V` | throttle up / down (`Home` full, `End` idle) |
+| `B` / `Space` | wheel brakes (hold) / parking brake |
+| `X` | landing gear |
+| `[` / `]` | flaps up / down |
+| `Z` | autopilot: hold heading, altitude and speed |
+| `G` | flight plan |
+| `J` | fast-forward to the destination (once airborne) |
+| `C` | change camera |
+| `Backspace` | new aircraft on the nearest stand |
 
 ## Running locally
 
@@ -119,6 +161,7 @@ read-backs, which in a height-encoded tile becomes ±256 m spikes.
 | Minimap | OpenStreetMap raster tiles | ODbL, light use only |
 | Place search | Nominatim | ODbL, only on explicit search |
 | Traffic signals, signs, crossings, speed limits | OpenStreetMap via the Overpass API (overpass-api.de, overpass.private.coffee, maps.mail.ru, overpass.osm.ch) | ODbL, one request per map tile |
+| Airports and runways | [OurAirports](https://ourairports.com/data/) | public domain |
 | Routing | OSRM via [FOSSGIS](https://routing.openstreetmap.de) (OSRM demo server as fallback), OpenStreetMap data | ODbL, one request per route / reroute |
 
 All data is fetched by the browser directly from these services; there is no
@@ -126,7 +169,9 @@ backend.
 
 ## Known limitations
 
-- Tunnels are rendered as open trenches; very long tunnels become canyons.
+- Airports are built from runway data and the map's apron / taxiway shapes:
+  no terminals, gates or other aircraft. There is no wind and no air traffic.
+- Cars differ in performance, size and colour, not in body shape.
 - Traffic lights have one phase per approach (no turn arrows or turn lanes);
   where OpenStreetMap has no sign data, rules and speed limits are guessed
   from the road class.
