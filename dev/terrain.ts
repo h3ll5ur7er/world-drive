@@ -269,8 +269,10 @@ async function main() {
 
   // ── numeric checks ──
   const fcc = frame.tileAt(focus.x, focus.z, CHUNK_ZOOM);
-  c.x = fcc.x;
-  c.y = fcc.y;
+  if (terrain.getChunk(fcc.x, fcc.y)) {
+    c.x = fcc.x;
+    c.y = fcc.y;
+  }
   const centre2 = terrain.getChunk(c.x, c.y)!;
   // the raycast check compares heightAt with the full-resolution triangles (render LOD is visual only)
   (centre2 as unknown as NearChunk).setUniformLod(1);

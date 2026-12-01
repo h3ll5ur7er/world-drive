@@ -367,6 +367,24 @@ class Game {
       const navigate = (place: Place | null) => void nav.setDestination(place, vehicle.telemetry);
       const nearestRoad = (x: number, z: number, maxDist: number, streetsOnly?: boolean) =>
         world.nearestRoad(x, z, maxDist, streetsOnly);
+      const flight = new FlightOps({
+        frame,
+        scene,
+        world,
+        camera: this.camera,
+        overlay: document.body,
+        ui: this.ui as unknown as Partial<FlightUi>,
+        canFly: () => this.garage.canFly(),
+        payForFlight: () => this.garage.payForFlight(),
+        toast,
+        travel: (a, info) => void this.travelByAir(a, info),
+        requestLeave: () => {
+          if (this.session === session && session.ready && !this.ui.paused) this.leaveAircraft(session);
+        },
+        onEvent: (e) => (taxi as unknown as Partial<CharterApi>).flightEvent?.(e),
+        isNight: () => env.isNight,
+        volume: () => this.settings.masterVolume,
+      });
       const taxiCtx: TaxiContext & { airfield: () => ReturnType<FlightOps['airfield']>; canFly: () => boolean } = {
         frame,
         fares: {
@@ -407,24 +425,6 @@ class Game {
         onFoot: () => session.onFoot || flight.flying,
         settings: () => this.settings,
         toast,
-      });
-      const flight = new FlightOps({
-        frame,
-        scene,
-        world,
-        camera: this.camera,
-        overlay: document.body,
-        ui: this.ui as unknown as Partial<FlightUi>,
-        canFly: () => this.garage.canFly(),
-        payForFlight: () => this.garage.payForFlight(),
-        toast,
-        travel: (a, info) => void this.travelByAir(a, info),
-        requestLeave: () => {
-          if (this.session === session && session.ready && !this.ui.paused) this.leaveAircraft(session);
-        },
-        onEvent: (e) => (taxi as unknown as Partial<CharterApi>).flightEvent?.(e),
-        isNight: () => env.isNight,
-        volume: () => this.settings.masterVolume,
       });
       const session: Session = {
         frame,

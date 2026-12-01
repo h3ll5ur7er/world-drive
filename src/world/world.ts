@@ -85,6 +85,7 @@ export class World implements GroundSampler {
   private settings: Settings;
   private chunks = new Map<number, Chunk>();
   private building = new Set<number>();
+  private jobs = new Map<number, Promise<void>>();
   private failedAt = new Map<number, number>();
   private queue: { tx: number; ty: number }[] = [];
   private busy = false;
@@ -98,6 +99,7 @@ export class World implements GroundSampler {
   private originZ: number;
   private lastChunk: Chunk | null = null;
   private tmpHit = makeGroundHit();
+  private apHit = makeGroundHit();
   private staticBody: RAPIER.RigidBody;
   /** flying: detailed chunks around the focus are only streamed when this is on (low and slow) */
   private nearStreaming = true;
@@ -269,7 +271,20 @@ export class World implements GroundSampler {
       out.onRoad = false;
       return false;
     }
-    if (c.roads.sample(x, z, out, yHint)) return true;
+    if (c.roads.sample(x, z, out, yHint)) {
+      // a road that crosses a runway or an apron at its level: the pavement is the surface (no step for aircraft)
+      const ap = c.airport;
+      if (ap && ap.sample(x, z, this.apHit) && Math.abs(this.apHit.height - out.height) < 0.6) {
+        const h = this.apHit;
+        out.height = h.height;
+        out.nx = h.nx;
+        out.ny = h.ny;
+        out.nz = h.nz;
+        out.surface = h.surface;
+        out.onRoad = h.onRoad;
+      }
+      return true;
+    }
     if (c.airport && c.airport.sample(x, z, out, yHint)) return true;
     c.terrain.sample(x, z, out);
     out.onRoad = false;
@@ -450,9 +465,19 @@ export class World implements GroundSampler {
     this.vector.prune(this.centerTx, this.centerTy, KEEP_RADIUS + 1);
   }
 
-  private async buildChunk(tx: number, ty: number): Promise<void> {
+  /** Build a chunk; a second request for a chunk that is being built waits for the same build. */
+  private buildChunk(tx: number, ty: number): Promise<void> {
     const key = ckey(tx, ty);
-    if (this.chunks.has(key) || this.building.has(key)) return;
+    if (this.chunks.has(key)) return Promise.resolve();
+    let job = this.jobs.get(key);
+    if (!job) {
+      job = this.buildChunkNow(tx, ty, key).finally(() => this.jobs.delete(key));
+      this.jobs.set(key, job);
+    }
+    return job;
+  }
+
+  private async buildChunkNow(tx: number, ty: number, key: number): Promise<void> {
     this.building.add(key);
     try {
       const b = this.frame.tileBounds(CHUNK_ZOOM, tx, ty);
