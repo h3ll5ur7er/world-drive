@@ -67,6 +67,27 @@ function engineCurve(peakNm: number, lo: number, hi: number, redline: number): [
   ];
 }
 
+/**
+ * Combustion engine: torque curve plus the drivetrain fields that must scale with it.
+ * Inertia and friction scale with the peak torque (a bigger engine has a heavier flywheel
+ * and more friction, so the torque/inertia ratio stays that of the default car, which the
+ * automated clutch's shift logic is tuned for), and the rev limiter sits well above the
+ * automatic's upshift point so the engine does not hit the cut-off while the clutch closes
+ * again after a big ratio step (it would never re-engage: see the report on the vehicle module).
+ */
+function engine(peakNm: number, lo: number, hi: number, redline: number): Partial<VehicleTuning> {
+  const k = peakNm / 250;
+  return {
+    torqueCurve: engineCurve(peakNm, lo, hi, redline),
+    engineInertia: 0.18 * k,
+    engineDragA: 12 * k,
+    engineDragB: 0.0048 * k,
+    engineBreakaway: 75 * Math.sqrt(k),
+    clutchMaxTorque: Math.round(peakNm * 1.4),
+    revLimitRpm: redline + 700,
+  };
+}
+
 export const CARS: CarModel[] = [
   {
     id: 'hatch',
@@ -109,9 +130,7 @@ export const CARS: CarModel[] = [
       drive: 'rwd',
     },
     tuning: {
-      torqueCurve: engineCurve(380, 1600, 2600, 4800),
-      engineInertia: 0.28,
-      clutchMaxTorque: 520,
+      ...engine(380, 1600, 2600, 4800),
       launchRpm: 1500,
       springPreloadFraction: 0.2,
       dragArea: 0.29 * 2.25,
@@ -151,9 +170,7 @@ export const CARS: CarModel[] = [
       drive: 'fwd',
     },
     tuning: {
-      torqueCurve: engineCurve(400, 1750, 2750, 5200),
-      engineInertia: 0.29,
-      clutchMaxTorque: 540,
+      ...engine(400, 1750, 2750, 5200),
       launchRpm: 1600,
       comY: -0.12,
       dragArea: 0.33 * 2.9,
@@ -240,9 +257,7 @@ export const CARS: CarModel[] = [
       drive: 'rwd',
     },
     tuning: {
-      torqueCurve: engineCurve(560, 1900, 5300, 7000),
-      engineInertia: 0.4,
-      clutchMaxTorque: 760,
+      ...engine(560, 1900, 5300, 7000),
       launchRpm: 2200,
       comY: -0.2,
       springPreloadFraction: 0.28,
@@ -283,9 +298,7 @@ export const CARS: CarModel[] = [
       drive: 'awd',
     },
     tuning: {
-      torqueCurve: engineCurve(760, 1800, 4000, 6300),
-      engineInertia: 0.54,
-      clutchMaxTorque: 1000,
+      ...engine(760, 1800, 4000, 6300),
       launchRpm: 1700,
       springPreloadFraction: 0.18,
       dragArea: 0.28 * 2.5,
@@ -325,9 +338,7 @@ export const CARS: CarModel[] = [
       drive: 'awd',
     },
     tuning: {
-      torqueCurve: engineCurve(720, 3000, 6500, 8500),
-      engineInertia: 0.5,
-      clutchMaxTorque: 950,
+      ...engine(720, 3000, 6500, 8500),
       launchRpm: 3000,
       frontWeight: 0.43,
       comY: -0.12,
