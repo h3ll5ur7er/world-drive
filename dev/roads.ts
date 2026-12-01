@@ -89,6 +89,17 @@ async function main() {
       }
     }
   }
+  if (P.get('dumpvc')) {
+    // compact roads of one tile (fixture for src/world/roads tests): window.__result
+    const vc = (vcs as VectorChunk[])[0];
+    const r2 = (v: number) => Math.round(v * 100) / 100;
+    (window as any).__result = {
+      lat: DEFAULT_START.lat, lon: DEFAULT_START.lon, z: vc.z, tx: vc.tx, ty: vc.ty, bounds: vc.bounds,
+      roads: vc.roads.map((f) => [f.cls, f.subclass, f.brunnel, f.oneway, f.ramp ? 1 : 0, f.layer, f.surface, f.name, Array.from(f.points, r2)]),
+    };
+    (window as any).__ready = true;
+    return;
+  }
   const built: Built[] = [];
   for (const vc of vcs) {
     if (!vc) throw new Error('vector chunk failed');

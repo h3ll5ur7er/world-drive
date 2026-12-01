@@ -20,6 +20,7 @@ import { makeGroundHit } from '../../core/types';
 import type { FilletPoly } from './mesh';
 import type { Edge, RoadNet } from './network';
 import type { RoadQueries } from './spatial';
+import { drain, type Work } from './slice';
 
 /** max mean slope of a shoulder falling away from the road */
 export const SH_SLOPE = 0.25;
@@ -86,11 +87,14 @@ interface EP {
   w: number; oh: number;
 }
 
-export function buildShoulders(
-  net: RoadNet,
-  q: RoadQueries,
-  opts: { cell: number; discSteps: number; rowsOf: (e: Edge) => ShoulderRow[]; fillets: FilletPoly[] },
-): ShoulderResult {
+export interface ShoulderOpts { cell: number; discSteps: number; rowsOf: (e: Edge) => ShoulderRow[]; fillets: FilletPoly[] }
+
+export function buildShoulders(net: RoadNet, q: RoadQueries, opts: ShoulderOpts): ShoulderResult {
+  return drain(buildShouldersSteps(net, q, opts));
+}
+
+/** buildShoulders() as a generator (slice.ts): yields at cheap checkpoints, same result */
+export function* buildShouldersSteps(net: RoadNet, q: RoadQueries, opts: ShoulderOpts): Work<ShoulderResult> {
   const t0 = performance.now();
   const b = net.bounds;
   const cell = opts.cell;
@@ -315,7 +319,9 @@ export function buildShoulders(
   };
 
   const isCar = (e: Edge) => e.style.kind === 'road' && e.style.drivable && !e.hidden;
+  let ne = 0;
   for (const e of net.edges) {
+    if (++ne % 4 === 0) yield 'shoulders';
     if (!isCar(e) || e.n < 2 || e.chain === 'pier' || e.tilt !== null) continue;
     const tunnel = e.chain === 'tunnel';
     // bridge decks: no shoulder (parapets), only the slit to a neighbouring deck at the same level is closed
@@ -425,7 +431,9 @@ export function buildShoulders(
     }
   }
   // kerb-return fillets of car roads: along the arc
+  let nf = 0;
   for (const p of opts.fillets) {
+    if (++nf % 16 === 0) yield 'shoulders:fillets';
     const e = net.edges[p.edge];
     if (!isCar(e) || e.chain) continue;
     const P = p.pts;

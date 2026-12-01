@@ -15,6 +15,7 @@ import { styleFor, type RoadStyle } from './classes';
 import { Grid } from './grid';
 import type { StitchedRoad } from './stitch';
 import type { HeightField } from './heightField';
+import { drain, type Work } from './slice';
 
 export type ChainType = 'bridge' | 'tunnel' | 'pier' | null;
 
@@ -196,44 +197,72 @@ export class RoadNet {
    * `stitched`: the chunk's roads merged with its neighbours' (see stitch.ts), with explicit cut
    * flags at the ends; `margin` = how far that data reaches beyond the bounds.
    */
-  constructor(vc: VectorChunk, es: ElevationSource, hf: HeightField, opts: BuildOpts, stitched?: StitchedRoad[], margin = 0) {
+  /**
+   * `deferred`: only set up the fields; the caller runs `build()` (a generator, see slice.ts) to
+   * construct the network, e.g. time-sliced. Otherwise it is built right here.
+   */
+  constructor(vc: VectorChunk, es: ElevationSource, hf: HeightField, opts: BuildOpts, stitched?: StitchedRoad[], margin = 0, deferred = false) {
     this.bounds = vc.bounds;
     this.hf = hf;
     this.es = es;
     this.margin = margin;
+    if (!deferred) drain(this.build(vc, opts, stitched));
+  }
+
+  /** the network build, as a generator yielding at cheap checkpoints (drain() runs it at once) */
+  *build(vc: VectorChunk, opts: BuildOpts, stitched?: StitchedRoad[]): Work {
     const t: number[] = [performance.now()];
     this.buildGraph(stitched ?? vc.roads, opts, !!stitched);
+    yield 'net:graph';
     // pedestrian / cycle tunnels: not built, no terrain effect, not exported
     for (const e of this.edges) if (e.chain === 'tunnel' && e.style.kind === 'path') this.hide(e);
     t.push(performance.now());
-    for (const e of this.edges) this.processGeometry(e, opts);
+    let k = 0;
+    for (const e of this.edges) {
+      this.processGeometry(e, opts);
+      if (++k % 16 === 0) yield 'net:geometry';
+    }
     for (const e of this.edges) this.posKey(e);
     t.push(performance.now());
-    for (const e of this.edges) if (!e.chain) smoothProfile(e, 8);
+    yield 'net:poskey';
+    k = 0;
+    for (const e of this.edges) {
+      if (!e.chain) smoothProfile(e, 8);
+      if (++k % 64 === 0) yield 'net:profiles';
+    }
     this.buildSegments();
     this.grid = this.segGrid();
     t.push(performance.now());
+    yield 'net:segments';
     // (diagnostics: globalThis.__roadsSkip = 'comp,cont,agree' leaves passes out)
     const skip = (globalThis as { __roadsSkip?: string }).__roadsSkip ?? '';
-    this.chains();
+    yield* this.chains();
+    yield 'net:chains';
     if (!skip.includes('comp')) this.companions();
+    yield 'net:companions';
     const tc0 = performance.now();
     // ribbons overlapping without a shared node become one surface, then (last, so it always holds)
     // every node gets one height shared by all its edges
-    if (!skip.includes('cont')) this.contacts();
+    if (!skip.includes('cont')) yield* this.contacts();
+    yield 'net:contacts';
     if (!skip.includes('agree')) this.agreeNodes();
+    yield 'net:agree';
     // curvature limit: car-road profiles smoothed as through-chains across nodes, then the nodes
     // agreed again (branches follow the smoothed through-road with their ramps)
     if (!skip.includes('smooth')) {
       this.smoothChains(SMOOTH_W);
+      yield 'net:smooth';
       this.agreeNodes();
     }
     this.msContacts = performance.now() - tc0;
     this.syncSegHeights();
     t.push(performance.now());
-    this.junctions();
+    yield 'net:sync';
+    yield* this.junctions();
+    yield 'net:junctions';
     this.crossSlopes();
     t.push(performance.now());
+    yield 'net:crossSlopes';
     this.timing = t.slice(1).map((v, i) => +(v - t[i]).toFixed(1));
     // end grades for the round caps (over ≥ 3 m, robust against sliver end segments): the cap
     // beyond an edge end lies on the ribbon of the edge continuing straight on there (its paired
@@ -742,7 +771,7 @@ export class RoadNet {
   }
 
   /** Bridges / tunnels / piers: deck heights interpolated between anchors. */
-  private chains(): void {
+  private *chains(): Work {
     const nodes = this.nodes, edges = this.edges, hf = this.hf;
     const chainEdges = edges.filter((e) => e.chain && !e.hidden);
     if (!chainEdges.length) {
@@ -1421,7 +1450,7 @@ export class RoadNet {
    * merging carriageways, side-by-side ribbons, paths on a road, approaches next to portals and
    * decks. Surfaces SEP_MIN or more apart are separate levels and left alone.
    */
-  private contacts(): void {
+  private *contacts(): Work {
     const SEP_MIN = 2.2;
     const edges = this.edges, grid = this.grid;
     type C = { a: Edge; b: Edge; sa: number; sb: number; g: number; pk: number };
@@ -1801,7 +1830,7 @@ export class RoadNet {
     }
   }
 
-  private junctions(): void {
+  private *junctions(): Work {
     const nodes = this.nodes, edges = this.edges;
     const grid = this.grid;
     const rank = (e: Edge) => e.style.prio * 100 + e.style.hw - e.style.surface * 0.5;

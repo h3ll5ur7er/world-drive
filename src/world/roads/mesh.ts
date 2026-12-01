@@ -20,7 +20,8 @@ import { N_LAYERS, roadLayerMaterials, structureMaterial, tunnelLightMaterial, t
 import { TUBE_H } from './spatial';
 import type { Edge, RoadNet } from './network';
 import type { FillTris, RoadQueries } from './spatial';
-import { buildShoulders, DECK_GAP } from './shoulders';
+import { buildShouldersSteps, DECK_GAP } from './shoulders';
+import { drain, type Work } from './slice';
 import { LOD0_ONLY, LOD1_ONLY, LOD_BOTH, RoadLod, type LodBuckets } from './lod';
 
 const MARK_ROAD = 64;
@@ -406,12 +407,11 @@ function layerOf(prio: number, junction: boolean): number {
   return prio <= 1 ? 1 : prio * 2 - (junction ? 2 : 1);
 }
 
-export function buildMeshes(
-  net: RoadNet,
-  q: RoadQueries,
-  fil: { polys: FilletPoly[] },
-  opts: MeshOpts,
-): {
+export function buildMeshes(net: RoadNet, q: RoadQueries, fil: { polys: FilletPoly[] }, opts: MeshOpts): MeshResultT {
+  return drain(buildMeshesSteps(net, q, fil, opts));
+}
+
+interface MeshResultT {
   group: THREE.Group;
   stats: {
     vertices: number;
@@ -425,7 +425,10 @@ export function buildMeshes(
   };
   barriers: PrismCollider[];
   lod: RoadLod;
-} {
+}
+
+/** buildMeshes() as a generator (slice.ts): yields at cheap checkpoints, same result */
+export function* buildMeshesSteps(net: RoadNet, q: RoadQueries, fil: { polys: FilletPoly[] }, opts: MeshOpts): Work<MeshResultT> {
   const b = net.bounds;
   const ox = (b.minX + b.maxX) / 2, oz = (b.minZ + b.maxZ) / 2;
   const layers: MB[] = [];
@@ -669,14 +672,16 @@ export function buildMeshes(
   const hit = { height: 0, nx: 0, ny: 1, nz: 0, surface: Surface.Asphalt, onRoad: false };
 
   // ───────────── ribbons ─────────────
+  let nWork = 0;
   for (const e of edges) {
+    if (++nWork % 8 === 0) yield 'mesh:ribbons';
     if (e.n < 2 || e.hidden) continue;
     let i = 0;
     while (i < e.n) {
       if (!e.inside[i]) { i++; continue; }
       let j = i;
       while (j + 1 < e.n && e.inside[j + 1]) j++;
-      if (j > i) emitRun(e, i, j);
+      if (j > i) yield* emitRun(e, i, j);
       i = j + 1;
     }
   }
@@ -741,7 +746,7 @@ export function buildMeshes(
     return rows;
   }
 
-  function emitRun(e: Edge, i0: number, i1: number) {
+  function* emitRun(e: Edge, i0: number, i1: number): Work {
     const s = e.style;
     const isRoad = s.kind === 'road';
     const col = srgb(s.color, e.tint);
@@ -863,7 +868,7 @@ export function buildMeshes(
         skirtJobs.push({ pts, col: ecol });
       }
     }
-    if (e.chain === 'tunnel') tube(e, rows);
+    if (e.chain === 'tunnel') yield* tube(e, rows);
     if (tunnelSegs.length) overTrench(e, rows);
     if (s.kind === 'rail') rails(rows);
   }
@@ -901,7 +906,7 @@ export function buildMeshes(
    * kerb strips, a row of ceiling lights, portal frames at the ends and — where the lid ends near a
    * portal — a portal wall closing the cutting above / beside the tube.
    */
-  function tube(e: Edge, rows: Row[]) {
+  function* tube(e: Edge, rows: Row[]): Work {
     const W = e.style.hw + 1, T = 0.4, CH = TUBE_H - T;
     const hw = e.style.hw;
     // LOD1: only the top of the lid (visible from above where the tube is not covered)
@@ -936,7 +941,7 @@ export function buildMeshes(
       }
     }
     // portal frames at real tunnel ends inside the core, and walls where the lid starts
-    q.ensureLattice(); // chunks with tunnels need the lid now (portal walls)
+    yield* q.latticeSteps(); // chunks with tunnels need the lid now (portal walls)
     const cov = q.covered.get(e.id);
     for (const end of [0, 1]) {
       const nd = net.nodes[end ? e.n1 : e.n0];
@@ -1142,6 +1147,7 @@ export function buildMeshes(
 
   // ───────────── round caps at non-clip edge ends inside the core ─────────────
   for (const e of edges) {
+    if (++nWork % 32 === 0) yield 'mesh:caps';
     if (e.n < 2 || e.style.kind === 'rail' || e.hidden) continue;
     for (const end of [0, 1]) {
       const nid = end ? e.n1 : e.n0;
@@ -1200,6 +1206,7 @@ export function buildMeshes(
 
   // ───────────── kerb-return fillets ─────────────
   for (const p of fil.polys) {
+    if (++nWork % 64 === 0) yield 'mesh:fillets';
     if (!p.inside) continue;
     const e = edges[p.edge];
     const col = srgb(e.style.color, e.tint);
@@ -1235,13 +1242,16 @@ export function buildMeshes(
   // ───────────── shoulders (verge strips) + guard rails ─────────────
   // (the terrain lattice pass otherwise runs on the first deform(); shoulders end on its terrain)
   const tLat = performance.now();
-  q.ensureLattice();
+  yield* q.latticeSteps();
   const msLattice = performance.now() - tLat;
+  yield 'mesh:lattice';
   const sh = (globalThis as { __roadsNoShoulders?: boolean }).__roadsNoShoulders
     ? { tris: new Float32Array(0), n: 0, vis: new Float32Array(0), nVis: 0, rails: [], ms: 0, msProbe: 0, probes: 0 }
-    : buildShoulders(net, q, { cell: opts.cell, discSteps, rowsOf: (e) => makeRows(e, 0, e.n - 1), fillets: fil.polys });
+    : yield* buildShouldersSteps(net, q, { cell: opts.cell, discSteps, rowsOf: (e) => makeRows(e, 0, e.n - 1), fillets: fil.polys });
+  yield 'mesh:shoulders';
   q.setShoulders(sh.tris, sh.n);
-  emitSkirts();
+  yield* emitSkirts();
+  yield 'mesh:skirts';
   {
     // shared vertices (exactly equal coordinates), smooth normals
     const vc = srgb(VERGE_COLOR);
@@ -1285,6 +1295,7 @@ export function buildMeshes(
     // guard rails: W-beam (a bent plate) on posts every 4 m, 0.35–0.5 m beside the edge
     const gc = srgb(GUARD_COLOR);
     const inB = (x: number, z: number) => x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ;
+    yield 'mesh:verges';
     for (const run of sh.rails) {
       const P = run.pts, m = P.length / 6;
       // keep the part inside the chunk core
@@ -1322,7 +1333,7 @@ export function buildMeshes(
     }
   }
 
-  function emitSkirts() {
+  function* emitSkirts(): Work {
     const st0 = L0.set(LOD0_ONLY, 'skirt');
     const sHit = makeGroundHit();
     const needed = (x: number, z: number, h: number, ux: number, uz: number) => {
@@ -1331,7 +1342,9 @@ export function buildMeshes(
       const g = q.groundAt(px, pz);
       return !(g === g) || g < h - SKIRT_FLUSH;
     };
+    let nj = 0;
     for (const { pts: S, col } of skirtJobs) {
+      if (++nj % 64 === 0) yield 'mesh:skirts';
       const n = S.length / 5;
       if (n < 2) continue;
       const nv = new Uint8Array(n);
@@ -1377,8 +1390,10 @@ export function buildMeshes(
     lod.attach(mesh, r.buckets);
     group.add(mesh);
   };
-  for (let l = 0; l < N_LAYERS; l++)
+  for (let l = 0; l < N_LAYERS; l++) {
     add(layers[l], mats[l], `roads-L${l}`, (m) => { m.receiveShadow = true; m.renderOrder = l; });
+    yield 'mesh:assemble';
+  }
   add(tb, tunnelMaterial(), 'road-tunnels', (m) => { m.castShadow = true; m.receiveShadow = false; });
   add(tl, tunnelLightMaterial(), 'road-tunnel-lights', () => {});
   add(st, structureMaterial(), 'road-structures', (m) => { m.castShadow = true; m.receiveShadow = true; });

@@ -9,6 +9,7 @@ import { Surface, type GroundHit } from '../../core/types';
 import * as THREE from 'three';
 import { Grid } from './grid';
 import { fadeW, type RoadNet } from './network';
+import { drain, type Work } from './slice';
 
 /** Junction fill triangles (flat arrays) used by sample(). */
 export interface FillTris {
@@ -435,9 +436,15 @@ export class RoadQueries {
   /** The lattice / lid pass runs lazily on the first deform() (or lid access), off buildRoadChunk. */
   private latDone = false;
   ensureLattice(): void {
+    drain(this.latticeSteps());
+  }
+
+  /** ensureLattice() as a generator (slice.ts): yields at cheap checkpoints, same result */
+  *latticeSteps(): Work {
     if (this.latDone) return;
     this.latDone = true;
-    this.buildLattice();
+    yield* this.buildLattice();
+    yield 'lattice';
     this.buildLid();
   }
 
@@ -599,7 +606,7 @@ export class RoadQueries {
    * lowered just enough (+2 cm). Two vertices beyond the chunk border are included, so both
    * chunks get the same values on shared border vertices.
    */
-  private buildLattice(): void {
+  private *buildLattice(): Work {
     const b = this.net.bounds;
     const size = b.maxX - b.minX;
     const N = Math.round(size / this.cell);
@@ -615,7 +622,7 @@ export class RoadQueries {
     const carF = (this.latCar = new Uint8Array(W * W));
     const os = new Int32Array(W * W).fill(-1);
     const up = new Float32Array(W * W).fill(NaN); // plane values (before relaxing)
-    for (let j = 0; j < W; j++)
+    for (let j = 0; j < W; j++) {
       for (let i = 0; i < W; i++) {
         const vx = this.latX0 + i * cell, vz = this.latZ0 + j * cell;
         const v = this.deformAt(vx, vz, 0, LATTICE_SLACK);
@@ -641,6 +648,8 @@ export class RoadQueries {
           os[j * W + i] = this.lastOwnSeg;
         }
       }
+      if ((j & 7) === 7) yield 'lattice:values';
+    }
     const tl1 = performance.now();
     let nTests = 0;
     const low = new Float32Array(W * W);
@@ -725,7 +734,9 @@ export class RoadQueries {
         test(ax + dx * tt, az + dz * tt);
       }
     };
+    let ne = 0;
     for (const e of net.edges) {
+      if (++ne % 24 === 0) yield 'lattice:check';
       if (e.hidden || e.n < 2) continue;
       const hw = Math.max(0, e.style.hw - 0.02);
       for (let k = e.seg0; k < e.seg0 + e.n - 1; k++) {

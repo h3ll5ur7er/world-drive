@@ -595,12 +595,12 @@ export class FlightOps {
     g.glideDeviation = 0;
     const d = this.dest;
     if (d) {
-      if (!this.destLayout && g.distanceKm < 60) {
+      if (!this.destLayout && g.distanceKm < 40) {
         this.destLayout = airportLayout(d, frame);
         this.pins();
       }
       const lay = this.destLayout;
-      if (lay && g.distanceKm < 40) {
+      if (lay && g.distanceKm < 35) {
         this.rwTimer -= dt;
         if (!this.rw || (this.rwTimer <= 0 && !this.approachAssist && !t.onGround && g.distanceKm > 5)) {
           this.rwTimer = 2;
