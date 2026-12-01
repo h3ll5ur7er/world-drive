@@ -20,7 +20,7 @@ import { N_LAYERS, roadLayerMaterials, structureMaterial, tunnelLightMaterial, t
 import { TUBE_H } from './spatial';
 import type { Edge, RoadNet } from './network';
 import type { FillTris, RoadQueries } from './spatial';
-import { buildShoulders } from './shoulders';
+import { buildShoulders, DECK_GAP } from './shoulders';
 
 const MARK_ROAD = 64;
 /** lower-priority ribbons overlapping a dominant one are pushed this far below it */
@@ -413,7 +413,7 @@ export function buildMeshes(
   /** solid concrete parapet on one side (visible + prism), only where free */
   function parapet(e: Edge, rows: Row[], side: number, th: number) {
     const hw = e.style.hw, pw = 0.3, ph = 0.95, sd = side;
-    for (const run of freeRuns(e, rows, side, [hw + 0.05, hw + 0.2])) {
+    for (const run of freeRuns(e, rows, side, [hw + 0.05, hw + DECK_GAP])) {
       loft(st, run, [
         [sd * hw, 0, sd * hw, ph, -sd, 0],
         [sd * hw, ph, sd * (hw + pw), ph, 0, 1],

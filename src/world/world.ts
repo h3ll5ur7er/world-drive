@@ -24,6 +24,7 @@ import {
 } from '../core/types';
 import { ElevationSource } from '../data/elevation';
 import { VectorTileSource } from '../data/vectorTiles';
+import { buildAirportChunk, type AirportChunk } from './airport';
 import { WorldGraph } from './graph';
 import { buildRoadChunk, type RoadChunk, type RoadSpawn } from './roads';
 import { buildScenery, buildWater, type SceneryChunk, type WaterChunk } from './scenery';
@@ -37,6 +38,7 @@ interface Chunk {
   vc: VectorChunk;
   roads: RoadChunk;
   water: WaterChunk;
+  airport: AirportChunk | null;
   terrain: TerrainChunk;
   surfaces: SurfaceMask;
   scenery: SceneryChunk | null;
@@ -163,6 +165,7 @@ export class World implements GroundSampler {
       return false;
     }
     if (c.roads.sample(x, z, out, yHint)) return true;
+    if (c.airport && c.airport.sample(x, z, out, yHint)) return true;
     c.terrain.sample(x, z, out);
     out.onRoad = false;
     out.surface = c.water.levelAt(x, z) > out.height ? Surface.Water : c.surfaces.at(x, z);
@@ -367,10 +370,18 @@ export class World implements GroundSampler {
       await nextFrame();
       const water = buildWater(vc, this.elevation, { quality });
       await nextFrame();
-      const terrain = await this.terrain.addChunk(tx, ty, (x, z, h) => roads.deform(x, z, water.deform(x, z, h)));
+      const airport = buildAirportChunk(vc, this.elevation, this.frame, { terrainCellSize: cell, quality });
+      const terrain = await this.terrain.addChunk(
+        tx,
+        ty,
+        airport
+          ? (x, z, h) => roads.deform(x, z, airport.deform(x, z, water.deform(x, z, h)))
+          : (x, z, h) => roads.deform(x, z, water.deform(x, z, h)),
+      );
       if (this.disposed) {
         roads.dispose();
         water.dispose();
+        airport?.dispose();
         return;
       }
       // Covered tunnels: the terrain is cut open along a tunnel; the roads module supplies the piece of
@@ -380,10 +391,11 @@ export class World implements GroundSampler {
       const group = new THREE.Group();
       group.name = `chunk ${tx}/${ty}`;
       group.add(roads.group, water.group);
+      if (airport) group.add(airport.group);
       this.group.add(group);
 
       const surfaces = new SurfaceMask(vc);
-      const chunk: Chunk = { tx, ty, key, vc, roads, water, terrain, surfaces, scenery: null, collider: null, group };
+      const chunk: Chunk = { tx, ty, key, vc, roads, water, airport, terrain, surfaces, scenery: null, collider: null, group };
       // Roads + terrain are enough to drive on: publish the chunk now, decorate it afterwards.
       this.chunks.set(key, chunk);
       this.lastChunk = null;
@@ -505,6 +517,7 @@ export class World implements GroundSampler {
     this.group.remove(c.group);
     c.roads.dispose();
     c.water.dispose();
+    c.airport?.dispose();
     c.scenery?.dispose();
     if (c.collider) this.physics.removeCollider(c.collider, false);
     this.terrain.removeChunk(c.tx, c.ty);

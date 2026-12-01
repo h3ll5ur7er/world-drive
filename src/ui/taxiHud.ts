@@ -301,7 +301,7 @@ export class TaxiHud {
     this.dest.set(showDest);
     if (showDest) {
       this.destLabel.set(ride ? 'To' : 'Pickup');
-      this.destTxt.set(ride ? s.destination : p ? p.name : 'Passenger');
+      this.destTxt.set(ride ? s.destination : 'waiting at the kerb');
       const dq = Math.round(s.distanceToGo / 10);
       if (dq !== this.destQ) {
         this.destQ = dq;

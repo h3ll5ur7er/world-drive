@@ -34,6 +34,8 @@ const FLUSH = 0.04;
 const RAIL_EXCESS = 0.4;
 /** the strip's inner edge reaches this far under the ribbon */
 const INSET = 0.05;
+/** slits up to this wide between a bridge deck and a neighbouring deck at the same level are closed (mesh.ts parapet rule uses the same band) */
+export const DECK_GAP = 0.3;
 /** max row spacing along the edge (rows are subdivided to this, then decimated where straight, up to MAX_STEP) */
 const ROW_STEP = 2.5;
 const MAX_STEP = 5;
@@ -274,8 +276,10 @@ export function buildShoulders(
 
   const isCar = (e: Edge) => e.style.kind === 'road' && e.style.drivable && !e.hidden;
   for (const e of net.edges) {
-    if (!isCar(e) || e.n < 2 || e.chain === 'bridge' || e.chain === 'pier' || e.tilt !== null) continue;
+    if (!isCar(e) || e.n < 2 || e.chain === 'pier' || e.tilt !== null) continue;
     const tunnel = e.chain === 'tunnel';
+    // bridge decks: no shoulder (parapets), only the slit to a neighbouring deck at the same level is closed
+    const deck = e.chain === 'bridge';
     curEdge = e.id;
     let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
     for (let i = 0; i < e.n; i++) { x0 = Math.min(x0, e.x[i]); x1 = Math.max(x1, e.x[i]); z0 = Math.min(z0, e.z[i]); z1 = Math.max(z1, e.z[i]); }
@@ -334,6 +338,21 @@ export function buildShoulders(
         if (!near(px, pz, M)) { if (pts.length > 1) chain(pts, true); pts = []; continue; }
         const ll = Math.hypot(r.lx, r.lz) || 1;
         const ux = (r.lx / ll) * side, uz = (r.lz / ll) * side;
+        if (deck) {
+          const h = net.heightOnSeg(r.seg, px, pz);
+          const ep: EP = { px, pz, ux, uz, h, cov: true, meet: false, need: false, rail: false, w: 0, oh: h };
+          if (q.sample(px + ux * DECK_GAP, pz + uz * DECK_GAP, hit, h - 0.3) && Math.abs(hit.height - h) < 0.6) {
+            let lo = 0, hi = DECK_GAP, hh = hit.height;
+            for (let it = 0; it < 5; it++) {
+              const m = (lo + hi) / 2;
+              if (q.sample(px + ux * m, pz + uz * m, hit, h - 0.3) && Math.abs(hit.height - h) < 0.6) { hi = m; hh = hit.height; }
+              else lo = m;
+            }
+            if (hi > 0.03) { ep.cov = false; ep.meet = true; ep.need = true; ep.w = hi; ep.oh = hh; }
+          }
+          pts.push(ep);
+          continue;
+        }
         if (tunnel) {
           // inside the tube: the flat kerb strip up to the wall (mesh.ts tube(): wall at hw + 1)
           const h = net.heightOnSeg(r.seg, px, pz);
@@ -346,7 +365,7 @@ export function buildShoulders(
       if (pts.length > 1) chain(pts, true);
     }
     // round caps at edge ends (dead ends): wrap the shoulder around the half disc
-    for (const end of tunnel ? [] : [0, 1]) {
+    for (const end of tunnel || deck ? [] : [0, 1]) {
       const nd = net.nodes[end ? e.n1 : e.n0];
       if (nd.clip || (end ? e.b1 : e.b0) || !near(nd.x, nd.z, M)) continue;
       const pr = end ? e.p1 : e.p0;

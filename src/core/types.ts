@@ -110,6 +110,22 @@ export interface VectorChunk {
   water: AreaFeature[];
   waterways: LineFeature[];
   places: PlaceFeature[];
+  /** airport surfaces as polygons (OpenMapTiles `aeroway`): cls = 'runway' | 'taxiway' | 'apron' | 'helipad' | 'aerodrome' | … */
+  aeroways?: AreaFeature[];
+  /** runway / taxiway centrelines where the tile carries them as lines (cls as above, name = the `ref`, e.g. '14/32') */
+  aerowayLines?: LineFeature[];
+  /** airport labels in this tile */
+  aerodromes?: AerodromeFeature[];
+}
+
+export interface AerodromeFeature {
+  name: string;
+  iata: string;
+  icao: string;
+  /** 'international' | 'public' | 'regional' | 'military' | 'private' | 'other' */
+  cls: string;
+  x: number;
+  z: number;
 }
 
 // ───────────────────────────── Ground queries ─────────────────────────────

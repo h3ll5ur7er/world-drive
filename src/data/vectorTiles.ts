@@ -7,6 +7,7 @@ import { PbfReader } from 'pbf';
 import { SOURCES, fillUrl } from '../core/config';
 import { GeoFrame, tileKey } from '../core/geo';
 import type {
+  AerodromeFeature,
   AreaFeature,
   Brunnel,
   BuildingFeature,
@@ -226,6 +227,36 @@ export function decodeVectorTile(
     });
   });
 
+  // ── airports ──
+  const aerowayLines: LineFeature[] = [];
+  each(vt.layers.aeroway, (f, _i, extent) => {
+    if (f.type !== 2) return;
+    for (const line of f.loadGeometry()) {
+      if (line.length < 2) continue;
+      aerowayLines.push({
+        id: aerowayLines.length,
+        cls: String(f.properties['class'] ?? ''),
+        name: String(f.properties['ref'] ?? ''),
+        points: toLine(line, extent, false),
+      });
+    }
+  });
+  const aerodromes: AerodromeFeature[] = [];
+  each(vt.layers.aerodrome_label, (f, _i, extent) => {
+    if (f.type !== 1) return;
+    const pt = f.loadGeometry()[0]?.[0];
+    if (!pt) return;
+    const s = size / extent;
+    aerodromes.push({
+      name: String(f.properties['name:en'] ?? f.properties['name'] ?? ''),
+      iata: String(f.properties['iata'] ?? ''),
+      icao: String(f.properties['icao'] ?? ''),
+      cls: String(f.properties['class'] ?? ''),
+      x: bounds.minX + pt.x * s,
+      z: bounds.minZ + pt.y * s,
+    });
+  });
+
   return {
     z,
     tx,
@@ -238,6 +269,9 @@ export function decodeVectorTile(
     water: areas(vt.layers.water),
     waterways,
     places,
+    aeroways: areas(vt.layers.aeroway),
+    aerowayLines,
+    aerodromes,
   };
 }
 

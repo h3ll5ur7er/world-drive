@@ -38,6 +38,8 @@ const GEAR_ACTIONS: Partial<Record<Action, number>> = {
 
 /** Kind of device that produced `steer` (read by the vehicle to pick the steering path). */
 export type SteerDevice = 'keyboard' | 'stick' | 'wheel';
+/** What the player controls: the car, or the driver on foot (changes the touch layout / stick mapping). */
+export type InputMode = 'drive' | 'foot';
 export interface DriveInputExt extends DriveInput {
   steerDevice: SteerDevice;
 }
@@ -92,6 +94,7 @@ export class InputManager {
 
   // touch
   private touchUi: TouchControls | null = null;
+  private mode: InputMode = 'drive';
   /** device that steered in the last poll */
   get steerDevice(): SteerDevice {
     return this.out.steerDevice;
@@ -161,6 +164,21 @@ export class InputManager {
   /** true if a gamepad/wheel is currently driving the analogue axes */
   get usingGamepad(): boolean {
     return this.padActiveAt > this.kbActiveAt;
+  }
+
+  /**
+   * 'foot' while the driver walks: the left stick (gamepad) and the touch joystick also give forward /
+   * backward (throttle / brake), the touch overlay shows a 2-D joystick, a camera drag zone and the
+   * get-in button instead of the pedals. 'drive' (default) is the normal car layout.
+   */
+  setMode(mode: InputMode): void {
+    if (mode === this.mode) return;
+    this.mode = mode;
+    this.touchUi?.setMode(mode);
+  }
+
+  get inputMode(): InputMode {
+    return this.mode;
   }
 
   setEnabled(on: boolean): void {
@@ -321,6 +339,12 @@ export class InputManager {
       const ly = shapeStick(gp.axes[STANDARD_AXES.rightY] ?? 0, 0.15, 1.2);
       o.lookX = lx;
       o.lookY = ly;
+      if (this.mode === 'foot') {
+        // on foot the left stick is a 2-D move stick: up = forward
+        const sy = shapeStick(gp.axes[STANDARD_AXES.leftY] ?? 0, 0.1, 1.4);
+        if (sy < 0) thr = Math.max(thr, -sy);
+        else if (sy > 0) brk = Math.max(brk, sy);
+      }
       for (const { action, button } of this.padButtonActions) {
         if (action === 'clutch') {
           if (pressed(button)) clutch = 1;
@@ -391,6 +415,7 @@ export class InputManager {
     if (this.touchUi || typeof document === 'undefined') return;
     const host = (this.target as HTMLElement).ownerDocument ? (this.target as HTMLElement) : document.body;
     this.touchUi = new TouchControls(host.parentElement ?? document.body);
+    this.touchUi.setMode(this.mode);
     this.touchUi.setVisible(this.enabled);
   }
 }
@@ -401,23 +426,38 @@ function clamp(x: number, a: number, b: number): number {
   return x < a ? a : x > b ? b : x;
 }
 
+
 /**
- * Minimal on-screen controls for phones/tablets: drag anywhere in the left
- * zone to steer (horizontal offset from where the finger went down), GAS /
- * BRAKE pedals bottom-right, gear +/- and handbrake buttons. Created lazily on
- * the first touch; lives in its own container element.
+ * Minimal on-screen controls for phones/tablets, created lazily on the first touch in their own container.
+ * Drive layout: drag anywhere in the left zone to steer (horizontal offset from where the finger went
+ * down), GAS / BRAKE pedals bottom-right, gear +/−, ignition and handbrake buttons, and the door button
+ * (get out). Foot layout: the left zone is a 2-D thumb joystick (up = walk forward, full deflection =
+ * run), dragging on the right half orbits the camera, and the door button (get in) sits bottom-right.
  */
 class TouchControls {
   private readonly root: HTMLDivElement;
+  private readonly knob: HTMLDivElement;
+  private readonly driveButtons: HTMLDivElement[] = [];
+  private readonly lookZone: HTMLDivElement;
+  private readonly door: HTMLDivElement;
+  private mode: InputMode = 'drive';
   private steer = 0;
+  private move = 0;
   private steerId = -1;
   private steerX0 = 0;
+  private steerY0 = 0;
+  private lookId = -1;
+  private lookX0 = 0;
+  private lookY0 = 0;
+  private lookX = 0;
+  private lookY = 0;
   private gas = 0;
   private brake = 0;
   private hb = 0;
   private up = false;
   private down = false;
   private engine = false;
+  private enterExit = false;
 
   constructor(parent: HTMLElement) {
     const root = (this.root = document.createElement('div'));
@@ -426,26 +466,57 @@ class TouchControls {
       position: 'fixed', left: '0', right: '0', bottom: '0', height: '45%', zIndex: '20',
       pointerEvents: 'none', userSelect: 'none', touchAction: 'none', font: '600 14px system-ui, sans-serif',
     } as CSSStyleDeclaration);
+
+    // right half: camera drag (foot layout only; added first so the buttons stay on top)
+    const look = (this.lookZone = this.el('div', { position: 'absolute', right: '0', bottom: '0', width: '50%', height: '100%', pointerEvents: 'auto', display: 'none' }));
+    look.addEventListener('pointerdown', (e) => {
+      this.lookId = e.pointerId;
+      this.lookX0 = e.clientX - this.lookX * window.innerWidth * 0.3;
+      this.lookY0 = e.clientY - this.lookY * window.innerHeight * 0.3;
+      look.setPointerCapture(e.pointerId);
+    });
+    look.addEventListener('pointermove', (e) => {
+      if (e.pointerId !== this.lookId) return;
+      this.lookX = clamp((e.clientX - this.lookX0) / (window.innerWidth * 0.3), -1, 1);
+      this.lookY = clamp((e.clientY - this.lookY0) / (window.innerHeight * 0.3), -1, 1);
+    });
+    const endLook = (e: PointerEvent) => {
+      if (e.pointerId === this.lookId) this.lookId = -1;
+    };
+    look.addEventListener('pointerup', endLook);
+    look.addEventListener('pointercancel', endLook);
+    root.appendChild(look);
+
     const zone = this.el('div', { position: 'absolute', left: '0', bottom: '0', width: '50%', height: '100%', pointerEvents: 'auto' });
-    const knob = this.el('div', {
+    const knob = (this.knob = this.el('div', {
       position: 'absolute', left: '50%', bottom: '18%', width: '64px', height: '64px', marginLeft: '-32px', borderRadius: '50%',
       background: 'rgba(255,255,255,0.18)', border: '2px solid rgba(255,255,255,0.45)',
-    });
+    }));
     zone.appendChild(knob);
     zone.addEventListener('pointerdown', (e) => {
       this.steerId = e.pointerId;
       this.steerX0 = e.clientX;
+      this.steerY0 = e.clientY;
       zone.setPointerCapture(e.pointerId);
     });
     zone.addEventListener('pointermove', (e) => {
       if (e.pointerId !== this.steerId) return;
-      this.steer = clamp((e.clientX - this.steerX0) / (window.innerWidth * 0.18), -1, 1);
-      knob.style.transform = `translateX(${this.steer * 60}px)`;
+      const r = window.innerWidth * 0.18;
+      let x = (e.clientX - this.steerX0) / r;
+      let y = this.mode === 'foot' ? -(e.clientY - this.steerY0) / Math.min(r, window.innerHeight * 0.2) : 0;
+      const m = Math.hypot(x, y);
+      if (m > 1) {
+        x /= m;
+        y /= m;
+      }
+      this.steer = x;
+      this.move = y;
+      knob.style.transform = `translate(${x * 60}px, ${-y * 60}px)`;
     });
     const endSteer = (e: PointerEvent) => {
       if (e.pointerId !== this.steerId) return;
       this.steerId = -1;
-      this.steer = 0;
+      this.steer = this.move = 0;
       knob.style.transform = '';
     };
     zone.addEventListener('pointerup', endSteer);
@@ -471,13 +542,19 @@ class TouchControls {
       b.addEventListener('pointerup', up);
       b.addEventListener('pointercancel', up);
       root.appendChild(b);
+      return b;
     };
-    btn('GAS', { right: '16px', bottom: '16px', width: '72px', height: '120px' }, (d) => (this.gas = d ? 1 : 0));
-    btn('BRAKE', { right: '104px', bottom: '16px', width: '88px', height: '80px' }, (d) => (this.brake = d ? 1 : 0));
-    btn('HB', { right: '204px', bottom: '16px', width: '56px', height: '56px' }, (d) => (this.hb = d ? 1 : 0));
-    btn('+', { right: '16px', bottom: '150px', width: '56px', height: '48px' }, (d) => d && (this.up = true));
-    btn('−', { right: '80px', bottom: '150px', width: '56px', height: '48px' }, (d) => d && (this.down = true));
-    btn('⏻', { right: '144px', bottom: '150px', width: '48px', height: '48px' }, (d) => d && (this.engine = true));
+    this.driveButtons.push(
+      btn('GAS', { right: '16px', bottom: '16px', width: '72px', height: '120px' }, (d) => (this.gas = d ? 1 : 0)),
+      btn('BRAKE', { right: '104px', bottom: '16px', width: '88px', height: '80px' }, (d) => (this.brake = d ? 1 : 0)),
+      btn('HB', { right: '204px', bottom: '16px', width: '56px', height: '56px' }, (d) => (this.hb = d ? 1 : 0)),
+      btn('+', { right: '16px', bottom: '150px', width: '56px', height: '48px' }, (d) => d && (this.up = true)),
+      btn('−', { right: '80px', bottom: '150px', width: '56px', height: '48px' }, (d) => d && (this.down = true)),
+      btn('⏻', { right: '144px', bottom: '150px', width: '48px', height: '48px' }, (d) => d && (this.engine = true)),
+    );
+    // door: left of the ignition button in the car, bottom-right corner on foot
+    this.door = btn('🚪 EXIT', { right: '200px', bottom: '150px', width: '72px', height: '48px', fontSize: '12px' }, (d) => d && (this.enterExit = true));
+    this.door.className = 'wd-touch-door';
     parent.appendChild(root);
   }
 
@@ -487,9 +564,25 @@ class TouchControls {
     return e;
   }
 
+  setMode(mode: InputMode): void {
+    this.mode = mode;
+    const foot = mode === 'foot';
+    for (const b of this.driveButtons) b.style.display = foot ? 'none' : 'flex';
+    this.lookZone.style.display = foot ? '' : 'none';
+    Object.assign(this.door.style, foot
+      ? { right: '16px', bottom: '16px', width: '96px', height: '64px', fontSize: '14px' }
+      : { right: '200px', bottom: '150px', width: '72px', height: '48px', fontSize: '12px' });
+    this.door.textContent = foot ? '🚕 GET IN' : '🚪 EXIT';
+    this.gas = this.brake = this.hb = 0;
+    this.steer = this.move = 0;
+    this.lookX = this.lookY = 0;
+    this.lookId = -1;
+    this.knob.style.transform = '';
+  }
+
   setVisible(on: boolean): void {
     this.root.style.display = on ? '' : 'none';
-    if (!on) this.gas = this.brake = this.hb = this.steer = 0;
+    if (!on) this.gas = this.brake = this.hb = this.steer = this.move = this.lookX = this.lookY = 0;
   }
 
   apply(o: DriveInputExt): void {
@@ -500,11 +593,29 @@ class TouchControls {
       o.steer = this.steer;
       o.steerAnalog = true;
       o.steerDevice = 'stick';
+      if (this.mode === 'foot') {
+        if (this.move > 0) o.throttle = Math.max(o.throttle, this.move);
+        else o.brake = Math.max(o.brake, -this.move);
+      }
+    }
+    if (this.mode === 'foot') {
+      // camera drag: held while touching, springs back after release
+      if (this.lookId < 0) {
+        this.lookX *= 0.88;
+        this.lookY *= 0.88;
+        if (Math.abs(this.lookX) < 0.01) this.lookX = 0;
+        if (Math.abs(this.lookY) < 0.01) this.lookY = 0;
+      }
+      if (this.lookX !== 0 || this.lookY !== 0) {
+        o.lookX = this.lookX;
+        o.lookY = this.lookY;
+      }
     }
     if (this.up) o.shiftUp = true;
     if (this.down) o.shiftDown = true;
     if (this.engine) o.toggleEngine = true;
-    this.up = this.down = this.engine = false;
+    if (this.enterExit) o.enterExit = true;
+    this.up = this.down = this.engine = this.enterExit = false;
   }
 
   dispose(): void {

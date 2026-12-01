@@ -160,6 +160,48 @@ describe('shoulders + barriers', () => {
     }
   });
 
+  it('dual carriageway merging on a bridge: no barrier on either carriageway or the merge, outer parapets continuous', () => {
+    // flat ground east of cx + 300 (with the valley): two bridge ribbons 6 m apart (overlapping) merge into one
+    const X = cx + 600, vz = valleyZ;
+    const ds: Spec[] = [
+      { cls: 'secondary', pts: [X - 3, vz - 160, X - 3, vz - 45] },
+      { cls: 'secondary', pts: [X + 3, vz - 160, X + 3, vz - 45] },
+      { cls: 'secondary', brunnel: 'bridge', pts: [X - 3, vz - 45, X - 3, vz - 10, X, vz + 25] },
+      { cls: 'secondary', brunnel: 'bridge', pts: [X + 3, vz - 45, X + 3, vz - 10, X, vz + 25] },
+      { cls: 'secondary', brunnel: 'bridge', pts: [X, vz + 25, X, vz + 45] },
+      { cls: 'secondary', pts: [X, vz + 45, X, vz + 160] },
+    ];
+    const r2 = buildRoadChunk(makeChunk(ds), es, { terrainCellSize: cell, quality: 'medium' });
+    const bars = r2.barriers ?? [];
+    const h2 = makeGroundHit();
+    const inAny = (x: number, z: number) => bars.some((p) => inRing(p.ring, x, z));
+    let onDeck = 0, outerOk = 0, outerN = 0;
+    for (let z = vz - 40; z <= vz + 40; z += 0.5) {
+      // sweep across the union of the decks
+      let first = NaN, last = NaN, deck = NaN;
+      for (let x = X - 12; x <= X + 12; x += 0.05) {
+        if (r2.sample(x, z, h2, 2000) && h2.onRoad) {
+          if (first !== first) first = x;
+          last = x; deck = h2.height;
+          onDeck++;
+          // nothing solid on the carriageway (0.3 m kerb tolerance at the outer edges)
+          if (x > first + 0.3) expect(inAny(x, z), `barrier on the deck at ${(x - X).toFixed(2)},${(z - vz).toFixed(1)}`).toBe(false);
+        }
+      }
+      if (first !== first) continue;
+      for (let x = first; x <= last - 0.3; x += 0.05) expect(inAny(x, z), `barrier across the deck at ${(x - X).toFixed(2)},${(z - vz).toFixed(1)}`).toBe(false);
+      // the outer boundary of the combined deck is closed
+      for (const x of [first - 0.15, last + 0.15]) {
+        outerN++;
+        const p = bars.find((pp) => inRing(pp.ring, x, z));
+        if (p && p.y1 > deck + 0.9 && p.y0 < deck) outerOk++;
+      }
+    }
+    expect(onDeck).toBeGreaterThan(1000);
+    expect(outerOk / outerN).toBeGreaterThan(0.97);
+    r2.dispose();
+  });
+
   it('sample() stays fast on and beside the road', () => {
     const t0 = performance.now();
     let n = 0;

@@ -4,6 +4,8 @@
 //   &hint=text &mobile=1 &static=1 (freeze animation) &stalled=1 &lights=1 &hand=1 &q=search-text
 //   state=navigate (pause menu "Navigate to…" view)   &pin=1 (map: pre-select a point)
 //   &limit=50 (speed limit in the display units) &speeding=1 &toasts=1 (instructor toasts burst)
+//   &taxi=off|cruising|pickup|ride|arrived  &mood=0..1  &say=text  &exam=intro|running|result[&fail=1]
+//   &career=1 (profile with visited cities; state=career opens the panel)  &foot=1 (on foot + "F — get in" prompt)
 //   &nav=turn|roundabout|fork|then|arrive|reroute|uturn|merge|exit (fake route + guidance card) &units=mph
 import * as THREE from 'three';
 import { DEFAULT_CAR, DEFAULT_START, SOURCES } from '../src/core/config';
@@ -13,6 +15,7 @@ import { GeoFrame } from '../src/core/geo';
 import type { NavGuidance } from '../src/nav';
 import { routeFromOsrm, type OsrmResponse } from '../src/nav/route';
 import thunLocal from '../src/nav/fixtures/thun-local.json';
+import type { CareerProfile, ExamHudState, ExamResult, TaxiHudState } from '../src/taxi/types';
 
 const P = new URLSearchParams(location.search);
 const state = P.get('state') ?? 'drive';
@@ -204,6 +207,7 @@ switch (state) {
     enterDrive();
     break;
   case 'navigate':
+  case 'career':
     enterDrive();
     break;
   default:
@@ -345,3 +349,99 @@ const frame0 = frame;
 if (P.get('nav')) startFakeNav(P.get('nav')!);
 // give tiles a moment to load before screenshots
 setTimeout(() => ((window as unknown as { __ready: boolean }).__ready = true), state === 'start' || state === 'map' || state === 'location' || state === 'drive' ? 2500 : 600);
+
+
+// ───── taxi career fakes ─────
+const career: CareerProfile = {
+  version: 1,
+  licensed: true,
+  examScore: 82,
+  rating: 4.3,
+  ratedTrips: 17,
+  cash: 412.6,
+  trips: 19,
+  distanceKm: 87.4,
+  visited: [
+    { name: 'Thun, Switzerland', lat: 46.7548, lon: 7.6296, trips: 12 },
+    { name: 'Bern, Switzerland', lat: 46.948, lon: 7.4474, trips: 5 },
+    { name: 'Zürich, Switzerland', lat: 47.3769, lon: 8.5417, trips: 2 },
+  ],
+};
+if (P.get('career') === '1' || state === 'career') ui.setCareer(career);
+if (state === 'career') setTimeout(() => (ui.setPaused(true), document.querySelector<HTMLButtonElement>('.wd-view-main .wd-menu-item[data-item="career"]')?.click()), 50);
+
+const taxiPhase = P.get('taxi') as TaxiHudState['phase'] | null;
+const taxi: TaxiHudState = {
+  phase: taxiPhase ?? 'off',
+  rating: 4.3,
+  rank: 'City driver',
+  rankProgress: 0.62,
+  cash: 412.6,
+  currency: 'CHF',
+  fare: 18.4,
+  tripDistance: 3240,
+  tripTime: 372,
+  passenger: { name: 'Martina Keller', trait: 'hurry', traitLabel: 'In a hurry', mood: num('mood', 0.7), say: P.get('say') ?? 'I have a train at 14:32 — can we make it?' },
+  destination: 'Bahnhof Bern',
+  distanceToGo: 2380,
+  banner: '',
+  receipt: null,
+};
+if (taxiPhase === 'cruising') taxi.banner = 'Passenger waving 120 m ahead — stop next to them';
+if (taxiPhase === 'pickup') {
+  taxi.banner = 'Stop next to Martina — she is waving at the kerb';
+  taxi.distanceToGo = 85;
+  taxi.passenger!.say = '';
+}
+if (taxiPhase === 'arrived')
+  taxi.receipt = { fare: 24.8, tip: 3.5, total: 28.3, stars: 4, ratingDelta: 0.03, comment: 'Quick and smooth — I made my train. Thanks!', distance: 4120, time: 488, destination: 'Bahnhof Bern' };
+const examMode = P.get('exam');
+const exam: ExamHudState = { active: examMode === 'running', task: 'Follow the route to Seestrasse, then turn left', remark: 'Mirror — signal — manoeuvre. Good.', progress: 0.38, faults: 2 };
+if (taxiPhase || examMode === 'running') {
+  // animate the meter / mood a little unless frozen
+  const t0 = performance.now();
+  const tick = () => {
+    if (!frozen && taxi.phase === 'ride') {
+      const t = (performance.now() - t0) / 1000;
+      taxi.fare = 18.4 + t * 0.05;
+      taxi.tripTime = 372 + t;
+      taxi.tripDistance = 3240 + t * 12;
+      taxi.distanceToGo = Math.max(0, 2380 - t * 12);
+    }
+    ui.setExam(exam.active ? exam : null);
+    ui.setTaxi(exam.active ? null : taxi);
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+(window as unknown as { taxi: TaxiHudState; exam: ExamHudState }).taxi = taxi;
+(window as unknown as { exam: ExamHudState }).exam = exam;
+if (examMode === 'intro') setTimeout(() => ui.showExamIntro(() => console.log('exam: start'), () => console.log('exam: skip')), 150);
+if (examMode === 'result') {
+  const fail = P.get('fail') === '1';
+  const res: ExamResult = {
+    score: fail ? 46 : 82,
+    passed: !fail,
+    rating: fail ? 2.1 : 3.9,
+    items: [
+      { label: 'Following the route', score: 18, max: 20, note: '' },
+      { label: 'Speed limits', score: fail ? 6 : 17, max: 20, note: fail ? 'Repeatedly over 50 in town' : 'Slightly fast on Frutigenstrasse' },
+      { label: 'Signs and traffic lights', score: 16, max: 20, note: '' },
+      { label: 'Indicating', score: fail ? 4 : 12, max: 15, note: fail ? 'No signal at 4 turns' : 'Forgot once at a roundabout' },
+      { label: 'Emergency stop', score: 10, max: 10, note: '' },
+      { label: 'Parking', score: fail ? 2 : 9, max: 15, note: fail ? 'Hit the kerb' : '' },
+    ],
+    verdict: fail ? 'Not yet safe enough — you start on a provisional licence. Drive carefully to build your rating.' : 'Calm, safe driving. Welcome to the taxi rank!',
+  };
+  setTimeout(() => ui.showExamResult(res, () => console.log('exam result closed')), 150);
+}
+if (P.get('foot') === '1') {
+  frame.onFoot = true;
+  setTimeout(() => {
+    const tick = () => {
+      ui.setPrompt('F — get in');
+      requestAnimationFrame(tick);
+    };
+    tick();
+  }, 100);
+}

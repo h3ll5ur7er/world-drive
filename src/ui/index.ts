@@ -337,7 +337,7 @@ export class UI implements TaxiUi {
   }
 
   private buildPrompt(): void {
-    this.promptKey = h('kbd', { class: 'wd-prompt-key' });
+    this.promptKey = h('span', { class: 'wd-prompt-key' });
     this.promptLabel = h('span', { class: 'wd-prompt-label' });
     const tap = h('span', { class: 'wd-prompt-tap', text: 'Tap' });
     this.promptEl = h('button', { class: 'wd-prompt', type: 'button', hidden: true, tabindex: -1 }, this.promptKey, tap, this.promptLabel);
