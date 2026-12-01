@@ -63,14 +63,62 @@ function shared(N: number): Shared {
     }
   }
   s = { index: new THREE.BufferAttribute(idx, 1), uv: new THREE.BufferAttribute(uv, 2) };
+  sharedIndices.add(s.index);
   sharedCache.set(N, s);
   return s;
+}
+
+const lodCache = new Map<string, THREE.BufferAttribute>();
+const sharedIndices = new WeakSet<THREE.BufferAttribute>();
+
+/**
+ * Coarser index buffer over the SAME vertex layout as `buildGridGeometry(N, …)`: cells of `stride`×`stride`
+ * grid vertices (same a→d diagonal split) plus skirts using every `stride`-th skirt vertex. Shared per (N, stride).
+ */
+export function lodIndex(N: number, stride: number): THREE.BufferAttribute {
+  if (stride <= 1) return shared(N).index;
+  const key = `${N}/${stride}`;
+  let a = lodCache.get(key);
+  if (a) return a;
+  const V = N + 1, nGrid = V * V, M = N / stride;
+  const idx = new Uint32Array(M * M * 6 + 4 * M * 6);
+  let p = 0;
+  for (let J = 0; J < M; J++)
+    for (let I = 0; I < M; I++) {
+      const a0 = J * stride * V + I * stride, b = a0 + stride, c = a0 + stride * V, d = c + stride;
+      idx[p++] = a0; idx[p++] = d; idx[p++] = b;
+      idx[p++] = a0; idx[p++] = c; idx[p++] = d;
+    }
+  for (let e = 0; e < 4; e++) {
+    const flip = e === 1 || e === 2;
+    for (let K = 0; K < M; K++) {
+      const k0 = K * stride, k1 = k0 + stride;
+      const g = (k: number) => (e === 0 ? k : e === 1 ? N * V + k : e === 2 ? k * V : k * V + N);
+      const g0 = g(k0), g1 = g(k1), s0 = nGrid + e * V + k0, s1 = nGrid + e * V + k1;
+      if (!flip) {
+        idx[p++] = g0; idx[p++] = g1; idx[p++] = s0;
+        idx[p++] = g1; idx[p++] = s1; idx[p++] = s0;
+      } else {
+        idx[p++] = g0; idx[p++] = s0; idx[p++] = g1;
+        idx[p++] = g1; idx[p++] = s0; idx[p++] = s1;
+      }
+    }
+  }
+  a = new THREE.BufferAttribute(idx, 1);
+  sharedIndices.add(a);
+  lodCache.set(key, a);
+  return a;
 }
 
 /**
  * @param hb heights with a one-vertex border: (N+3)², element (i+1)+(j+1)(N+3) is vertex (i,j), i,j ∈ [-1,N+1]
  * @param size edge length (m); vertices are local to the tile centre
  */
+/** The shared full-resolution index buffer for grid size N. */
+export function gridIndex(N: number): THREE.BufferAttribute {
+  return shared(N).index;
+}
+
 export function buildGridGeometry(N: number, size: number, hb: Float32Array | Float64Array, skirt: number): THREE.BufferGeometry {
   const V = N + 1, B = N + 3;
   const nGrid = V * V;
@@ -122,9 +170,9 @@ export function buildGridGeometry(N: number, size: number, hb: Float32Array | Fl
   return geo;
 }
 
-/** Dispose a grid geometry without deleting the shared index / uv GPU buffers. */
+/** Dispose a grid geometry without deleting the shared index / uv GPU buffers (a private index is freed). */
 export function disposeGridGeometry(geo: THREE.BufferGeometry): void {
-  geo.setIndex(null);
+  if (geo.index && sharedIndices.has(geo.index)) geo.setIndex(null);
   geo.deleteAttribute('uv');
   geo.dispose();
 }

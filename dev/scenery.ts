@@ -16,6 +16,7 @@ import { VectorTileSource } from '../src/data/vectorTiles';
 import * as NewScenery from '../src/world/scenery';
 import * as NewEnv from '../src/world/environment';
 import { GridSpec, pointInRing, rasterizePolyline } from '../src/world/scenery/util';
+import { liveLodCount } from '../src/world/scenery/lodState';
 
 const params = new URLSearchParams(location.search);
 const logEl = document.getElementById('log')!;
@@ -393,10 +394,10 @@ async function main() {
   }
   (window as any).__stats = { results, chunks: chunks.map((c) => c.sc.stats), blockedCalls };
   (window as any).__dispose = () => {
+    const before = { ...renderer.info.memory };
     for (const c of chunks) c.sc.dispose();
-    env.dispose();
-    renderer.info.reset();
-    return renderer.info.memory;
+    renderer.render(scene, camera);
+    return { before, after: { ...renderer.info.memory }, liveLod: liveLodCount() };
   };
   (window as any).__ready = true;
 }

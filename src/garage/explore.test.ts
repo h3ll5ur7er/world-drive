@@ -10,7 +10,7 @@ test.skipIf(!process.env.GARAGE_EXPLORE)('explore', async () => {
   for (const car of CARS) {
     if (only && !only.includes(car.id)) continue;
     const up = noUpgrades();
-    const spec = buildSpec(car, up), tun = buildTuning(car, up);
+    const spec = buildSpec(car, up), tun = { ...buildTuning(car, up), ...JSON.parse(process.env.TUNE ?? '{}') };
     const t0 = Date.now();
     const a = measureAccel(R, spec, tun);
     const b = measureBrake(R, spec, tun);

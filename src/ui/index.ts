@@ -19,6 +19,9 @@ import { ROUTING_ATTRIBUTION } from '../nav/osrm';
 import type { CareerProfile, ExamHudState, ExamResult, TaxiHudState, TaxiUi } from '../taxi/types';
 import { ExamStrip, TaxiHud } from './taxiHud';
 import { GARAGE_ICON, GaragePanel } from './garage';
+import type { FlightHudState, FlightUi } from '../flight/types';
+import { FlightHud } from './flightHud';
+import { CruiseView, FlightPlanner, type CruiseState } from './flightPanels';
 import type { GarageUi, GarageView } from '../garage/types';
 import { careerBody, examIntroBody, examResultBody, taxiSign } from './taxiPanels';
 
@@ -67,7 +70,7 @@ function isEditable(t: EventTarget | null): boolean {
   return false;
 }
 
-export class UI implements TaxiUi, GarageUi {
+export class UI implements TaxiUi, GarageUi, FlightUi {
   private root: HTMLElement;
   private cb: UICallbacks;
   private settings: Settings;
@@ -125,6 +128,10 @@ export class UI implements TaxiUi, GarageUi {
   private currency = 'CHF';
   private careerKey = '';
   private garage = new GaragePanel();
+  private flight = new FlightHud();
+  private flightOn = false;
+  private cruise = new CruiseView();
+  private planner: FlightPlanner | null = null;
 
   private startPicker: LocationPicker;
   private pausePicker: LocationPicker | null = null;
@@ -163,6 +170,7 @@ export class UI implements TaxiUi, GarageUi {
     this.navCard = new NavCard(() => this.endNavigation());
     this.hud.el.append(this.navCard.el);
     this.hud.el.append(h('div', { class: 'wd-tx-col' }, this.examStrip.el, this.taxiHud.el));
+    this.hud.el.append(this.flight.el);
     this.buildPrompt();
     this.buildModal();
 
@@ -259,7 +267,7 @@ export class UI implements TaxiUi, GarageUi {
     this.toastsEl = h('div', { class: 'wd-toasts', 'aria-live': 'polite' });
     this.attrEl = h('div', { class: 'wd-attr' });
 
-    root.append(this.hud.el, this.startEl, this.pauseEl, this.bigEl, this.modalEl, this.loadingEl, this.toastsEl, this.attrEl);
+    root.append(this.hud.el, this.cruise.el, this.startEl, this.pauseEl, this.bigEl, this.modalEl, this.loadingEl, this.toastsEl, this.attrEl);
     this.applySettings();
 
     window.addEventListener('keydown', this.onKeyCapture, true);
@@ -322,6 +330,41 @@ export class UI implements TaxiUi, GarageUi {
   /** Garage / shop contents (called every ~2 s and after purchases; diffed by content). */
   setGarage(view: GarageView, actions: { buy(id: string): void; select(id: string): void }): void {
     this.garage.update(view, actions);
+  }
+
+  // ───── flying (contracts in src/flight/types.ts) ─────
+
+  /** Flight instruments (every frame, state mutated in place); null shows the driving cluster again. */
+  setFlight(state: FlightHudState | null): void {
+    this.flight.update(state, this.settings.units);
+    const on = !!state;
+    if (on !== this.flightOn) {
+      this.flightOn = on;
+      this.hud.el.classList.toggle('is-flight', on);
+    }
+  }
+
+  /** Modal flight planner; onPick(iata) or onPick(null) when cancelled. */
+  showFlightPlanner(from: { lat: number; lon: number; iata: string }, onPick: (iata: string | null) => void): void {
+    this.planner?.dispose();
+    let finished = false;
+    const done = (iata: string | null) => {
+      if (finished) return;
+      finished = true;
+      this.closeModal();
+      this.planner?.dispose();
+      this.planner = null;
+      onPick(iata);
+    };
+    const p = new FlightPlanner(from, this.settings.units !== 'mph', done);
+    this.planner = p;
+    this.openModal('Flight plan — where to?', p.el, () => done(null), 'planner');
+    requestAnimationFrame(() => this.planner === p && p.focus());
+  }
+
+  /** Full-screen en-route view while the cruise is fast-forwarded (null hides it). */
+  setCruise(state: CruiseState | null): void {
+    this.cruise.update(state);
   }
 
   /** Contextual on-foot prompt, e.g. 'F — get in' ('' hides it). Called every frame. */

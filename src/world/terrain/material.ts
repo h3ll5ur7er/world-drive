@@ -120,10 +120,19 @@ function patchCommon(shader: THREE.WebGLProgramParametersWithUniforms, u: Terrai
     .replace('#include <normal_fragment_begin>', FLATTEN);
 }
 
+/**
+ * Near-chunk material. Per material (= per chunk) uniform `userData.lodSel` (vec2) selects the conservative
+ * sink of the coarse LOD index buffers: (0,0) full grid, (1,0) stride 2, (0,1) stride 4. The `lodSink`
+ * attribute (normalized uint16 ×65.535 m) holds, per vertex and stride, how far to lower the vertex so the
+ * coarse surface never rises above the full-resolution one (roads / tunnel lids lie just above it).
+ */
 export function makeNearMaterial(u: TerrainUniforms): THREE.MeshStandardMaterial {
   const m = new THREE.MeshStandardMaterial({ roughness: 1, metalness: 0, color: 0xffffff });
+  const lodSel: THREE.IUniform<THREE.Vector2> = { value: new THREE.Vector2(0, 0) };
+  m.userData.lodSel = lodSel;
   m.onBeforeCompile = (shader) => {
     patchCommon(shader, u);
+    shader.uniforms.uLodSel = lodSel;
     shader.uniforms.uDetailOn = u.uDetailOn;
     shader.uniforms.uDetailMap = u.uDetailMap;
     shader.uniforms.uDetailValid = u.uDetailValid;
@@ -133,7 +142,8 @@ export function makeNearMaterial(u: TerrainUniforms): THREE.MeshStandardMaterial
     shader.uniforms.uNoise = u.uNoise;
     shader.uniforms.uGrain = u.uGrain;
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec2 vTerrXZ;')
+      .replace('#include <common>', '#include <common>\nvarying vec2 vTerrXZ;\nattribute vec2 lodSink;\nuniform vec2 uLodSel;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\ntransformed.y -= dot(lodSink, uLodSel) * 65.535;')
       .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\nvTerrXZ = (modelMatrix * vec4(transformed, 1.0)).xz;');
     shader.fragmentShader = shader.fragmentShader
       .replace(
@@ -178,7 +188,7 @@ uniform float uGrain;
 #endif`,
       );
   };
-  m.customProgramCacheKey = () => 'wd-terrain-near-v2';
+  m.customProgramCacheKey = () => 'wd-terrain-near-v3';
   return m;
 }
 

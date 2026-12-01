@@ -80,7 +80,7 @@ export function measureAccel(R: typeof RAPIER, spec: CarSpec, tuning: Partial<Ve
     const v = ss.tel.speed * 3.6;
     if (t100 < 0 && v >= 100) t100 = ss.t - t0;
     if (t200 < 0 && v >= 200) t200 = ss.t - t0;
-    if (ss.t - t0 < 4) for (const w of ss.tel.wheels) launchSlip = Math.max(launchSlip, w.slipRatio);
+    if (ss.t - t0 < 6 && ss.tel.wheels.some((w) => w.slipRatio > 0.3)) launchSlip += 1 / 120;
     if (ss.steps % 12 === 0) minUp = Math.min(minUp, upY(ss));
     // stop once the speed has stopped rising (top speed reached)
     if (ss.steps % 240 === 0) {
@@ -113,7 +113,8 @@ export function measureBrake(R: typeof RAPIER, spec: CarSpec, tuning: Partial<Ve
 
 /** constant analogue (1:1) steer while the speed slowly ramps up: max steady lateral g */
 export function measureCornering(R: typeof RAPIER, spec: CarSpec, tuning: Partial<VehicleTuning>) {
-  const s = newSim(R, spec, tuning);
+  // ESC off: this measures the chassis and tyres, not where the stability control steps in
+  const s = newSim(R, spec, { ...tuning, stabilityControl: false });
   s.input.steerAnalog = true;
   s.input.steerDevice = 'wheel';
   // steer for a ~35 m radius at low speed

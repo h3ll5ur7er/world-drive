@@ -723,10 +723,10 @@ export class AircraftVisual {
     const cabTop = sec.top;
     const cabBot = sec.bottom;
     const hw = sec.hw;
-    this.eye.set(-hw * 0.42, f.y + f.height * 0.2, ws + 1.25);
-    const panelMat = keep(new THREE.MeshStandardMaterial({ color: 0x2b2d30, roughness: 0.8 }));
-    const trimMat = keep(new THREE.MeshStandardMaterial({ color: 0x55585c, roughness: 0.7 }));
-    const screenMat = keep(new THREE.MeshBasicMaterial({ color: 0x0d2a44 }));
+    this.eye.set(-hw * 0.45, cabTop - 0.3, ws + 1.35);
+    const panelMat = keep(new THREE.MeshStandardMaterial({ color: 0x2b2d30, roughness: 0.85 }));
+    const trimMat = keep(new THREE.MeshStandardMaterial({ color: 0x6a6d70, roughness: 0.8 }));
+    const screenMat = keep(new THREE.MeshBasicMaterial({ color: 0x123a5c }));
     const box = (w2: number, h2: number, d2: number, x: number, y: number, z: number, m: THREE.Material, rx = 0) => {
       const b = new THREE.Mesh(keep(new THREE.BoxGeometry(w2, h2, d2)), m);
       b.position.set(x, y, z);
@@ -734,27 +734,37 @@ export class AircraftVisual {
       this.cockpit.add(b);
       return b;
     };
-    const panelY = this.eye.y - 0.32;
-    box(hw * 1.9, 0.42, 0.1, 0, panelY, ws + 0.62, panelMat, -0.15);
-    box(hw * 1.95, 0.05, 0.42, 0, panelY + 0.24, ws + 0.48, panelMat, 0.06); // glare shield
-    box(hw * 0.55, 0.2, 0.01, -hw * 0.42, panelY + 0.02, ws + 0.565, screenMat, -0.15);
-    box(hw * 0.55, 0.2, 0.01, hw * 0.42, panelY + 0.02, ws + 0.565, screenMat, -0.15);
-    box(hw * 0.35, 0.16, 0.01, 0, panelY - 0.02, ws + 0.565, screenMat, -0.15);
-    box(hw * 0.4, 0.25, 0.5, 0, panelY - 0.3, ws + 0.9, panelMat); // pedestal
-    for (const sx of [-1, 1]) {
-      // side walls below the sill, sidewall trim above the floor
-      box(0.04, (this.eye.y - 0.12 - cabBot) * 0.9, 2.2, sx * (hw - 0.06), (this.eye.y - 0.12 + cabBot) / 2, ws + 1.4, trimMat);
-      // yokes
-      const yk = box(0.32, 0.05, 0.05, sx * hw * 0.42, panelY - 0.02, ws + 0.85, glassMat);
-      yk.rotation.z = 0;
-      box(0.04, 0.04, 0.3, sx * hw * 0.42, panelY - 0.04, ws + 0.72, glassMat);
-      // seats
-      box(hw * 0.6, 0.7, 0.12, sx * hw * 0.42, this.eye.y - 0.25, this.eye.z + 0.35, panelMat);
+    const shieldY = this.eye.y - 0.17;
+    const panelZ = ws + 0.5;
+    // glare shield, instrument panel (tilted back a little), screens, pedestal
+    box(hw * 1.92, 0.04, 0.34, 0, shieldY, panelZ - 0.12, panelMat);
+    box(hw * 1.9, 0.36, 0.06, 0, shieldY - 0.2, panelZ, panelMat, 0.12);
+    for (const [x, w2] of [[-hw * 0.45, hw * 0.62], [hw * 0.45, hw * 0.62], [0, hw * 0.3]] as const) {
+      box(w2, 0.17, 0.01, x, shieldY - 0.17, panelZ + 0.036, screenMat, 0.12);
     }
-    box(hw * 1.9, 0.04, 1.4, 0, cabTop - 0.1, ws + 1.6, trimMat); // headliner
-    // windscreen frame posts
-    box(0.05, 0.6, 0.05, 0, panelY + 0.5, ws + 0.4, panelMat, -0.9);
-    for (const sx of [-1, 1]) box(0.05, 0.62, 0.05, sx * hw * 0.82, panelY + 0.5, ws + 0.45, panelMat, -0.7);
+    box(hw * 0.36, 0.22, 0.55, 0, shieldY - 0.48, panelZ + 0.35, panelMat);
+    for (const sx of [-1, 1]) {
+      // side walls up to the sill
+      const sill = this.eye.y - 0.22;
+      box(0.04, sill - cabBot, 2.4, sx * (hw - 0.08), (sill + cabBot) / 2, ws + 1.5, trimMat);
+      // yokes
+      box(0.3, 0.04, 0.04, sx * hw * 0.45, shieldY - 0.3, panelZ + 0.3, glassMat);
+      box(0.035, 0.035, 0.3, sx * hw * 0.45, shieldY - 0.3, panelZ + 0.15, glassMat);
+      // seats
+      box(hw * 0.62, 0.75, 0.12, sx * hw * 0.45, this.eye.y - 0.3, this.eye.z + 0.4, panelMat);
+    }
+    box(hw * 1.9, 0.04, 1.6, 0, cabTop - 0.08, ws + 1.75, trimMat); // headliner
+    // windscreen frame: top bar and posts from the glare shield up to it
+    const topY = cabTop - 0.1;
+    const topZ = ws + 0.72;
+    box(hw * 1.8, 0.07, 0.1, 0, topY, topZ, panelMat);
+    for (const sx of [0, -0.88, 0.88]) {
+      const y0 = shieldY + 0.02;
+      const z0 = panelZ - 0.28;
+      const dy = topY - y0;
+      const dz = topZ - z0;
+      box(sx === 0 ? 0.035 : 0.06, Math.hypot(dy, dz), 0.04, sx * hw, (y0 + topY) / 2, (z0 + topZ) / 2, panelMat, Math.atan2(dz, dy));
+    }
     this.cockpit.visible = false;
     this.group.add(this.cockpit);
 

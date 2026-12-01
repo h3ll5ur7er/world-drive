@@ -513,3 +513,86 @@ if (P.get('garage') === '1') {
     if (tab) document.querySelector<HTMLButtonElement>(`#wd-gar-t-${tab}`)?.click();
   }, 100);
 }
+
+// ───── flight fakes ─────
+import type { FlightHudState } from '../src/flight/types';
+const flightMode = P.get('flight');
+if (flightMode) {
+  const D = Math.PI / 180;
+  const fs: FlightHudState = {
+    tel: {
+      position: new THREE.Vector3(), quaternion: new THREE.Quaternion(), velocity: new THREE.Vector3(),
+      airspeed: 0, groundSpeed: 0, altitude: 560, agl: 0, verticalSpeed: 0, heading: 140 * D, pitch: 0, roll: 0, aoa: 0, g: 1,
+      throttle: 0, flaps: 0, gearDown: true, wheelBrakes: 1, onGround: true, stall: false, engineRunning: true, crashed: false, touchdownRate: 0,
+    },
+    guide: { iata: 'ZRH', name: 'Zürich Airport', distanceKm: 92.4, bearingDeg: 62, runway: '', runwayHeadingDeg: 0, thresholdDistance: 0, lateralDeviation: 0, glideDeviation: 0, message: '' },
+    stallSpeed: 25, rotateSpeed: 31, maxSpeed: 85, phase: flightMode, landingScore: -1,
+  };
+  const t = fs.tel;
+  const g = fs.guide;
+  switch (flightMode) {
+    case 'parked':
+      g.message = 'Full throttle (W), rotate at 110 km/h with S — gear up with G after lift-off';
+      t.throttle = 0;
+      break;
+    case 'takeoff':
+      Object.assign(t, { airspeed: 33, groundSpeed: 33, altitude: 575, agl: 15, verticalSpeed: 4.2, pitch: 9 * D, roll: -3 * D, throttle: 1, flaps: 0.3, wheelBrakes: 0, onGround: false, g: 1.1 });
+      g.message = 'Positive climb — gear up (G)';
+      break;
+    case 'cruise':
+      Object.assign(t, { airspeed: 62, groundSpeed: 66, altitude: 1850, agl: 1320, verticalSpeed: 0.3, pitch: 2 * D, roll: 18 * D, heading: 58 * D, throttle: 0.72, gearDown: false, wheelBrakes: 0, onGround: false });
+      g.message = 'Cruising — press J to fast-forward to the approach';
+      break;
+    case 'approach':
+      Object.assign(t, { airspeed: 36, groundSpeed: 35, altitude: 760, agl: 330, verticalSpeed: -3.4, pitch: -2 * D, roll: -4 * D, heading: 138 * D, throttle: 0.35, flaps: 1, gearDown: true, wheelBrakes: 0, onGround: false, stall: P.get('stall') === '1' });
+      Object.assign(g, { distanceKm: 6.3, bearingDeg: 142, runway: '14', runwayHeadingDeg: 140, thresholdDistance: 6200, lateralDeviation: 42, glideDeviation: 18, message: 'Slightly high and right of the centreline — reduce power, turn left' });
+      fs.phase = 'approach';
+      break;
+    case 'landed':
+      Object.assign(t, { airspeed: 4, groundSpeed: 4, altitude: 432, agl: 0, heading: 140 * D, throttle: 0, flaps: 1, wheelBrakes: 0.8, touchdownRate: 1.4 });
+      Object.assign(g, { distanceKm: 0.4, runway: '14', message: 'Welcome to Zürich — taxi off the runway' });
+      fs.landingScore = 86;
+      break;
+    case 'crashed':
+      Object.assign(t, { airspeed: 0, altitude: 600, agl: 0, crashed: true, engineRunning: false });
+      fs.phase = 'crashed';
+      break;
+  }
+  const t0 = performance.now();
+  const base = { roll: t.roll, pitch: t.pitch, as: t.airspeed, alt: t.altitude };
+  const tick = () => {
+    if (!frozen && !t.onGround && !t.crashed) {
+      const s = (performance.now() - t0) / 1000;
+      t.roll = base.roll + Math.sin(s * 0.7) * 6 * D;
+      t.pitch = base.pitch + Math.sin(s * 0.5) * 2 * D;
+      t.airspeed = base.as + Math.sin(s * 0.3) * 3;
+      t.altitude = base.alt + t.verticalSpeed * s;
+    }
+    ui.setFlight(fs);
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+  (window as unknown as { flight: FlightHudState }).flight = fs;
+}
+if (P.get('planner') === '1')
+  setTimeout(() => ui.showFlightPlanner({ lat: 47.4647, lon: 8.5492, iata: 'ZRH' }, (iata) => console.log('planner pick', iata)), 150);
+if (P.get('planner') === 'pick')
+  setTimeout(() => {
+    ui.showFlightPlanner({ lat: 47.4647, lon: 8.5492, iata: 'ZRH' }, (iata) => console.log('planner pick', iata));
+    setTimeout(() => {
+      const inp = document.querySelector<HTMLInputElement>('#wd-fp-q')!;
+      inp.value = 'tokyo';
+      inp.dispatchEvent(new Event('input'));
+      setTimeout(() => document.querySelector<HTMLButtonElement>('.wd-fp-item')?.click(), 300);
+    }, 100);
+  }, 150);
+if (P.has('cruise')) {
+  const c = { fromName: 'Zürich (ZRH)', toName: 'New York JFK', fromLat: 47.4647, fromLon: 8.5492, toLat: 40.6398, toLon: -73.7789, progress: num('cruise', 0.4), etaText: 'Arriving in 3 h 12 min' };
+  const t0 = performance.now();
+  const tick = () => {
+    if (!frozen) c.progress = Math.min(1, num('cruise', 0.4) + (performance.now() - t0) / 60000);
+    ui.setCruise(c);
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}

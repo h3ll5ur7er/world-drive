@@ -712,9 +712,6 @@ fAlb = mix(fAlb, fAccent * (0.6 + 0.5 * fTx.g), fTx.b);
 vec3 fGlassCol = vec3(0.035, 0.045, 0.06) + vec3(0.10, 0.12, 0.14) * fTx.g;
 fAlb = mix(fAlb, fGlassCol, facadeGlass);
 diffuseColor.rgb *= fAlb;
-vec2 fWin = floor(fCell) + vec2(floor(fSeed * 997.0), 0.0);
-float fLit = step(wdHash(fWin), uLitFraction * (fStorey < 0.5 ? 1.4 : 1.0)) * step(-0.5, fStorey) * (1.0 - fNoGround * step(3.5, fStyle) * step(fStyle, 4.5));
-float fLitTint = wdHash(fWin + 31.7);
 `,
       )
       .replace('#include <color_fragment>', '')
@@ -722,10 +719,16 @@ float fLitTint = wdHash(fWin + 31.7);
       .replace(
         '#include <emissivemap_fragment>',
         `#include <emissivemap_fragment>
-totalEmissiveRadiance += mix(vec3(1.0, 0.55, 0.22), vec3(0.95, 0.78, 0.55), fLitTint) * (facadeGlass * fLit * uNight * 0.9);`,
+if (uNight > 0.001 && facadeGlass > 0.01) {
+  // lit windows only at night (uniform branch: free by day)
+  vec2 fWin = floor(fCell) + vec2(floor(fSeed * 997.0), 0.0);
+  float fLit = step(wdHash(fWin), uLitFraction * (fStorey < 0.5 ? 1.4 : 1.0)) * step(-0.5, fStorey) * (1.0 - fNoGround * step(3.5, fStyle) * step(fStyle, 4.5));
+  float fLitTint = wdHash(fWin + 31.7);
+  totalEmissiveRadiance += mix(vec3(1.0, 0.55, 0.22), vec3(0.95, 0.78, 0.55), fLitTint) * (facadeGlass * fLit * uNight * 0.9);
+}`,
       );
   };
-  m.customProgramCacheKey = () => 'wd-building-walls-v1';
+  m.customProgramCacheKey = () => 'wd-building-walls-v2';
   wallMat = m;
   return m;
 }
