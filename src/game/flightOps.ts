@@ -507,6 +507,9 @@ export class FlightOps {
     this.dest = arr.destIata ? findAirport(arr.destIata) : null;
     this.destLayout = this.dest ? airportLayout(this.dest, frame) : null;
     this.rw = null;
+    // nothing is built under the aircraft until it is low (update() switches this back on)
+    this.near = false;
+    world.setNearStreaming(false);
     let x: number;
     let y: number;
     let z: number;

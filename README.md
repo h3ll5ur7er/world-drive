@@ -26,8 +26,8 @@ around you on the fly. The default start is Thun, Switzerland.
 5. **Flying** — your aircraft waits at the nearest airport (a rental at
    first). Walk up to it, board, take off, file a flight plan (`G`) and
    fast-forward the cruise (`J`) to any of ~2 700 airports worldwide; the
-   autopilot flies the approach until short final, the landing is yours and
-   is scored. Near an airport some fares are charter passengers: drive them
+   autopilot flies the approach and lands unless you take the stick; every
+   landing is scored. Near an airport some fares are charter passengers: drive them
    to the aircraft, fly them to their city and drive them the last stretch.
 6. **Garage** — money buys upgrades (engine, tyres, brakes, comfort, taxi
    equipment), faster and more comfortable cars, and aircraft (piston twin,
@@ -121,7 +121,8 @@ straight from disk. CI builds both, publishes the site to GitHub Pages and
 attaches the standalone file as a build artifact.
 
 URL parameters: `?autostart` skips the start menu, `?q=low|medium|high`
-overrides the graphics quality for one page load.
+overrides the graphics quality for one page load, `?stats` shows a frame-time
+and triangle overlay.
 
 ## How it works
 
