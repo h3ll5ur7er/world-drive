@@ -16,6 +16,9 @@ import { NavCard } from './navCard';
 import { FLAG_ICON, NAV_ICON, ROUTE_ICON } from './navIcons';
 import type { NavGuidance, NavPlace } from '../nav';
 import { ROUTING_ATTRIBUTION } from '../nav/osrm';
+import type { CareerProfile, ExamHudState, ExamResult, TaxiHudState, TaxiUi } from '../taxi/types';
+import { ExamStrip, TaxiHud } from './taxiHud';
+import { careerBody, examIntroBody, examResultBody, taxiSign } from './taxiPanels';
 
 export { loadSettings, saveSettings };
 
@@ -33,6 +36,8 @@ export interface UICallbacks {
   onResetCar(): void;
   /** "Navigate here" from the map / location picker; null = cancel navigation */
   onNavigate?(place: Place | null): void;
+  /** touch devices: the contextual prompt ("F — get in") was tapped; should do what the key does */
+  onPromptAction?(): void;
 }
 
 export interface HudFrame {
@@ -51,7 +56,7 @@ export interface HudFrame {
   speeding?: boolean;
 }
 
-type PauseView = 'main' | 'settings' | 'controls' | 'location' | 'navigate';
+type PauseView = 'main' | 'settings' | 'controls' | 'location' | 'navigate' | 'career';
 
 function isEditable(t: EventTarget | null): boolean {
   if (!(t instanceof HTMLElement)) return false;
@@ -60,7 +65,7 @@ function isEditable(t: EventTarget | null): boolean {
   return false;
 }
 
-export class UI {
+export class UI implements TaxiUi {
   private root: HTMLElement;
   private cb: UICallbacks;
   private settings: Settings;
@@ -100,6 +105,23 @@ export class UI {
   private navDest: { mx: number; my: number; place: NavPlace } | null = null;
   private navFrom = 0;
 
+  // taxi career
+  private taxiHud = new TaxiHud();
+  private examStrip = new ExamStrip();
+  private txOn = false;
+  private promptEl!: HTMLElement;
+  private promptKey!: HTMLElement;
+  private promptLabel!: HTMLElement;
+  private promptText = '';
+  private modalEl!: HTMLElement;
+  private modalSheet!: HTMLElement;
+  private modalTitle!: HTMLElement;
+  private modalBody!: HTMLElement;
+  private modalOpen = false;
+  private modalEsc: (() => void) | null = null;
+  private career: CareerProfile | null = null;
+  private currency = 'CHF';
+
   private startPicker: LocationPicker;
   private pausePicker: LocationPicker | null = null;
   private settingsPanels: SettingsPanel[] = [];
@@ -136,6 +158,9 @@ export class UI {
     this.hud.el.hidden = true;
     this.navCard = new NavCard(() => this.endNavigation());
     this.hud.el.append(this.navCard.el);
+    this.hud.el.append(h('div', { class: 'wd-tx-col' }, this.examStrip.el, this.taxiHud.el));
+    this.buildPrompt();
+    this.buildModal();
 
     this.startPicker = new LocationPicker({ initial: { lat: 46.7548, lon: 7.6296, name: 'Thun, Switzerland' }, idPrefix: 'wd-sp', onSubmit: () => this.drive() });
     this.startEl = this.buildStart();
@@ -170,9 +195,13 @@ export class UI {
       controls: h('div', { class: 'wd-view' }, controlsPanel([
         { label: 'Big map', key: 'M', group: 'View & game' },
         { label: 'Navigate to…', key: 'G', group: 'View & game' },
+        { label: 'Taxi: pick up a fare — stop right next to a waving passenger', key: 'Stop', group: 'Driving' },
+        { label: 'Taxi: drop off — stop at the destination, the meter stops by itself', key: 'Stop', group: 'Driving' },
+        { label: 'Taxi: smooth, legal driving keeps passengers happy (and tipping)', key: '★', group: 'Driving' },
       ])),
       location: h('div', { class: 'wd-view wd-view-loc' }),
       navigate: h('div', { class: 'wd-view wd-view-loc wd-view-nav' }),
+      career: h('div', { class: 'wd-view-wrap' }),
     };
     this.pauseSheet = h(
       'div',
@@ -225,7 +254,7 @@ export class UI {
     this.toastsEl = h('div', { class: 'wd-toasts', 'aria-live': 'polite' });
     this.attrEl = h('div', { class: 'wd-attr' });
 
-    root.append(this.hud.el, this.startEl, this.pauseEl, this.bigEl, this.loadingEl, this.toastsEl, this.attrEl);
+    root.append(this.hud.el, this.startEl, this.pauseEl, this.bigEl, this.modalEl, this.loadingEl, this.toastsEl, this.attrEl);
     this.applySettings();
 
     window.addEventListener('keydown', this.onKeyCapture, true);
@@ -236,7 +265,139 @@ export class UI {
   // ───────────────────────── public API ─────────────────────────
 
   get paused(): boolean {
-    return this.menuOpen || this.mapOpen;
+    return this.menuOpen || this.mapOpen || this.modalOpen;
+  }
+
+  // ───── taxi career (contracts in src/taxi/types.ts) ─────
+
+  /** Taxi HUD; called every frame with an object mutated in place (null hides it). */
+  setTaxi(state: TaxiHudState | null): void {
+    if (state) this.currency = state.currency;
+    this.taxiHud.update(state, performance.now());
+    this.syncTxClass(!!state && state.phase !== 'off');
+  }
+
+  /** Examiner strip while the driving test runs (null hides it). */
+  setExam(state: ExamHudState | null): void {
+    this.examStrip.update(state, performance.now());
+    if (state && state.active) this.syncTxClass(true);
+  }
+
+  /** Modal before the first drive: explain the test; "Start the test" / "Skip". */
+  showExamIntro(onStart: () => void, onSkip: () => void): void {
+    const close = (fn: () => void) => () => {
+      this.closeModal();
+      fn();
+    };
+    this.openModal('Your taxi licence: driving test', examIntroBody(close(onStart), close(onSkip)), null, 'intro');
+  }
+
+  /** Result sheet of the driving test; "Start working" → onClose. */
+  showExamResult(result: ExamResult, onClose: () => void): void {
+    const done = () => {
+      this.closeModal();
+      onClose();
+    };
+    this.openModal(result.passed ? 'Driving test passed' : 'Driving test result', examResultBody(result, done), done, 'result');
+  }
+
+  /** Career data: pause-menu panel, fast-travel list, start-screen chips. */
+  setCareer(profile: CareerProfile): void {
+    this.career = profile;
+    this.startPicker.setVisited(profile.visited);
+    this.pausePicker?.setVisited(profile.visited);
+    this.careerItem.hidden = false;
+    if (this.menuOpen && this.pauseView === 'career') this.renderCareer();
+  }
+
+  /** Contextual on-foot prompt, e.g. 'F — get in' ('' hides it). Called every frame. */
+  setPrompt(text: string): void {
+    if (text === this.promptText) return;
+    this.promptText = text;
+    if (!text) {
+      this.promptEl.hidden = true;
+      return;
+    }
+    // "F — get in" → key cap + label
+    const m = /^\s*([A-Za-z0-9]{1,6})\s*[—–:-]\s*(.+)$/.exec(text) ?? /^Press\s+([A-Za-z0-9]{1,6})\s+to\s+(.+)$/i.exec(text);
+    const key = m ? m[1].toUpperCase() : '';
+    const label = m ? m[2] : text;
+    this.promptKey.textContent = key;
+    this.promptKey.hidden = !key;
+    this.promptLabel.textContent = label.charAt(0).toUpperCase() + label.slice(1);
+    this.promptEl.hidden = false;
+  }
+
+  private syncTxClass(on: boolean): void {
+    const v = on || this.examStrip.el.hidden === false;
+    if (v === this.txOn) return;
+    this.txOn = v;
+    this.hud.el.classList.toggle('is-taxi', v);
+    this.root.classList.toggle('wd-taxi-on', v);
+  }
+
+  private buildPrompt(): void {
+    this.promptKey = h('kbd', { class: 'wd-prompt-key' });
+    this.promptLabel = h('span', { class: 'wd-prompt-label' });
+    const tap = h('span', { class: 'wd-prompt-tap', text: 'Tap' });
+    this.promptEl = h('button', { class: 'wd-prompt', type: 'button', hidden: true, tabindex: -1 }, this.promptKey, tap, this.promptLabel);
+    this.promptEl.addEventListener('click', () => this.cb.onPromptAction?.());
+    this.hud.el.append(this.promptEl);
+  }
+
+  private buildModal(): void {
+    this.modalTitle = h('h2', { class: 'wd-sheet-title', id: 'wd-modal-title' });
+    this.modalBody = h('div', { class: 'wd-sheet-body' });
+    this.modalSheet = h(
+      'div',
+      { class: 'wd-sheet wd-modal-sheet', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'wd-modal-title' },
+      h('header', { class: 'wd-sheet-head' }, h('span', { class: 'wd-head-ico' }, taxiSign('wd-taxisign-xs')), this.modalTitle),
+      this.modalBody,
+    );
+    this.modalEl = h('div', { class: 'wd-layer wd-pause wd-modal' }, this.modalSheet);
+    this.modalEl.hidden = true;
+  }
+
+  private openModal(title: string, body: HTMLElement, onEsc: (() => void) | null, kind: string): void {
+    if (this.mapOpen) this.closeBig(false);
+    if (this.menuOpen) {
+      this.menuOpen = false;
+      this.pauseEl.hidden = true;
+    }
+    this.restoreFocus = document.activeElement instanceof HTMLElement && !this.root.contains(document.activeElement) ? document.activeElement : null;
+    this.modalTitle.textContent = title;
+    this.modalBody.replaceChildren(body);
+    this.modalSheet.dataset.kind = kind;
+    this.modalEsc = onEsc;
+    this.modalOpen = true;
+    this.modalEl.hidden = false;
+    this.emitPause();
+    requestAnimationFrame(() => {
+      if (!this.modalOpen) return;
+      const f = focusables(this.modalSheet);
+      (f.find((x) => x.classList.contains('wd-btn-primary')) ?? f[0])?.focus();
+    });
+  }
+
+  private closeModal(): void {
+    if (!this.modalOpen) return;
+    this.modalOpen = false;
+    this.modalEsc = null;
+    this.modalEl.hidden = true;
+    this.modalBody.replaceChildren();
+    this.blurInside();
+    this.emitPause();
+  }
+
+  private careerItem!: HTMLButtonElement;
+
+  private renderCareer(): void {
+    this.pauseViews.career.replaceChildren(
+      careerBody(this.career, this.currency, (v) => {
+        this.setPaused(false);
+        this.cb.onTeleport({ lat: v.lat, lon: v.lon, name: v.name });
+      }),
+    );
   }
 
   showStartMenu(initial: Place): void {
@@ -287,7 +448,7 @@ export class UI {
 
   setPaused(paused: boolean): void {
     if (paused === this.menuOpen) return;
-    if (paused && this.startOn) return;
+    if (paused && (this.startOn || this.modalOpen)) return;
     if (paused && this.mapOpen) this.closeBig(false);
     this.menuOpen = paused;
     if (paused) {
@@ -306,7 +467,7 @@ export class UI {
     // the same Esc keypress was already handled by our own key listener
     if (now - this.lastEsc < 80) return;
     this.lastToggle = now;
-    if (this.startOn) return;
+    if (this.startOn || this.modalOpen) return;
     if (this.mapOpen) {
       this.toggleBigMap(false);
       return;
@@ -325,7 +486,7 @@ export class UI {
     const want = open ?? !this.mapOpen;
     if (want === this.mapOpen) return;
     if (want) {
-      if (!this.hudOn || this.startOn || this.loadingOn) return;
+      if (!this.hudOn || this.startOn || this.loadingOn || this.modalOpen) return;
       if (this.menuOpen) {
         this.menuOpen = false;
         this.pauseEl.hidden = true;
@@ -463,7 +624,7 @@ export class UI {
 
   /** Open the pause menu on the "Navigate to…" search (also the G key). */
   openNavigate(): void {
-    if (!this.hudOn || this.startOn || this.loadingOn) return;
+    if (!this.hudOn || this.startOn || this.loadingOn || this.modalOpen) return;
     if (this.mapOpen) this.closeBig(false);
     if (!this.menuOpen) this.setPaused(true);
     this.setPauseView('navigate');
@@ -518,6 +679,10 @@ export class UI {
 
   private closeOverlaysForStart(): void {
     if (this.mapOpen) this.closeBig(false);
+    if (this.modalOpen) {
+      this.modalOpen = false;
+      this.modalEl.hidden = true;
+    }
     if (this.menuOpen) {
       this.menuOpen = false;
       this.pauseEl.hidden = true;
@@ -663,12 +828,12 @@ export class UI {
         h(
           'header',
           { class: 'wd-brand' },
-          lPlate('wd-lplate-lg'),
+          taxiSign('wd-taxisign-lg'),
           h(
             'div',
             null,
-            h('h1', { id: 'wd-title', class: 'wd-title', html: 'World&nbsp;<span>Drive</span>' }),
-            h('p', { class: 'wd-pitch', text: 'Pick any place on Earth — then drive it for real, with a proper manual gearbox and clutch.' }),
+            h('h1', { id: 'wd-title', class: 'wd-title', html: 'Taxi&nbsp;<span>Worldwide</span>' }),
+            h('p', { class: 'wd-pitch', text: 'Pick any place on Earth, pass the driving test, then earn your stars as a taxi driver — real streets, real traffic, a proper manual gearbox.' }),
           ),
         ),
         h(
@@ -725,6 +890,7 @@ export class UI {
       item('navigate', NAV_ICON, 'Navigate to…', 'Turn-by-turn directions to any address or place (G)', () => this.setPauseView('navigate')),
       this.navEndItem,
       item('location', ICONS.globe, 'Change location', 'Search anywhere on Earth, coordinates or presets', () => this.setPauseView('location')),
+      (this.careerItem = item('career', ICONS.target, 'Career', 'Rating, earnings and fast travel to your cities', () => this.setPauseView('career'))),
       item('map', ICONS.map, 'Map', 'Navigate or teleport by clicking the map (M)', () => this.toggleBigMap(true)),
       item('settings', ICONS.gear, 'Settings', 'Gearbox, imagery, time of day, sound…', () => this.setPauseView('settings')),
       item('controls', ICONS.keyboard, 'Controls', 'Keyboard and gamepad', () => this.setPauseView('controls')),
@@ -789,8 +955,9 @@ export class UI {
       }
     }
     if (v === 'navigate') this.ensureNavPicker();
+    if (v === 'career') this.renderCareer();
     for (const k of Object.keys(this.pauseViews) as PauseView[]) this.pauseViews[k].hidden = k !== v;
-    this.pauseTitle.textContent = { main: 'Paused', settings: 'Settings', controls: 'Controls', location: 'Change location', navigate: 'Navigate to' }[v];
+    this.pauseTitle.textContent = { main: 'Paused', settings: 'Settings', controls: 'Controls', location: 'Change location', navigate: 'Navigate to', career: 'Career' }[v];
     this.pauseBack.hidden = v === 'main';
     this.pauseSheet.classList.toggle('is-wide', v !== 'main');
     this.pauseSheet.dataset.view = v;
@@ -812,6 +979,7 @@ export class UI {
 
   private topLayer(): HTMLElement | null {
     if (this.loadingOn) return null;
+    if (this.modalOpen) return this.modalSheet;
     if (this.mapOpen) return this.bigEl;
     if (this.menuOpen) return this.pauseSheet;
     if (this.startOn) return this.startEl;
@@ -825,7 +993,8 @@ export class UI {
       if (t instanceof HTMLInputElement && t.getAttribute('aria-expanded') === 'true') return;
       if (performance.now() - this.lastToggle < 80) return;
       let used = true;
-      if (this.mapOpen) this.toggleBigMap(false);
+      if (this.modalOpen) this.modalEsc?.(); // the intro has no Esc: a choice is required
+      else if (this.mapOpen) this.toggleBigMap(false);
       else if (this.menuOpen && this.pauseView !== 'main') this.setPauseView('main');
       else if (this.menuOpen) this.setPaused(false);
       else used = false;
@@ -836,6 +1005,7 @@ export class UI {
       }
       return;
     }
+    if (this.modalOpen && (e.code === 'KeyM' || e.code === 'KeyG')) return;
     if (e.code === 'KeyM' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditable(e.target)) {
       if (this.mapOpen || (this.hudOn && !this.startOn && !this.loadingOn)) this.toggleBigMap();
       return;

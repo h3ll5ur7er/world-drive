@@ -13,7 +13,7 @@
  * top of a major road.
  */
 import * as THREE from 'three';
-import type { PrismCollider, Quality } from '../../core/types';
+import { makeGroundHit, type PrismCollider, type Quality } from '../../core/types';
 import { Surface } from '../../core/types';
 import { CONCRETE_COLOR, deckThickness, RAIL_COLOR, RAILING_COLOR } from './classes';
 import { N_LAYERS, roadLayerMaterials, structureMaterial, tunnelLightMaterial, tunnelMaterial } from './material';
@@ -352,12 +352,15 @@ export function buildMeshes(
   function blocked(e: Edge, x: number, z: number, h: number): boolean {
     const c = q.sg.cellOf(x, z);
     if (c < 0) return false;
+    let other = false;
     for (const [key, eid, hh] of q.debugAt(x, z)) {
       if (Math.abs(hh - h) >= 0.6) continue;
-      if (eid !== e.id || key.endsWith(':fill')) return true;
+      if (eid !== e.id || key.endsWith(':fill')) { other = true; break; }
     }
-    return false;
+    // … and that surface is what a wheel actually gets there (sample(), same level)
+    return other && q.sample(x, z, bHit, h - 0.3) && Math.abs(bHit.height - h) < 0.6;
   }
+  const bHit = makeGroundHit();
   /** the band beyond the edge on `side` is free at row r: no other surface at the probe lats (× the mitred lateral) */
   function bandFree(e: Edge, r: Row, side: number, probes: number[]): boolean {
     for (const l of probes) if (blocked(e, r.x + r.lx * l * side, r.z + r.lz * l * side, r.h)) return false;
@@ -389,6 +392,23 @@ export function buildMeshes(
     }
     if (cur) runs.push(cur);
     return runs.filter((r) => r.length >= 2 && Math.hypot(r[r.length - 1].x - r[0].x, r[r.length - 1].z - r[0].z) > 0.05);
+  }
+  /** lowest other road surface above `ylo` + 1 over the footprint of a box (Infinity if none) */
+  function ceilingOver(e: Edge, x: number, z: number, ux: number, uz: number, wl: number, wa: number, ylo: number): number {
+    const ax = -uz, az = ux;
+    let c = Infinity;
+    for (const [l, a] of [[0, 0], [-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]])
+      for (const [, eid, hh] of q.debugAt(x + ux * wl * l + ax * wa * a, z + uz * wl * l + az * wa * a))
+        if (eid !== e.id && hh > ylo + 1 && hh < c) c = hh;
+    return c;
+  }
+  /** tunnel portal / cutting wall: solid box kept below any road that passes over it */
+  function wallBox(e: Edge, mb: MB, x: number, z: number, ux: number, uz: number, wl: number, wa: number, y0: number, y1: number, col: THREE.Color, solid: boolean) {
+    const c = ceilingOver(e, x, z, ux, uz, wl, wa, y0);
+    if (c - 0.05 < y1) y1 = c - 0.05;
+    if (y1 < y0 + 0.3) return;
+    if (solid) solidBox(mb, x, z, ux, uz, wl, wa, y0, y1, col);
+    else box(mb, x, z, ux, uz, wl, wa, y0, y1, col);
   }
   /** solid concrete parapet on one side (visible + prism), only where free */
   function parapet(e: Edge, rows: Row[], side: number, th: number) {
@@ -631,9 +651,9 @@ export function buildMeshes(
       for (const sd of [-1, 1]) {
         const fx = r.x + ux * (W + T + 0.3) * sd, fz = r.z + uz * (W + T + 0.3) * sd;
         if (!blocked(e, fx, fz, r.h) && !blocked(e, r.x + ux * (hw + 0.05) * sd, r.z + uz * (hw + 0.05) * sd, r.h))
-          solidBox(tb, fx, fz, ux, uz, 0.6, 0.8, r.h - 0.2, r.h + CH + T + 0.8, white);
+          wallBox(e, tb, fx, fz, ux, uz, 0.6, 0.8, r.h - 0.2, r.h + CH + T + 0.8, white, true);
       }
-      box(tb, r.x, r.z, ux, uz, 2 * (W + T + 0.6), 0.8, r.h + CH + T, r.h + CH + T + 0.8, white);
+      wallBox(e, tb, r.x, r.z, ux, uz, 2 * (W + T + 0.6), 0.8, r.h + CH + T, r.h + CH + T + 0.8, white, false);
     }
     if (!cov) return;
     // first / last covered sample (lid present): close the cutting there
@@ -656,9 +676,9 @@ export function buildMeshes(
         // a cutting wall never stands on another road beside the tube
         let free = true;
         for (const l of [W + T + 0.3, side, Wc]) if (blocked(e, r.x + ux * l * sd, r.z + uz * l * sd, r.h)) free = false;
-        if (free) solidBox(tb, r.x + ux * side * sd, r.z + uz * side * sd, ux, uz, Wc - W - T, 0.6, r.h - 0.5, top, white);
+        if (free) wallBox(e, tb, r.x + ux * side * sd, r.z + uz * side * sd, ux, uz, Wc - W - T, 0.6, r.h - 0.5, top, white, true);
       }
-      box(tb, r.x, r.z, ux, uz, 2 * (W + T), 0.6, r.h + CH + T, top, white);
+      wallBox(e, tb, r.x, r.z, ux, uz, 2 * (W + T), 0.6, r.h + CH + T, top, white, false);
     }
   }
 

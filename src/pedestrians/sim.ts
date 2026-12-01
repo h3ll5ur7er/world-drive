@@ -33,6 +33,34 @@ export const MODE_CROSS = 3;
 export const MODE_IDLE = 4;
 export const MODE_DODGE = 5;
 export const MODE_STARTLE = 6;
+/** taxi fare: walking to the hailing spot */
+export const MODE_FARE_GO = 7;
+/** taxi fare: standing at the kerb, waving */
+export const MODE_FARE_WAIT = 8;
+/** taxi fare: walking to the taxi's door (then standing there) */
+export const MODE_FARE_WALK = 9;
+/** taxi fare: stepping into the car (shrinks away, then despawns) */
+export const MODE_BOARD = 10;
+
+/** A pedestrian hailing a taxi (wrapped into a FareHandle by index.ts). */
+export class FareRec {
+  /** 0 = waiting, 1 = approaching, 2 = gone */
+  state = 0;
+  /** walking target after approach() */
+  tx = 0;
+  tz = 0;
+  /** hailing spot (feet), the road edge it is on and the heading along the kerb */
+  sx = 0;
+  sz = 0;
+  edge: GraphEdge | null = null;
+  kerbHeading = 0;
+  roadHeading = 0;
+  constructor(
+    readonly id: number,
+    public ped: Ped | null,
+    readonly seed: number,
+  ) {}
+}
 
 const AFTER_LANE = 0;
 const AFTER_KERB = 1;
@@ -165,6 +193,11 @@ export class Ped {
   lodAcc = 0;
   distP = 0;
   fresh = true;
+  /** taxi fare this pedestrian is (null = ordinary) */
+  fare: FareRec | null = null;
+  /** arm wave 0..1 (renderer) and body scale (boarding shrink) */
+  wave = 0;
+  scale = 1;
 
   constructor(slot: number) {
     this.slot = slot;
@@ -280,8 +313,8 @@ export class PedSim {
   }
 
   /** Remove everyone (teleport / density off). */
-  clear(): void {
-    for (const p of this.peds) if (p.active) this.despawn(p);
+  clear(keepFares = false): void {
+    for (const p of this.peds) if (p.active && !(keepFares && p.fare)) this.despawn(p);
     this.candVer = -1;
   }
 
@@ -318,11 +351,11 @@ export class PedSim {
       const dz = p.z - pz;
       const d = Math.sqrt(dx * dx + dz * dz);
       p.distP = d;
-      if (d > P.despawnRadius) {
+      if (d > (p.fare ? 250 : P.despawnRadius)) {
         this.despawn(p);
         continue;
       }
-      const crit = p.mode === MODE_KERB || p.mode === MODE_CROSS || p.mode === MODE_DODGE || p.mode === MODE_STARTLE;
+      const crit = p.mode === MODE_KERB || p.mode === MODE_CROSS || p.mode === MODE_DODGE || p.mode === MODE_STARTLE || p.mode >= MODE_FARE_GO;
       const interval = crit || d < 50 ? 0 : d < 110 ? 0.06 : 0.15;
       p.lodAcc += dt;
       if (p.lodAcc >= interval) {
@@ -382,6 +415,325 @@ export class PedSim {
     }
   }
 
+  // ───────────────────────────── taxi fares ─────────────────────────────
+
+  /** live fares (waiting / approaching) */
+  readonly fares: FareRec[] = [];
+  private nextFare = 1;
+  private fareEdges: GraphEdge[] = [];
+  private fareCum: number[] = [];
+  /** set by the owner: is right/left-hand traffic (kerb side for one-way roads) */
+  leftHandTraffic = false;
+
+  /** Is road `e` a place where a taxi can pull up (rank ≥ 3, not service/track/bridge/tunnel/roundabout/fast)? */
+  static fareRoad(e: GraphEdge): boolean {
+    if (e.kind !== 'road' || !e.alive || e.rank < 3 || e.cls === 'service' || e.cls === 'track') return false;
+    if (e.brunnel !== 'none' || e.roundabout || e.a === e.b) return false;
+    if (e.cls === 'motorway' || e.cls === 'trunk' || (e.rank >= 5 && e.speed >= 20) || e.halfWidth > 8) return false;
+    return e.length >= 26;
+  }
+
+  /**
+   * Up to `count` people hailing a taxi between minDist and maxDist of (x, z).
+   * Keeps waiting fares that are still in range (and releases the others), tops
+   * up by recruiting nearby pedestrians or spawning new ones out of sight.
+   */
+  requestFares(x: number, z: number, minDist: number, maxDist: number, count: number, out: FareRec[]): FareRec[] {
+    out.length = 0;
+    const lo = minDist * 0.6;
+    const hi = maxDist * 1.25;
+    for (let i = this.fares.length - 1; i >= 0; i--) if (this.fares[i].state === 2 || !this.fares[i].ped) this.fares.splice(i, 1);
+    for (let i = 0; i < this.fares.length; i++) {
+      const f = this.fares[i];
+      if (f.state !== 0) continue;
+      const d = Math.hypot(f.sx - x, f.sz - z);
+      if (d >= lo && d <= hi && out.length < count) out.push(f);
+      else this.releaseFare(f);
+    }
+    if (out.length >= count) return out;
+    this.collectFareEdges(x, z, minDist, maxDist);
+    for (let attempt = 0; attempt < 40 && out.length < count; attempt++) {
+      const f = this.tryFare(x, z, minDist, maxDist);
+      if (f) out.push(f);
+    }
+    return out;
+  }
+
+  private collectFareEdges(x: number, z: number, minD: number, maxD: number): void {
+    const E = this.fareEdges;
+    const C = this.fareCum;
+    E.length = 0;
+    C.length = 0;
+    let total = 0;
+    const R2 = (maxD + 10) * (maxD + 10);
+    const r2 = Math.max(0, minD - 60) ** 2;
+    for (const e of this.graph.edges.values()) {
+      if (!PedSim.fareRoad(e)) continue;
+      let inside = false;
+      for (let i = 0; i < e.n; i += 2) {
+        const dx = e.x[i] - x;
+        const dz = e.z[i] - z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 <= R2 && d2 >= r2) {
+          inside = true;
+          break;
+        }
+      }
+      if (!inside) continue;
+      total += e.length - 24;
+      E.push(e);
+      C.push(total);
+    }
+  }
+
+  private tryFare(x: number, z: number, minD: number, maxD: number): FareRec | null {
+    const C = this.fareCum;
+    if (!C.length) return null;
+    const r = this.rng() * C[C.length - 1];
+    let k = 0;
+    while (k < C.length - 1 && C[k] < r) k++;
+    const e = this.fareEdges[k];
+    const g = this.graph;
+    const s = 12 + this.rng() * (e.length - 24);
+    // kerb side: either side of a two-way road; on a one-way road the side of the driving direction's kerb
+    const sigma = e.oneway ? (this.leftHandTraffic ? -1 : 1) : this.rng() < 0.5 ? 1 : -1;
+    const lat = sigma * (e.halfWidth + 0.5);
+    g.pointAt(e, s, lat, EP);
+    const fx = EP.x;
+    const fz = EP.z;
+    const fy = EP.y;
+    const tx = EP.tx;
+    const tz = EP.tz;
+    const d = Math.hypot(fx - x, fz - z);
+    if (d < minD || d > maxD) return null;
+    // clear of junctions (any node with ≥ 3 streets within 12 m) and of other fares
+    this.near.length = 0;
+    g.edgesNear(fx, fz, 14, this.near);
+    for (let i = 0; i < this.near.length; i++) {
+      const f = this.near[i];
+      for (const nid of [f.a, f.b]) {
+        const nd = g.nodes.get(nid);
+        if (nd && nd.edges.length >= 3 && Math.hypot(nd.x - fx, nd.z - fz) < 12) {
+          this.near.length = 0;
+          return null;
+        }
+      }
+      // another carriageway right here (dual carriageway, slip road): not a clean kerb
+      if (f !== e && f.kind === 'road') {
+        const h = g.nearestEdge(fx, fz, 6, 'road');
+        if (h && h.edge !== e && h.dist < h.edge.halfWidth + 0.3) {
+          this.near.length = 0;
+          return null;
+        }
+      }
+    }
+    this.near.length = 0;
+    for (const f of this.fares) if (f.state < 2 && Math.hypot(f.sx - fx, f.sz - fz) < 20) return null;
+
+    const rec = new FareRec(this.nextFare++, null, 0);
+    rec.sx = fx;
+    rec.sz = fz;
+    rec.edge = e;
+    rec.kerbHeading = Math.atan2(tx, -tz);
+    // facing the road: towards the centreline (−sigma side normal)
+    const nx = tz * sigma; // right normal of (tx,tz) is (-tz, tx); facing the centre = -sigma·right
+    const nz = -tx * sigma;
+    rec.roadHeading = Math.atan2(nx, -nz);
+
+    // recruit an ordinary pedestrian on this side of this street nearby
+    let best: Ped | null = null;
+    let bestD = 35;
+    for (const p of this.peds) {
+      if (!p.active || p.fare || p.registered || (p.mode !== MODE_LANE && p.mode !== MODE_IDLE)) continue;
+      const dp = Math.hypot(p.x - fx, p.z - fz);
+      if (dp >= bestD) continue;
+      const h = g.nearestEdge(p.x, p.z, 15, 'road');
+      if (!h || h.edge !== e || Math.sign(h.lateral) !== sigma) continue;
+      best = p;
+      bestD = dp;
+    }
+    let p = best;
+    if (!p) {
+      if (!this.hooks.hidden(fx, fy, fz)) return null;
+      p = this.freePed() ?? this.stealPed();
+      if (!p) return null;
+      this.initLook(p);
+      const sp = this.params.standProb;
+      this.params.standProb = 0;
+      this.activate(p, e, s, 1, sigma);
+      this.params.standProb = sp;
+      p.x = fx;
+      p.z = fz;
+      p.yaw = p.heading = rec.roadHeading;
+      p.speed = 0;
+      p.walk = 0;
+    }
+    rec.ped = p;
+    (rec as { seed: number }).seed = p.seed;
+    p.fare = rec;
+    p.edge = e;
+    p.ey = fy;
+    p.mode = MODE_FARE_GO;
+    p.stepLen = p.stepIdx = 0;
+    p.cEdge = null;
+    p.recovering = false;
+    this.fares.push(rec);
+    return rec;
+  }
+
+  /** A hidden ordinary pedestrian to reuse when the pool is full. */
+  private stealPed(): Ped | null {
+    let best: Ped | null = null;
+    for (const p of this.peds) {
+      if (!p.active || p.fare || p.registered) continue;
+      if (!this.hooks.hidden(p.x, p.y, p.z) && p.distP < 120) continue;
+      if (!best || p.distP > best.distP) best = p;
+    }
+    if (best) this.despawn(best);
+    return best;
+  }
+
+  /** Fare walks briskly to (x, z) (the taxi's door). */
+  approachFare(f: FareRec, x: number, z: number): void {
+    const p = f.ped;
+    if (f.state === 2 || !p) return;
+    f.state = 1;
+    f.tx = x;
+    f.tz = z;
+    if (p.mode !== MODE_DODGE && p.mode !== MODE_STARTLE) p.mode = MODE_FARE_WALK;
+  }
+
+  fareArrived(f: FareRec): boolean {
+    const p = f.ped;
+    return f.state === 1 && !!p && Math.hypot(p.x - f.tx, p.z - f.tz) <= 1;
+  }
+
+  /** Gets into the car: shrinks away over ~0.5 s, then is removed. */
+  boardFare(f: FareRec): void {
+    const p = f.ped;
+    f.state = 2;
+    f.ped = null;
+    if (!p) return;
+    p.fare = null;
+    p.mode = MODE_BOARD;
+    p.timer = 0.5;
+    p.speed = 0;
+    p.wave = 0;
+  }
+
+  /** No longer a fare: carries on as an ordinary pedestrian from where they stand. */
+  releaseFare(f: FareRec): void {
+    const p = f.ped;
+    f.state = 2;
+    f.ped = null;
+    if (!p) return;
+    p.fare = null;
+    p.wave = 0;
+    if (!this.toNearestLane(p)) this.despawn(p);
+  }
+
+  /** A passenger steps out of the taxi at (x, z) and walks off. */
+  alight(x: number, z: number, heading: number, seed: number): Ped | null {
+    const p = this.freePed() ?? this.stealPed();
+    if (!p) return null;
+    this.initLook(p);
+    p.seed = seed >>> 0;
+    p.active = true;
+    p.fresh = true;
+    p.recovering = false;
+    p.cEdge = null;
+    p.stepLen = p.stepIdx = 0;
+    p.x = x;
+    p.z = z;
+    p.ey = this.ground.heightAt(x, z);
+    p.yaw = p.heading = heading;
+    p.speed = 0;
+    p.walk = 0;
+    p.phase = 0;
+    p.lodAcc = 0;
+    p.followSpeed = 99;
+    p.scale = 1;
+    this.count++;
+    if (!this.toNearestLane(p)) {
+      this.despawn(p);
+      return null;
+    }
+    this.step(p, 0);
+    return p;
+  }
+
+  /** Put `p` on the nearest kerb lane / path (walking there first). false if there is none near. */
+  private toNearestLane(p: Ped): boolean {
+    const g = this.graph;
+    let h = g.nearestEdge(p.x, p.z, 30);
+    if (!h) return false;
+    let e = h.edge;
+    let sigma = h.lateral >= 0 ? 1 : -1;
+    if (e.kind === 'road' && (!this.canWalk(e) || !this.sideOk(e, sigma))) {
+      const hp = g.nearestEdge(p.x, p.z, 30, 'path');
+      if (hp) {
+        h = hp;
+        e = hp.edge;
+        sigma = hp.lateral >= 0 ? 1 : -1;
+      }
+    }
+    const dir = this.rng() < 0.5 ? 1 : -1;
+    this.startLane(p, e, Math.max(0, Math.min(e.length, h.s)), dir, sigma, true);
+    return true;
+  }
+
+  private stepFare(p: Ped, dt: number): void {
+    const f = p.fare;
+    if (p.mode === MODE_BOARD) {
+      p.timer -= dt;
+      p.scale = Math.max(0, p.timer / 0.5);
+      if (p.timer <= 0) this.despawn(p);
+      return;
+    }
+    if (!f) {
+      this.toNearestLane(p) || this.despawn(p);
+      return;
+    }
+    if (p.mode === MODE_FARE_GO) {
+      if (this.moveToward(p, f.sx, f.sz, dt)) {
+        p.mode = MODE_FARE_WAIT;
+        p.speed = 0;
+      }
+      p.wave = Math.max(0, p.wave - dt * 3);
+      return;
+    }
+    if (p.mode === MODE_FARE_WALK) {
+      const dx = f.tx - p.x;
+      const dz = f.tz - p.z;
+      if (dx * dx + dz * dz > 0.36) this.moveToward(p, f.tx, f.tz, dt);
+      else p.speed = 0;
+      p.wave = Math.max(0, p.wave - dt * 3);
+      return;
+    }
+    // waiting at the kerb: face the road, look out for the taxi, wave when it comes
+    p.heading = f.roadHeading;
+    p.speed = 0;
+    let waveT = 0;
+    let look = 0;
+    for (const a of this.veh) {
+      if (a.kind !== 'player') continue;
+      const dx = p.x - a.x;
+      const dz = p.z - a.z;
+      const d = Math.sqrt(dx * dx + dz * dz);
+      if (d < 90) {
+        // head towards the car (relative to the body), clamped
+        let rel = Math.atan2(a.x - p.x, -(a.z - p.z)) - p.yaw;
+        rel -= Math.round(rel / TAU) * TAU;
+        look = Math.max(-1.2, Math.min(1.2, rel));
+      }
+      const closing = d > 0.1 ? (a.vx * dx + a.vz * dz) / d : 0;
+      if (d < 60 && (closing > 0.8 || (d < 25 && Math.hypot(a.vx, a.vz) < 3))) waveT = 1;
+    }
+    p.lookTarget = look;
+    p.lookT = 1;
+    p.wave += Math.max(-dt * 3, Math.min(dt * 3, waveT - p.wave));
+  }
+
   // ───────────────────────────── per-pedestrian step ─────────────────────────────
 
   private step(p: Ped, dt: number): void {
@@ -400,6 +752,12 @@ export class PedSim {
         break;
       case MODE_DODGE:
         want = 3.8;
+        break;
+      case MODE_FARE_GO:
+        want = p.walkSpeed;
+        break;
+      case MODE_FARE_WALK:
+        want = Math.max(1.5, p.walkSpeed * 1.15);
         break;
       default:
         want = 0;
@@ -440,6 +798,12 @@ export class PedSim {
       case MODE_STARTLE:
         p.timer -= dt;
         if (p.timer <= 0) this.resume(p);
+        break;
+      case MODE_FARE_GO:
+      case MODE_FARE_WAIT:
+      case MODE_FARE_WALK:
+      case MODE_BOARD:
+        this.stepFare(p, dt);
         break;
     }
 
@@ -673,6 +1037,11 @@ export class PedSim {
   /** After a dodge: carry on sensibly from wherever the pedestrian ended up. */
   private resume(p: Ped): void {
     const prev = p.dPrev;
+    if (p.fare && p.fare.state < 2) {
+      // back to the hailing spot / on towards the taxi
+      p.mode = p.fare.state === 1 ? MODE_FARE_WALK : MODE_FARE_GO;
+      return;
+    }
     p.recovering = true;
     if ((prev === MODE_CROSS || prev === MODE_KERB || (prev === MODE_APPROACH && (p.after === AFTER_KERB || p.after === AFTER_CROSS))) && p.cEdge) {
       const ax = p.c1x - p.c0x;
@@ -1296,7 +1665,7 @@ export class PedSim {
             this.hooks.contact(a);
             this.startle(p, a);
             moved = true;
-          } else if (pass === 0 && p.mode !== MODE_DODGE && inEnvelope(a, LP)) {
+          } else if (pass === 0 && p.mode !== MODE_DODGE && inEnvelope(a, LP, p.fare ? 0.05 : 0.35)) {
             this.startDodge(p, a, LP);
           }
         }
@@ -1519,6 +1888,13 @@ export class PedSim {
 
   private despawn(p: Ped): void {
     if (!p.active) return;
+    if (p.fare) {
+      p.fare.state = 2;
+      p.fare.ped = null;
+      p.fare = null;
+    }
+    p.scale = 1;
+    p.wave = 0;
     p.active = false;
     p.edge = null;
     p.cEdge = null;
@@ -1534,7 +1910,7 @@ export class PedSim {
   private cull(): void {
     let best: Ped | null = null;
     for (const p of this.peds) {
-      if (!p.active || p.registered) continue;
+      if (!p.active || p.registered || p.fare) continue;
       if (!best || p.distP > best.distP) best = p;
     }
     if (best && (this.hooks.hidden(best.x, best.y, best.z) || best.distP > 120)) this.despawn(best);
@@ -1549,6 +1925,9 @@ export class PedSim {
         p.mode === MODE_CROSS ||
         p.mode === MODE_DODGE ||
         p.mode === MODE_STARTLE ||
+        p.mode === MODE_FARE_WAIT ||
+        p.mode === MODE_FARE_GO ||
+        p.mode === MODE_FARE_WALK ||
         p.recovering ||
         (p.mode === MODE_APPROACH && (p.after === AFTER_KERB || p.after === AFTER_CROSS || p.after === AFTER_CROSSEND) && p.cEdge !== null);
       if (want && !p.registered) {
@@ -1563,7 +1942,12 @@ export class PedSim {
         a.x = p.x;
         a.y = p.y;
         a.z = p.z;
-        if (p.mode === MODE_KERB || (p.mode === MODE_APPROACH && p.after === AFTER_KERB)) {
+        if (p.mode === MODE_FARE_WAIT && p.fare) {
+          // hailing, not crossing: still, facing along the kerb
+          a.heading = p.fare.kerbHeading;
+          a.vx = 0;
+          a.vz = 0;
+        } else if (p.mode === MODE_KERB || (p.mode === MODE_APPROACH && p.after === AFTER_KERB)) {
           // waiting to cross: face across the road, not moving yet
           a.heading = Math.atan2(p.c1x - p.c0x, -(p.c1z - p.c0z));
           a.vx = 0;

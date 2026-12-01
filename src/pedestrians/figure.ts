@@ -370,6 +370,8 @@ export interface PoseInput {
   /** seconds (for idle sway) */
   t: number;
   seed: number;
+  /** right arm raised and waving (taxi hail), 0..1 */
+  wave?: number;
 }
 
 const PARTS = ['head', 'torso', 'upperArm', 'forearm', 'thigh', 'shin'] as const;
@@ -630,15 +632,18 @@ export class FigureRenderer {
     for (let side = 0; side < 2; side++) {
       const sgn = side === 0 ? -1 : 1; // left = -X
       const leg = side === 0 ? LEG_L : LEG_R;
-      const swing = -0.75 * leg.thigh;
+      const wv = side === 1 ? (q.wave ?? 0) : 0;
+      const swing = -0.75 * leg.thigh * (1 - wv);
       const idleSwing = 0.03 * Math.sin(q.t * 0.8 + side * 2 + (q.seed % 13)) * idle;
       M_A.copy(M_CHEST);
       mulTrans(M_A, sgn * SHOULDER_X * sx, SHOULDER_Y * sy, 0);
-      mulRotZ(M_A, sgn * (0.07 + 0.04 * q.w));
-      mulRotX(M_A, swing + idleSwing);
+      // hailing: upper arm raised up and out
+      mulRotZ(M_A, sgn * (0.07 + 0.04 * q.w + wv * 2.45));
+      mulRotX(M_A, swing + idleSwing + wv * 0.25);
       writeScaled(M_A, sx, sy, sx, P.upperArm.arr, (slot * 2 + side) * 16);
       mulTrans(M_A, 0, -UPPER_ARM * sy, 0);
-      mulRotX(M_A, 0.18 + 0.45 * Math.max(0, swing) + 0.25 * walk * (v > 2 ? 1 : v / 2));
+      if (wv > 0) mulRotZ(M_A, sgn * wv * (0.25 + 0.4 * Math.sin(q.t * 8 + (q.seed % 7))));
+      mulRotX(M_A, (0.18 + 0.45 * Math.max(0, swing) + 0.25 * walk * (v > 2 ? 1 : v / 2)) * (1 - wv) + wv * 0.3);
       writeScaled(M_A, sx, sy, sx, P.forearm.arr, (slot * 2 + side) * 16);
     }
     // legs

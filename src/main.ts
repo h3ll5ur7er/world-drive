@@ -24,6 +24,7 @@ import { DrivingExam } from './exam';
 import { Navigator, type NavUi } from './nav';
 import { Walker } from './onfoot';
 import { Pedestrians } from './pedestrians';
+import { PerfGovernor } from './perf';
 import { RoadSigns, type PlayerRuleState } from './signs';
 import { NO_RULES, type RoadRules } from './sim/rules';
 import { ActorRegistry, makeActor, type Actor } from './sim/actors';
@@ -78,6 +79,7 @@ class Game {
   private settings: Settings;
   private session: Session | null = null;
   private starting = false;
+  private perf: PerfGovernor;
 
   private last = performance.now();
   private acc = 0;
@@ -110,6 +112,9 @@ class Game {
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     app.appendChild(this.renderer.domElement);
     this.camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.3, 200000);
+    this.perf = new PerfGovernor(this.renderer);
+    this.perf.setQuality(this.settings.quality);
+    this.perf.setOverlay(new URLSearchParams(location.search).has('stats'));
 
     this.input = new InputManager(window);
     this.input.setEnabled(false);
@@ -486,6 +491,7 @@ class Game {
         }
         break;
       case 'quality':
+        this.perf.setQuality(next.quality);
         this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, PIXEL_RATIO_CAP[next.quality]));
         this.resize();
         if (s && s.ready && prev.quality !== next.quality) {
@@ -540,6 +546,7 @@ class Game {
       this.renderer.clear();
       return;
     }
+    this.perf.beginFrame();
 
     const input = this.input.poll(dt);
     const paused = this.ui.paused || !s.ready;
@@ -629,6 +636,7 @@ class Game {
 
     if (this.settings.mirrors && !s.onFoot) s.car.renderMirrors(this.renderer, s.scene);
     this.renderer.render(s.scene, this.camera);
+    this.perf.endFrame();
   }
 
   /** World position of the driver's door (left side of the car), 0.9 m out. */

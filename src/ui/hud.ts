@@ -6,6 +6,7 @@ import type { CarSpec, Settings, TransmissionMode } from '../core/types';
 import { h, svg, ICONS, lPlate } from './dom';
 import { Gauge } from './gauge';
 import { Minimap } from './minimap';
+import { WALK_ICON } from './taxiPanels';
 import type { HudFrame } from './index';
 
 const MODE_LABEL: Record<TransmissionMode, string> = {
@@ -92,6 +93,7 @@ export class Hud {
   private headTxt: Text;
 
   private inputsEl: HTMLElement;
+  private foot!: Flag;
   // speed-limit roundel
   private limitEl: HTMLElement;
   private limitNum: Text;
@@ -226,8 +228,15 @@ export class Hud {
       top,
       this.hintRow,
       h('div', { class: 'wd-bl' }, this.minimap.el),
-      h('div', { class: 'wd-br' }, this.inputsEl, cluster),
+      h(
+        'div',
+        { class: 'wd-br' },
+        this.inputsEl,
+        cluster,
+        h('div', { class: 'wd-walk', role: 'status' }, svg(WALK_ICON), h('span', { class: 'wd-walk-t' }, h('b', { text: 'On foot' }), h('span', { text: 'Walk back to the taxi to drive' }))),
+      ),
     );
+    this.foot = new Flag(this.el, 'is-foot');
   }
 
   applySettings(s: Settings): void {
@@ -254,6 +263,12 @@ export class Hud {
 
   update(f: HudFrame, dt: number): void {
     const t = f.tel;
+    const onFoot = !!f.onFoot;
+    this.foot.set(onFoot);
+    if (onFoot) {
+      this.updateCommon(f, dt, t.speed);
+      return;
+    }
     if (t.spec !== this.spec) this.setSpec(t.spec);
 
     // speed
@@ -334,6 +349,10 @@ export class Hud {
       }
     }
 
+    this.updateCommon(f, dt, t.speed);
+  }
+
+  private updateCommon(f: HudFrame, dt: number, speed: number): void {
     // compass
     const hd = ((f.headingDeg % 360) + 360) % 360;
     if (!(Math.abs(hd - this.tapeShown) < 0.1)) {
@@ -357,7 +376,7 @@ export class Hud {
       this.fpsT = 0;
     }
 
-    if (this.minimapOn) this.minimap.update(f.lat, f.lon, hd, t.speed, dt);
+    if (this.minimapOn) this.minimap.update(f.lat, f.lon, hd, speed, dt);
   }
 
   dispose(): void {

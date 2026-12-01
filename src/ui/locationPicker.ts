@@ -77,6 +77,9 @@ export class LocationPicker {
   private timer = 0;
   private opt: PickerOptions;
   private lastSetText = '';
+  private visitedHead: HTMLElement;
+  private visitedChips: HTMLElement;
+  private visitedKey = '';
 
   constructor(opt: PickerOptions) {
     this.opt = opt;
@@ -156,6 +159,8 @@ export class LocationPicker {
       chips.append(b);
     }
 
+    this.visitedHead = h('div', { class: 'wd-chips-head', text: 'Your cities', hidden: true });
+    this.visitedChips = h('div', { class: 'wd-chips wd-chips-visited', role: 'list', 'aria-label': 'Cities you have worked in', hidden: true });
     this.el = h(
       'div',
       { class: 'wd-picker' },
@@ -173,6 +178,8 @@ export class LocationPicker {
         h('div', { class: 'wd-sel-text' }, this.nameEl, h('span', { class: 'wd-sel-row' }, this.coordsEl, copyBtn)),
         locate,
       ),
+      this.visitedHead,
+      this.visitedChips,
       h('div', { class: 'wd-chips-head', text: 'Popular places' }),
       chips,
     );
@@ -188,6 +195,27 @@ export class LocationPicker {
     this.current = { ...p };
     this.map.setView(p.lat, p.lon, zoom);
     this.renderSel();
+  }
+
+  /** Quick chips for cities the driver has worked in (empty = hidden). */
+  setVisited(list: { name: string; lat: number; lon: number; trips: number }[]): void {
+    const key = list.map((v) => `${v.name}|${v.trips}`).join(';');
+    if (key === this.visitedKey) return;
+    this.visitedKey = key;
+    this.visitedChips.replaceChildren();
+    const sorted = [...list].sort((a, b) => b.trips - a.trips).slice(0, 12);
+    for (const v of sorted) {
+      const [title, ...rest] = v.name.split(', ');
+      const b = h(
+        'button',
+        { class: 'wd-chip wd-chip-visited', type: 'button', role: 'listitem', title: v.name },
+        h('span', { class: 'wd-chip-t', text: title }),
+        h('span', { class: 'wd-chip-s', text: `${v.trips} trip${v.trips === 1 ? '' : 's'}${rest.length ? ' · ' + rest.join(', ') : ''}` }),
+      );
+      b.addEventListener('click', () => this.setPlace({ lat: v.lat, lon: v.lon, name: v.name }, 15));
+      this.visitedChips.append(b);
+    }
+    this.visitedHead.hidden = this.visitedChips.hidden = sorted.length === 0;
   }
 
   focusSearch(): void {

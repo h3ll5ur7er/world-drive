@@ -193,8 +193,8 @@ export function clearLateral(a: Actor): number {
  * path (with a small lateral pad) and within the distance it needs to stop,
  * in the direction it is moving.
  */
-export function inEnvelope(a: Actor, p: LocalPos): boolean {
-  if (Math.abs(p.r) > a.halfWidth + PED_R + 0.35) return false;
+export function inEnvelope(a: Actor, p: LocalPos, pad = 0.35): boolean {
+  if (Math.abs(p.r) > a.halfWidth + PED_R + pad) return false;
   const fx = Math.sin(a.heading);
   const fz = -Math.cos(a.heading);
   const vf = a.vx * fx + a.vz * fz;

@@ -234,6 +234,23 @@ function runTown() {
     for (const p of group) if (p) peds.sim.debugCross(p);
   }
 
+  // taxi fare scene: one person hailing at the kerb, the player car approaching in the lane beside them
+  if (sceneKind === 'fare') {
+    for (let i = 0; i < 40; i++) peds.update(tel, 1 / 30, camera);
+    const fares = peds.requestFares(140, 140, 20, 120, 3);
+    const f = fares[0];
+    if (f) {
+      const hit = graph.nearestEdge(f.position.x, f.position.z, 10, 'road')!;
+      const sideSign = hit.lateral >= 0 ? 1 : -1;
+      player.route = null;
+      player.e = hit.edge;
+      player.dir = sideSign; // right-hand traffic: the lane on the fare's side runs this way
+      player.s = Math.max(1, Math.min(hit.edge.length - 1, hit.s - sideSign * num('back', 45)));
+      player.v0 = num('v', 6);
+      (window as unknown as Record<string, unknown>).__fare = f;
+    }
+  }
+
   const dt = 1 / 30;
   const T = num('t', 20);
   let simTime = 0;

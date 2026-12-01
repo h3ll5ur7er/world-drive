@@ -13,7 +13,48 @@ import type { Density, GroundSampler, Quality, VehicleTelemetry } from '../core/
 import type { Actor, ActorRegistry } from '../sim/actors';
 import type { WorldGraph } from '../world/graph';
 import { FigureRenderer, type PoseInput } from './figure';
-import { PedSim } from './sim';
+import { PedSim, type FareRec } from './sim';
+import type { FareApi, FareHandle } from '../taxi/types';
+
+const FARE_STATES = ['waiting', 'approaching', 'gone'] as const;
+
+/** FareHandle over a simulated fare (position synced every update). */
+class Fare implements FareHandle {
+  readonly position = new THREE.Vector3();
+  constructor(
+    readonly rec: FareRec,
+    private sim: PedSim,
+  ) {
+    this.sync();
+  }
+  get id(): number {
+    return this.rec.id;
+  }
+  get seed(): number {
+    return this.rec.seed;
+  }
+  get state(): 'waiting' | 'approaching' | 'gone' {
+    return FARE_STATES[this.rec.state];
+  }
+  get arrived(): boolean {
+    return this.sim.fareArrived(this.rec);
+  }
+  approach(x: number, z: number): void {
+    this.sim.approachFare(this.rec, x, z);
+  }
+  board(): void {
+    this.sync();
+    this.sim.boardFare(this.rec);
+  }
+  release(): void {
+    this.sync();
+    this.sim.releaseFare(this.rec);
+  }
+  sync(): void {
+    const p = this.rec.ped;
+    if (p) this.position.set(p.x, p.y, p.z);
+  }
+}
 
 export interface PedestrianContext {
   scene: THREE.Scene;
@@ -43,7 +84,7 @@ const TOAST_GAP = 6;
 const SPHERE = new THREE.Sphere();
 const PV = new THREE.Matrix4();
 
-export class Pedestrians {
+export class Pedestrians implements FareApi {
   private ctx: PedestrianContext;
   readonly sim: PedSim;
   private fig: FigureRenderer;
@@ -59,7 +100,9 @@ export class Pedestrians {
   private frame = 0;
   private seeds: Int32Array;
   private shown: Uint8Array;
-  private pin: PoseInput = { x: 0, y: 0, z: 0, yaw: 0, h: 1, w: 1, phase: 0, walk: 0, speed: 0, look: 0, t: 0, seed: 0 };
+  private pin: PoseInput = { x: 0, y: 0, z: 0, yaw: 0, h: 1, w: 1, phase: 0, walk: 0, speed: 0, look: 0, t: 0, seed: 0, wave: 0 };
+  private fareHandles = new Map<number, Fare>();
+  private fareRecs: FareRec[] = [];
   /** CPU ms of the last update (diagnostics) */
   lastMs = 0;
   /** people drawn in the last frame */
@@ -75,6 +118,7 @@ export class Pedestrians {
     });
     this.fig = new FigureRenderer(pool, ctx.quality !== 'low');
     this.sim.rules = ctx.rules ?? null;
+    this.sim.leftHandTraffic = ctx.leftHandTraffic;
     this.seeds = new Int32Array(pool).fill(-1);
     this.shown = new Uint8Array(pool);
     ctx.scene.add(this.fig.group);
@@ -99,7 +143,7 @@ export class Pedestrians {
   setDensity(d: Density): void {
     this.density = d;
     this.applyTarget();
-    if (d === 'off') this.clear();
+    if (d === 'off') this.clear(true); // taxi fares stay
   }
 
   setNight(on: boolean): void {
@@ -111,12 +155,47 @@ export class Pedestrians {
   private applyTarget(): void {
     const n = DENSITY_CAP[this.density] * QUALITY_MUL[this.ctx.quality] * (this.night ? NIGHT_MUL : 1);
     this.sim.params.target = Math.min(this.sim.capacity, Math.round(n));
-    this.fig.group.visible = this.density !== 'off';
+    this.fig.group.visible = this.density !== 'off' || this.sim.count > 0;
+  }
+
+  // ───────────────────────────── taxi fares (FareApi) ─────────────────────────────
+
+  requestFares(x: number, z: number, minDist: number, maxDist: number, count: number): FareHandle[] {
+    const recs = this.sim.requestFares(x, z, minDist, maxDist, count, this.fareRecs);
+    const out: FareHandle[] = [];
+    for (const r of recs) {
+      let h = this.fareHandles.get(r.id);
+      if (!h) {
+        h = new Fare(r, this.sim);
+        this.fareHandles.set(r.id, h);
+      }
+      h.sync();
+      out.push(h);
+    }
+    this.fig.group.visible = this.density !== 'off' || this.sim.count > 0;
+    return out;
+  }
+
+  alight(x: number, z: number, heading: number, seed: number): void {
+    this.sim.alight(x, z, heading, seed);
+    this.fig.group.visible = this.density !== 'off' || this.sim.count > 0;
+  }
+
+  private syncFares(): void {
+    for (const [id, h] of this.fareHandles) {
+      if (h.rec.state === 2) this.fareHandles.delete(id);
+      else h.sync();
+    }
   }
 
   /** Per rendered frame while driving (not called while paused). */
   update(tel: VehicleTelemetry, dt: number, camera: THREE.Camera): void {
-    if (this.density === 'off') return;
+    // with pedestrians 'off' only taxi fares / alighting passengers are simulated
+    if (this.density === 'off' && this.sim.count === 0) {
+      if (this.fig.group.visible) this.fig.group.visible = false;
+      this.syncFares();
+      return;
+    }
     const t0 = performance.now();
     this.time += dt;
     this.frame++;
@@ -130,6 +209,7 @@ export class Pedestrians {
     this.haveCam = true;
 
     this.sim.update(tel.position.x, tel.position.z, dt);
+    this.syncFares();
     this.render();
     this.lastMs = performance.now() - t0;
   }
@@ -189,6 +269,8 @@ export class Pedestrians {
       q.look = p.look;
       q.t = this.time;
       q.seed = p.seed;
+      q.wave = p.wave;
+      if (p.scale < 1) q.h = p.h * Math.max(0.02, p.scale);
       fig.pose(i, q);
     }
     this.drawn = drawn;
@@ -220,8 +302,10 @@ export class Pedestrians {
   }
 
   /** Remove everyone (after a teleport). */
-  clear(): void {
-    this.sim.clear();
+  clear(keepFares = false): void {
+    this.sim.clear(keepFares);
+    this.syncFares();
+    if (keepFares) return; // hidden slots are tidied up by the next render
     for (let i = 0; i < this.shown.length; i++) {
       if (this.shown[i]) this.fig.hide(i);
       this.shown[i] = 0;
