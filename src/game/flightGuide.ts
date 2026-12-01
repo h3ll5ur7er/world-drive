@@ -71,8 +71,8 @@ export function approachGuide(g: FlightGuide, rw: RunwayApproach, x: number, y: 
   g.runwayHeadingDeg = (rw.heading / RAD + 360) % 360;
   g.thresholdDistance = along > 0 ? along : 0;
   g.lateralDeviation = lateral;
-  // aim 300 m past the threshold; glide path height at this distance
-  g.glideDeviation = along > -300 ? y - (thresholdY + Math.max(0, along + 300) * GLIDE) : 0;
+  // aim 200 m past the threshold; glide path height at this distance
+  g.glideDeviation = along > -200 ? y - (thresholdY + Math.max(0, along + 200) * GLIDE) : 0;
 }
 
 export interface LandingInput {

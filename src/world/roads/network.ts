@@ -238,7 +238,7 @@ export class RoadNet {
     const skip = (globalThis as { __roadsSkip?: string }).__roadsSkip ?? '';
     yield* this.chains();
     yield 'net:chains';
-    if (!skip.includes('comp')) this.companions();
+    if (!skip.includes('comp')) yield* this.companions();
     yield 'net:companions';
     const tc0 = performance.now();
     // ribbons overlapping without a shared node become one surface, then (last, so it always holds)
@@ -775,7 +775,7 @@ export class RoadNet {
     const nodes = this.nodes, edges = this.edges, hf = this.hf;
     const chainEdges = edges.filter((e) => e.chain && !e.hidden);
     if (!chainEdges.length) {
-      this.separate();
+      yield* this.separate();
       return;
     }
     // graph vertices: network node ids, plus virtual ids for border crossings
@@ -811,7 +811,9 @@ export class RoadNet {
       if (h0 - lo > 0.1) portalDrop.set(nid, h0 - lo);
       return lo;
     };
+    let yk814 = 0;
     for (const e of chainEdges) {
+      if (++yk814 % 8 === 0) yield 'net:chains';
       const stops: Stop[] = [{ v: e.n0, s: 0 }];
       if (isAnchorNode(e.n0, e.chain)) anchorH.set(e.n0, portalH(e.n0, e.chain));
       for (let i = 1; i < e.n - 1; i++) {
@@ -848,7 +850,9 @@ export class RoadNet {
       if (!l) adj.set(a, (l = []));
       l.push({ to: b, w });
     };
+    let yk851 = 0;
     for (const e of chainEdges) {
+      if (++yk851 % 16 === 0) yield 'net:chains';
       const st = stopsOf.get(e.id)!;
       for (let k = 0; k + 1 < st.length; k++) {
         link(st[k].v, st[k + 1].v, st[k + 1].s - st[k].s);
@@ -857,7 +861,9 @@ export class RoadNet {
     }
     // Dijkstra from every anchor, not expanding through other anchors
     const dist = new Map<number, Map<number, number>>();
+    let yk860 = 0;
     for (const a of anchorH.keys()) {
+      if (++yk860 % 4 === 0) yield 'net:chains:dist';
       const d = new Map<number, number>([[a, 0]]);
       const open: number[] = [a];
       while (open.length) {
@@ -877,7 +883,9 @@ export class RoadNet {
       }
       dist.set(a, d);
     }
+    let yk880 = 0;
     for (const e of chainEdges) {
+      if (++yk880 % 8 === 0) yield 'net:chains';
       const st = stopsOf.get(e.id)!;
       let k = 0;
       let minRaw = Infinity;
@@ -925,7 +933,7 @@ export class RoadNet {
       for (const [e, o] of m) for (let i = 0; i < e.n; i++) e.h[i] -= o[i];
     }
     this.syncSegHeights();
-    this.separate();
+    yield* this.separate();
   }
 
   /**
@@ -1034,12 +1042,14 @@ export class RoadNet {
    * terrain strip between the two could not meet both edges. Faded out between 2.5 and 5 m gap.
    * Processed in descending priority, so companions of companions are consistent.
    */
-  private companions(): void {
+  private *companions(): Work {
     const edges = this.edges, grid = this.grid;
     const order = edges.filter((e) => !e.chain && !e.hidden && e.n >= 2 && e.style.prio < 5).sort((a, b) => b.style.prio - a.style.prio || cmpEdge(a, b));
     const seen = new Int32Array(this.nSeg);
     let stamp = 0;
+    let yk1042 = 0;
     for (const e of order) {
+      if (++yk1042 % 16 === 0) yield 'net:companions';
       let changed = false;
       const hw = e.style.hw;
       for (let i = 0; i < e.n; i++) {
@@ -1157,11 +1167,13 @@ export class RoadNet {
    * very short car bridge that still cannot clear is made at-grade. Bridges / decks are never
    * lowered; rails are never dipped.
    */
-  private separate(): void {
+  private *separate(): Work {
     const edges = this.edges, grid = this.grid, nodes = this.nodes;
     type X = { e: Edge; f: Edge; se: number; sf: number; he: number; hf: number; sin: number; key: number };
     const xs: X[] = [];
+    let yk1164 = 0;
     for (const e of edges) {
+      if (++yk1164 % 32 === 0) yield 'net:separate';
       if (e.hidden || e.n < 2 || e.chain === 'pier') continue;
       for (let i = 0; i < e.n - 1; i++) {
         const k = e.seg0 + i;
@@ -1206,7 +1218,9 @@ export class RoadNet {
     const tmpP = { x: 0, z: 0, h: 0, i: 0 };
     const plain = xs.filter((c) => !c.e.chain && !c.f.chain);
     plain.sort((a, b) => Math.max(rk(b.e), rk(b.f)) - Math.max(rk(a.e), rk(a.f)) || Math.min(rk(b.e), rk(b.f)) - Math.min(rk(a.e), rk(a.f)) || a.key - b.key);
+    let yk1209 = 0;
     for (const c of plain) {
+      if (++yk1209 % 32 === 0) yield 'net:separate';
       this.pointAt(c.e, c.se, tmpP);
       const he = tmpP.h;
       this.pointAt(c.f, c.sf, tmpP);
@@ -1220,7 +1234,9 @@ export class RoadNet {
       for (const [e, o] of dp) { for (let i = 0; i < e.n; i++) e.h[i] -= o[i]; this.syncEdge(e); }
     }
     // 2) bridges / tunnels (and plain roads stacked ≥ 2 m): clearance
+    let yk1223 = 0;
     for (const c of xs) {
+      if (++yk1223 % 16 === 0) yield 'net:separate';
       if (!c.e.chain && !c.f.chain) {
         this.pointAt(c.e, c.se, tmpP);
         c.he = tmpP.h;
@@ -1459,7 +1475,9 @@ export class RoadNet {
     const tcd = performance.now();
     const ginv = 1 / grid.cell, gst = grid.start, git = grid.items;
     const { sEdge, slen, ss0, sx0, sz0, sx1, sz1, sdx, sdz, sh0, sh1 } = this;
+    let yk1462 = 0;
     for (const e of edges) {
+      if (++yk1462 % 32 === 0) yield 'net:contacts';
       if (e.hidden || e.n < 2) continue;
       const hw = e.style.hw;
       for (let i = 0; i < e.n; i++) {
@@ -1524,7 +1542,9 @@ export class RoadNet {
       for (const l of ls) if (Math.max(l.w[i], l.w[j]) > 0.5 && l.r > r) r = l.r;
       return r;
     };
+    let yk1527 = 0;
     for (const c of list) {
+      if (++yk1527 % 16 === 0) yield 'net:contacts';
       let minor = rk(c.a) !== rk(c.b) ? (rk(c.a) < rk(c.b) ? c.a : c.b) : this.tieLess(c.a, c.sa, c.b, c.sb) ? c.b : c.a;
       let dom = minor === c.a ? c.b : c.a;
       let sm = minor === c.a ? c.sa : c.sb, sd = minor === c.a ? c.sb : c.sa;
@@ -1834,7 +1854,9 @@ export class RoadNet {
     const nodes = this.nodes, edges = this.edges;
     const grid = this.grid;
     const rank = (e: Edge) => e.style.prio * 100 + e.style.hw - e.style.surface * 0.5;
+    let yk1837 = 0;
     for (let nid = 0; nid < nodes.length; nid++) {
+      if (++yk1837 % 32 === 0) yield 'net:junctions';
       const nd = nodes[nid];
       if (nd.clip || nd.ends.length < 1) continue;
       const br: Branch[] = [];
@@ -1936,8 +1958,11 @@ export class RoadNet {
       const mseg = Int32Array.from(segs);
       for (const b of br) if (!master.includes(b) && !edges[b.end >> 1].chain) this.addBlend(b, mseg, mdx, mdz, hwM);
     }
+    yield 'net:junctions';
     this.fitBlends();
+    yield 'net:fitBlends';
     if (!((globalThis as { __roadsSkip?: string }).__roadsSkip ?? '').includes('bake')) this.bakeBlends();
+    yield 'net:bake';
     this.markSinks(grid);
   }
 

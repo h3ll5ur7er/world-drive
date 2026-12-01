@@ -674,7 +674,7 @@ export function* buildMeshesSteps(net: RoadNet, q: RoadQueries, fil: { polys: Fi
   // ───────────── ribbons ─────────────
   let nWork = 0;
   for (const e of edges) {
-    if (++nWork % 8 === 0) yield 'mesh:ribbons';
+    if (++nWork % 2 === 0) yield 'mesh:ribbons';
     if (e.n < 2 || e.hidden) continue;
     let i = 0;
     while (i < e.n) {
@@ -847,6 +847,7 @@ export function* buildMeshesSteps(net: RoadNet, q: RoadQueries, fil: { polys: Fi
     }
     // ── sides
     if (e.chain === 'bridge' || e.chain === 'pier') {
+      yield 'mesh:surface';
       bridgeStructure(e, rows, drop1);
       return;
     }
@@ -869,6 +870,7 @@ export function* buildMeshesSteps(net: RoadNet, q: RoadQueries, fil: { polys: Fi
       }
     }
     if (e.chain === 'tunnel') yield* tube(e, rows);
+    yield 'mesh:sides';
     if (tunnelSegs.length) overTrench(e, rows);
     if (s.kind === 'rail') rails(rows);
   }
@@ -942,6 +944,7 @@ export function* buildMeshesSteps(net: RoadNet, q: RoadQueries, fil: { polys: Fi
     }
     // portal frames at real tunnel ends inside the core, and walls where the lid starts
     yield* q.latticeSteps(); // chunks with tunnels need the lid now (portal walls)
+    yield 'mesh:tube';
     const cov = q.covered.get(e.id);
     for (const end of [0, 1]) {
       const nd = net.nodes[end ? e.n1 : e.n0];
@@ -1255,6 +1258,7 @@ export function* buildMeshesSteps(net: RoadNet, q: RoadQueries, fil: { polys: Fi
   {
     // shared vertices (exactly equal coordinates), smooth normals
     const vc = srgb(VERGE_COLOR);
+    let k_y = 0;
     // (drawn strips: sh.vis; the physical ones, sh.tris, went to the queries above)
     const T = sh.vis;
     const nT = sh.nVis;
@@ -1262,6 +1266,7 @@ export function* buildMeshesSteps(net: RoadNet, q: RoadQueries, fil: { polys: Fi
     const map = new Map<number, number>();
     const vp: number[] = [];
     for (let k = 0; k < nT * 3; k++) {
+      if ((k_y++ & 8191) === 8191) yield 'mesh:verges';
       const x = T[k * 3], z = T[k * 3 + 1], h = T[k * 3 + 2];
       const key = (Math.round(x * 512) * 73856093) ^ (Math.round(z * 512) * 19349663) ^ (Math.round(h * 512) * 83492791);
       const j = map.get(key);
@@ -1274,6 +1279,7 @@ export function* buildMeshesSteps(net: RoadNet, q: RoadQueries, fil: { polys: Fi
     const vn = new Float64Array(vp.length);
     const keep = new Uint8Array(nT);
     for (let t = 0; t < nT; t++) {
+      if ((k_y++ & 8191) === 8191) yield 'mesh:verges';
       const o = t * 9;
       const ux = T[o + 3] - T[o], uy = T[o + 5] - T[o + 2], uz = T[o + 4] - T[o + 1];
       const wx = T[o + 6] - T[o], wy = T[o + 8] - T[o + 2], wz = T[o + 7] - T[o + 1];
@@ -1285,11 +1291,13 @@ export function* buildMeshesSteps(net: RoadNet, q: RoadQueries, fil: { polys: Fi
     }
     const base = L0.nv;
     for (let v = 0; v < vp.length / 3; v++) {
+      if ((k_y++ & 8191) === 8191) yield 'mesh:verges';
       const nx = vn[v * 3], ny = vn[v * 3 + 1], nz = vn[v * 3 + 2];
       const l = Math.hypot(nx, ny, nz) || 1;
       L0.v(vp[v * 3], vp[v * 3 + 2], vp[v * 3 + 1], nx / l, l > 1e-9 ? ny / l : 1, nz / l, vc);
     }
     const st0 = L0.set(LOD0_ONLY, 'shoulder');
+    yield 'mesh:verges';
     for (let t = 0; t < nT; t++) if (keep[t]) L0.tri(base + vid[t * 3], base + vid[t * 3 + 1], base + vid[t * 3 + 2], 0, 1, 0);
     L0.restore(st0);
     // guard rails: W-beam (a bent plate) on posts every 4 m, 0.35–0.5 m beside the edge
@@ -1297,6 +1305,7 @@ export function* buildMeshesSteps(net: RoadNet, q: RoadQueries, fil: { polys: Fi
     const inB = (x: number, z: number) => x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ;
     yield 'mesh:verges';
     for (const run of sh.rails) {
+      if ((k_y++ & 15) === 15) yield 'mesh:rails';
       const P = run.pts, m = P.length / 6;
       // keep the part inside the chunk core
       const rr: (Row & { g: number })[] = [];

@@ -37,6 +37,12 @@ export const BOARD_RADIUS = 4.5;
 /** fast-forward is offered beyond this distance to the destination (km) */
 const CRUISE_MIN_KM = 25;
 const CRUISE_MIN_AGL = 250;
+/** autopilot approach: aim point beyond the threshold (m), flare height (m above ground) and sink rate in the flare (m/s) */
+const AIM_PAST_THRESHOLD = 200;
+const FLARE_HEIGHT = 9;
+const FLARE_SINK = 1.2;
+/** sink rate the aircraft's altitude hold commands per metre of altitude error (measured: all three types) */
+const AP_SINK_GAIN = 0.12;
 
 /** How the aircraft arrives in a freshly built world. */
 export interface FlightArrival {
@@ -137,6 +143,7 @@ export class FlightOps {
   private score = -1;
   private crashedTold = false;
   private landedAt = '';
+  private arrivalNote = '';
   private readonly beacon: THREE.Mesh;
   private disposed = false;
 
@@ -514,14 +521,14 @@ export class FlightOps {
       if (this.disposed) return;
       const th = world.coarseHeight(rw.x, rw.z);
       const thY = th === th ? th : this.dest.elevation;
-      y = thY + (FINAL_LENGTH + 300) * GLIDE;
+      y = thY + (FINAL_LENGTH + AIM_PAST_THRESHOLD) * GLIDE;
       const g = world.coarseHeight(x, z);
       if (g === g && g + 300 > y) y = g + 300;
       const speed = a.stallSpeed * 1.45;
       a.placeInAir(x, y, z, rw.heading, speed);
       a.setAutopilot({ heading: rw.heading, altitude: y, speed });
       this.approachAssist = true;
-      this.ctx.toast(`On final for runway ${rw.ident} at ${airportName(this.dest)} — the autopilot flies the approach; take the stick any time`, 9000);
+      this.arrivalNote = `On final for runway ${rw.ident} at ${airportName(this.dest)} — the autopilot flies the approach and lands; take the stick any time to land yourself`;
     } else {
       const p = frame.toLocal(arr.lat, arr.lon);
       x = p.x;
@@ -568,7 +575,14 @@ export class FlightOps {
     if (!this.flying) this.updateField(pos, dt);
     const a = this.aircraft;
     if (!a) return;
-    if (!paused) a.update(dt);
+    if (!paused) {
+      a.update(dt);
+      if (this.arrivalNote) {
+        // said once the en-route screen is gone
+        this.ctx.toast(this.arrivalNote, 9000);
+        this.arrivalNote = '';
+      }
+    }
     if (!this.flying) {
       const p = a.telemetry.position;
       const far = p.distanceTo(pos) > 40;
@@ -654,29 +668,42 @@ export class FlightOps {
     this.ctx.ui.setFlight?.(this.hud);
   }
 
-  /** Autopilot targets that follow the glide path and the centreline down to short final. */
+  /**
+   * Approach flown by the autopilot after a fast-forward: glide path and centreline down to the flare,
+   * touchdown, brakes. A firm stick input disengages the autopilot and hands the landing to the pilot.
+   */
   private flyApproach(a: Aircraft, rw: RunwayEnd, thY: number): void {
     const ap = a.autopilot;
-    const g = this.guide;
-    if (!ap || a.telemetry.onGround) {
-      // the pilot took over
+    const t = a.telemetry;
+    if (!ap) {
       this.approachAssist = false;
+      this.ctx.toast('Your landing — aim for the touchdown marks, throttle to idle (End) over the threshold, brake with B', 7000);
       return;
     }
-    const along = g.thresholdDistance;
-    const target = thY + Math.max(0, along + 300) * GLIDE;
-    if (a.telemetry.altitude - thY < 35 || along < 250) {
+    if (t.onGround) {
       this.approachAssist = false;
       a.setAutopilot(null);
-      this.ctx.toast('Your landing: throttle to idle (End), ease the nose up a little, then brake (B)', 7000);
+      a.setThrottle(0);
+      a.setParkingBrake(true);
       return;
     }
-    // never above the aircraft's present height: the approach only descends
-    ap.altitude = Math.min(ap.altitude ?? target, Math.max(target, thY + 30));
-    const corr = Math.max(-0.5, Math.min(0.5, Math.atan(g.lateralDeviation / 900)));
-    let h = rw.heading - corr;
-    h = ((h % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
-    ap.heading = h;
+    const p = t.position;
+    const sin = Math.sin(rw.heading);
+    const cos = Math.cos(rw.heading);
+    // metres before the threshold (negative once past it)
+    const along = -((p.x - rw.x) * sin - (p.z - rw.z) * cos);
+    const target = thY + Math.max(0, along + AIM_PAST_THRESHOLD) * GLIDE;
+    let sink: number;
+    if (t.agl > FLARE_HEIGHT || along > 600) sink = Math.max(0.3, Math.min(7, t.groundSpeed * GLIDE + 0.2 * (t.altitude - target)));
+    else {
+      sink = FLARE_SINK;
+      ap.speed = a.stallSpeed * 1.2;
+    }
+    // the autopilot's altitude hold sinks at AP_SINK_GAIN m/s per metre of altitude error
+    ap.altitude = t.altitude - sink / AP_SINK_GAIN;
+    const corr = Math.max(-0.5, Math.min(0.5, Math.atan(this.guide.lateralDeviation / 900)));
+    const h = rw.heading - corr;
+    ap.heading = ((h % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
   }
 
   private finishLanding(a: Aircraft, lat: number, lon: number): void {
@@ -749,7 +776,7 @@ export class FlightOps {
     }
     if (!this.dest) return t.agl < 150 && !t.gearDown ? 'Gear up — X lowers it for landing' : 'G — flight plan';
     if (g.distanceKm >= CRUISE_MIN_KM) return t.agl < CRUISE_MIN_AGL ? `Climb — fast-forward to ${this.dest.iata} from ${CRUISE_MIN_AGL} m above ground` : `J — fast-forward to ${this.dest.iata}`;
-    if (this.approachAssist) return `Autopilot approach, runway ${g.runway}`;
+    if (this.approachAssist) return `Autopilot landing, runway ${g.runway} — move the stick to take over`;
     if (g.runway) {
       if (g.thresholdDistance > 0 && g.thresholdDistance < 9000 && !t.gearDown) return `Runway ${g.runway}: gear down (X), flaps (])`;
       return `Runway ${g.runway}: follow the needles`;

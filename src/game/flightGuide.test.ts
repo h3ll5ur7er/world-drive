@@ -29,7 +29,7 @@ describe('flight guide', () => {
     // 3 km before the threshold on the centreline, on the glide path
     const bx = rw.x - Math.sin(rw.heading) * 3000;
     const bz = rw.z + Math.cos(rw.heading) * 3000;
-    const onPath = 500 + 3300 * Math.tan((3 * Math.PI) / 180);
+    const onPath = 500 + 3200 * Math.tan((3 * Math.PI) / 180);
     approachGuide(g, rw, bx, onPath, bz, 500);
     expect(g.thresholdDistance).toBeCloseTo(3000, 0);
     expect(Math.abs(g.lateralDeviation)).toBeLessThan(1);

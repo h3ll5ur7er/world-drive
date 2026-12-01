@@ -15,13 +15,15 @@ import type { ElevationSource } from '../../data/elevation';
 import type { EdgeInput } from '../graph';
 import { buildGraphEdges } from './graphExport';
 import { HeightField } from './heightField';
-import { buildFillets, buildMeshes } from './mesh';
+import { buildFillets, buildMeshesSteps } from './mesh';
+import { drain, runSliced, type SliceStats, type Work } from './slice';
 import type { RoadLod } from './lod';
 import { RoadNet } from './network';
 import { stitchRoads } from './stitch';
 import { RoadQueries } from './spatial';
 
 export { disposeRoadMaterials } from './material';
+export { newSliceStats, type SliceStats } from './slice';
 
 export interface RoadSpawn {
   x: number;
@@ -193,17 +195,34 @@ class RoadChunkImpl implements RoadChunk {
   }
 }
 
-export function buildRoadChunk(
+export interface RoadBuildOpts {
+  terrainCellSize: number;
+  quality: Quality;
+  leftHandTraffic?: boolean;
+  /** the (up to 8) neighbouring tiles' data, for context beyond the tile's own ~26 m buffer */
+  neighbours?: VectorChunk[];
+}
+
+/** Build the roads of one chunk synchronously (tests, harnesses). Same result as buildRoadChunkAsync. */
+export function buildRoadChunk(vc: VectorChunk, elevation: ElevationSource, opts: RoadBuildOpts): RoadChunk {
+  return drain(buildSteps(vc, elevation, opts));
+}
+
+/**
+ * Build the roads of one chunk time-sliced: about `budgetMs` (default 8) of work per slice, then a
+ * frame is awaited (requestAnimationFrame while the document is visible, else setTimeout(0); outside
+ * a browser a resolved promise). Bit-identical to buildRoadChunk (the same generator, drained there).
+ * `stats` (optional) receives the slice statistics (longest slice etc.).
+ */
+export function buildRoadChunkAsync(
   vc: VectorChunk,
   elevation: ElevationSource,
-  opts: {
-    terrainCellSize: number;
-    quality: Quality;
-    leftHandTraffic?: boolean;
-    /** the (up to 8) neighbouring tiles' data, for context beyond the tile's own ~26 m buffer */
-    neighbours?: VectorChunk[];
-  },
-): RoadChunk {
+  opts: RoadBuildOpts & { budgetMs?: number; stats?: SliceStats },
+): Promise<RoadChunk> {
+  return runSliced(buildSteps(vc, elevation, opts), opts.budgetMs ?? 8, opts.stats);
+}
+
+function* buildSteps(vc: VectorChunk, elevation: ElevationSource, opts: RoadBuildOpts): Work<RoadChunk> {
   const t0 = performance.now();
   const b = vc.bounds;
   // neighbour context: roads within CONTEXT of the border come from the tile they lie in, so both
@@ -211,16 +230,23 @@ export function buildRoadChunk(
   const nb = opts.neighbours?.length ? opts.neighbours : null;
   const ctx = nb ? CONTEXT : 0;
   const stitched = nb ? stitchRoads(vc, nb, CONTEXT) : undefined;
+  yield 'stitch';
   const hm = HF_MARGIN + ctx;
   const hf = new HeightField(elevation, b.minX - hm, b.minZ - hm, b.maxX + hm, b.maxZ + hm, SIGMA_PX);
+  yield 'heightField';
   const t1 = performance.now();
-  const net = new RoadNet(vc, elevation, hf, opts, stitched, ctx);
+  const net = new RoadNet(vc, elevation, hf, opts, stitched, ctx, true);
+  yield* net.build(vc, opts, stitched);
+  yield 'network';
   const fil = buildFillets(net);
+  yield 'fillets';
   const t2 = performance.now();
   const cell = opts.terrainCellSize;
-  const q = new RoadQueries(net, fil.tris, { cell });
+  const q = new RoadQueries(net, fil.tris, { cell }, true);
+  yield 'queries';
+  yield* q.packSteps();
   const t3 = performance.now();
-  const { group, stats, barriers, lod } = buildMeshes(net, q, fil, { quality: opts.quality, cell });
+  const { group, stats, barriers, lod } = yield* buildMeshesSteps(net, q, fil, { quality: opts.quality, cell });
   const t4 = performance.now();
   // class per edge (for RoadSpawn)
   const classOf: RoadClass[] = net.edges.map((e) => edgeClass(e.style.key));

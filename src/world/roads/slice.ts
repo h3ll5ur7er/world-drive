@@ -24,6 +24,8 @@ export interface SliceStats {
   maxGapLabel: string;
   workMs: number;
   wallMs: number;
+  /** (diagnostics) if set: every stretch between checkpoints longer than 10 ms, [ms, label] */
+  gaps?: [number, string][];
 }
 
 const now = () => performance.now();
@@ -47,6 +49,7 @@ export async function runSliced<T>(g: Work<T>, budgetMs = 8, stats?: SliceStats)
     if (stats) {
       const lab = r.done ? 'done' : r.value;
       if (t - last > stats.maxGapMs) { stats.maxGapMs = t - last; stats.maxGapLabel = lab; }
+      if (stats.gaps && t - last > 10) stats.gaps.push([+(t - last).toFixed(1), lab]);
     }
     last = t;
     if (r.done) {

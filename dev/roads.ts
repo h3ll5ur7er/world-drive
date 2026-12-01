@@ -8,7 +8,7 @@ import { CHUNK_ZOOM, GeoFrame } from '../src/core/geo';
 import { makeGroundHit, type VectorChunk, type Quality } from '../src/core/types';
 import { ElevationSource } from '../src/data/elevation';
 import { VectorTileSource } from '../src/data/vectorTiles';
-import { buildRoadChunk as buildNew, type RoadChunk } from '../src/world/roads';
+import { buildRoadChunk as buildNew, buildRoadChunkAsync, newSliceStats, type RoadChunk } from '../src/world/roads';
 import type { RoadNet } from '../src/world/roads/network';
 import { stitchRoads } from '../src/world/roads/stitch';
 import { edgeScan } from './edgescan';
@@ -119,6 +119,17 @@ async function main() {
     }
     const st = best;
     times.sort((a, b) => a - b);
+    if (P.get('async')) {
+      // &async=1: the time-sliced build (same result): longest slice, work / wall time vs the sync build
+      const ss = newSliceStats();
+      const ta = performance.now();
+      const ra = await buildRoadChunkAsync(vc, elev, { terrainCellSize: cell, quality, neighbours, budgetMs: Number(P.get('budget') ?? 8), stats: ss });
+      const wall = performance.now() - ta;
+      ra.dispose();
+      const r = { tile: `${vc.tx}/${vc.ty}`, syncMs: Math.round(times[0]), slices: ss.slices, maxSliceMs: +ss.maxMs.toFixed(1), maxSliceAt: ss.maxLabel, maxGapMs: +ss.maxGapMs.toFixed(1), maxGapAt: ss.maxGapLabel, workMs: Math.round(ss.workMs), wallMs: Math.round(wall) };
+      log('ASYNC ' + JSON.stringify(r));
+      ((window as any).__async ??= []).push(r);
+    }
     log(`chunk ${vc.tx}/${vc.ty}: ${st.features} features → ${st.edges} edges, ${st.segments} segs, ${st.vertices} verts, ${st.triangles} tris; build min ${times[0].toFixed(1)} / median ${times[times.length >> 1].toFixed(1)} ms (best run: hf ${st.msHeightField.toFixed(1)}, net ${st.msNetwork.toFixed(1)}, index ${st.msIndex.toFixed(1)}, mesh ${st.msMesh.toFixed(1)})`);
     scene.add(rc.group);
     log('  net timing [graph, geometry, segs+grid, chains, junctions]: ' + JSON.stringify((rc as any).net.timing) + ' (contacts+nodes ' + (rc as any).net.msContacts.toFixed(1) + ', detect ' + (rc as any).net.msContactDetect.toFixed(1) + ', n ' + (rc as any).net.nContacts + ')');

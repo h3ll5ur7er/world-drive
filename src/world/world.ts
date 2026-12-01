@@ -26,7 +26,7 @@ import { ElevationSource } from '../data/elevation';
 import { VectorTileSource } from '../data/vectorTiles';
 import { buildAirportChunk, type AirportChunk } from './airport';
 import { WorldGraph } from './graph';
-import { buildRoadChunk, type RoadChunk, type RoadSpawn } from './roads';
+import { buildRoadChunkAsync, type RoadChunk, type RoadSpawn } from './roads';
 import { buildScenery, buildWater, type SceneryChunk, type WaterChunk } from './scenery';
 import { SurfaceMask } from './surfaceMask';
 import { Terrain, type TerrainChunk } from './terrain';
@@ -103,6 +103,8 @@ export class World implements GroundSampler {
   private staticBody: RAPIER.RigidBody;
   /** flying: detailed chunks around the focus are only streamed when this is on (low and slow) */
   private nearStreaming = true;
+  /** behind the loading screen: build in big slices */
+  private initialLoad = false;
   private night = false;
   /** chunks kept loaded wherever the focus is (the destination airport) */
   private pinned = new Set<number>();
@@ -370,6 +372,15 @@ export class World implements GroundSampler {
    * keep streaming in afterwards.
    */
   async loadInitial(x: number, z: number, onProgress: (f: number, label: string) => void): Promise<void> {
+    this.initialLoad = true;
+    try {
+      await this.loadInitialNow(x, z, onProgress);
+    } finally {
+      this.initialLoad = false;
+    }
+  }
+
+  private async loadInitialNow(x: number, z: number, onProgress: (f: number, label: string) => void): Promise<void> {
     const tx = this.tileX(x);
     const ty = this.tileY(z);
     this.centerTx = tx;
@@ -500,12 +511,19 @@ export class World implements GroundSampler {
       const quality = this.settings.quality;
       const cell = this.tileSize / TERRAIN_RES[quality];
 
-      const roads = buildRoadChunk(vc, this.elevation, {
+      // built in slices of a few milliseconds so driving stays smooth while a chunk streams in
+      // (bigger slices behind the loading screen, where only the total time matters)
+      const roads = await buildRoadChunkAsync(vc, this.elevation, {
         terrainCellSize: cell,
         quality,
         leftHandTraffic: this.leftHandTraffic,
         neighbours: neighbours.filter((n): n is VectorChunk => n !== null),
+        budgetMs: this.initialLoad ? 60 : 8,
       });
+      if (this.disposed) {
+        roads.dispose();
+        return;
+      }
       await nextFrame();
       const water = buildWater(vc, this.elevation, { quality });
       await nextFrame();

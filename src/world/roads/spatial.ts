@@ -99,7 +99,8 @@ export class RoadQueries {
   /** diagnostics: when set, deform() appends its candidates here */
   debug: [string, number, number, number][] | null = null;
 
-  constructor(net: RoadNet, fills: FillTris, p: DeformParams) {
+  /** `deferred`: the caller runs packSteps() (a generator, slice.ts) to finish; otherwise done here */
+  constructor(net: RoadNet, fills: FillTris, p: DeformParams, deferred = false) {
     this.net = net;
     this.fills = fills;
     this.nSeg = net.nSeg;
@@ -148,11 +149,19 @@ export class RoadQueries {
       db[k * 4 + 3] = Math.max(net.sz0[k], net.sz1[k]) + r;
     }
     this.dg.build(db, nS);
+    if (!deferred) drain(this.packSteps());
+  }
+
+  /** second part of the construction: packed per-segment deform data */
+  *packSteps(): Work {
+    const net = this.net, nS = net.nSeg;
     // packed per-segment data for deform(): x0 z0 dx dz L lim hw T0 T1 s0 kind ends (T = blended centreline height − depth)
     const dp = (this.dp = new Float64Array(nS * DP));
     const plain = (this.plainSeg = new Uint8Array(nS));
     this.dEdgeOf = net.sEdge;
+    let yk = 0;
     for (const e of net.edges) {
+      if (++yk % 64 === 0) yield 'queries:pack';
       if (e.n < 2) continue;
       const ch = e.chain;
       const kind = ch === 'bridge' || ch === 'pier' ? 2 : ch === 'tunnel' ? 1 : 0;
@@ -445,7 +454,8 @@ export class RoadQueries {
     this.latDone = true;
     yield* this.buildLattice();
     yield 'lattice';
-    this.buildLid();
+    yield* this.buildLid();
+    yield 'lid';
   }
 
   deform(x: number, z: number, raw: number): number {
@@ -821,7 +831,7 @@ export class RoadQueries {
    * LID_MIN_COVER (near the portals the cutting stays open; mesh.ts closes it with a portal wall).
    * Also records, per tunnel edge sample, whether it is covered (for the portal walls).
    */
-  private buildLid(): void {
+  private *buildLid(): Work {
     const net = this.net, edges = net.edges;
     const tunnels = edges.filter((e) => e.chain === 'tunnel' && !e.hidden && e.n >= 2);
     if (!tunnels.length || !this.lat) return;
@@ -851,7 +861,8 @@ export class RoadQueries {
     const cut = new Uint8Array(V * V); // 1 = lowered by a tunnel, 2 = lowered but not enough cover
     const es = net.es;
     let any = false;
-    for (let j = 0; j <= N; j++)
+    for (let j = 0; j <= N; j++) {
+      if ((j & 7) === 7) yield 'lid';
       for (let i = 0; i <= N; i++) {
         const x = i === N ? b.maxX : b.minX + i * cell, z = j === N ? b.maxZ : b.minZ + j * cell;
         const raw = es.sampleRaw(x, z);
@@ -871,6 +882,7 @@ export class RoadQueries {
           cut[k] = 2;
         }
       }
+    }
     if (!any) return;
     const pos: number[] = [];
     const tris: number[] = [];
