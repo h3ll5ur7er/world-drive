@@ -21,11 +21,9 @@ const TERRAIN_RES: Record<Quality, number> = { low: 128, medium: 256, high: 384 
 
 interface Built { vc: VectorChunk; rc: RoadChunk; net: RoadNet; N: number; size: number; hb: Float32Array; mesh: THREE.Mesh }
 
-// &orig=1: the pre-LOD module (temporary copy in src/world/roads/_orig) for before / after comparisons
-let buildRoadChunk = buildNew;
+const buildRoadChunk = buildNew;
 
 async function main() {
-  if (P.get("orig") === "1") buildRoadChunk = ((await import('../src/world/roads/_orig/index')) as unknown as { buildRoadChunk: typeof buildNew }).buildRoadChunk;
   if (P.get('dxz')) (globalThis as any).__roadsDbgXZ = P.get('dxz')!.split(',').map(Number);
   if (P.get('rounds')) (globalThis as any).__roadsRounds = Number(P.get('rounds'));
   if (P.get('skip')) (globalThis as any).__roadsSkip = P.get('skip');
