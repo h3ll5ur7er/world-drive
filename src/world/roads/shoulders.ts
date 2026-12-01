@@ -43,6 +43,8 @@ const MAX_STEP = 5;
 const DECIM = 0.03;
 /** … and its height within this of the ribbon edge height */
 const DECIM_H = 0.012;
+/** drawn strips (not the physical ones) drop outer-edge split points where the ground along the edge bends less than this */
+const VIS_TOL = 0.01;
 
 export interface ShoulderRow {
   x: number;
@@ -65,9 +67,12 @@ export interface RailRun {
 }
 
 export interface ShoulderResult {
-  /** triangles x,z,h × 3, clipped to the chunk bounds */
+  /** triangles x,z,h × 3, clipped to the chunk bounds (the physical surface) */
   tris: Float32Array;
   n: number;
+  /** the same strips for drawing, with nearly collinear outer split points merged (within VIS_TOL of `tris`) */
+  vis: Float32Array;
+  nVis: number;
   rails: RailRun[];
   ms: number;
   /** ms in probe() / number of probes (diagnostics) */
@@ -91,6 +96,7 @@ export function buildShoulders(
   const cell = opts.cell;
   const M = W_MAX + 3;
   const out: number[] = [];
+  const vis: number[] = [];
   const rails: RailRun[] = [];
   const hit = makeGroundHit();
   const near = (x: number, z: number, r: number) => x > b.minX - r && x < b.maxX + r && z > b.minZ - r && z < b.maxZ + r;
@@ -170,7 +176,7 @@ export function buildShoulders(
   const X0 = b.minX, Z0 = b.minZ;
   const ts: number[] = [];
   const poly = new Float64Array(3 * 12), poly2 = new Float64Array(3 * 12);
-  const emitTri = (ax: number, az: number, ah: number, bx: number, bz: number, bh: number, cx: number, cz: number, ch: number) => {
+  const emitTri = (out: number[], ax: number, az: number, ah: number, bx: number, bz: number, bh: number, cx: number, cz: number, ch: number) => {
     const inside = (x: number, z: number) => x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ;
     if (inside(ax, az) && inside(bx, bz) && inside(cx, cz)) { out.push(ax, az, ah, bx, bz, bh, cx, cz, ch); return; }
     // Sutherland–Hodgman against the bounds (heights interpolate linearly: the triangle is planar)
@@ -217,10 +223,10 @@ export function buildShoulders(
       if (Math.abs(hb - ha) > 1e-9) for (let k = Math.ceil(Math.min(ha, hb)); k <= Math.max(ha, hb); k++) ts.push((k - ha) / (hb - ha));
       ts.sort((x, y) => x - y);
     }
-    // fan: outer points before the middle hang on the inner point a, after it on c (the inner
-    // edge stays the straight drawn ribbon edge a–c, the outer edge follows the ground exactly)
-    let pox = oax, poz = oaz, poh = oah, pt = 0;
-    let switched = false;
+    // outer points (t, x, z, h)
+    op.length = 0;
+    op.push(0, oax, oaz, oah);
+    let pt = 0;
     for (let k = 1; k < ts.length; k++) {
       const t = ts[k];
       if (t - pt < 1e-4 && k < ts.length - 1) continue;
@@ -230,17 +236,51 @@ export function buildShoulders(
         const g = q.groundAt(ox, oz);
         if (g === g) oh = g;
       }
-      if (!switched && t > 0.5) {
-        // the triangle a, c, previous outer point
-        emitTri(iax, iaz, a.h, icx, icz, c.h, pox, poz, poh);
-        switched = true;
-      }
-      if (switched) emitTri(icx, icz, c.h, ox, oz, oh, pox, poz, poh);
-      else emitTri(iax, iaz, a.h, ox, oz, oh, pox, poz, poh);
-      pox = ox; poz = oz; poh = oh; pt = t;
+      op.push(t, ox, oz, oh);
+      pt = t;
     }
-    if (!switched) emitTri(iax, iaz, a.h, icx, icz, c.h, pox, poz, poh);
+    // fan: outer points before the middle hang on the inner point a, after it on c (the inner
+    // edge stays the straight drawn ribbon edge a–c, the outer edge follows the ground exactly)
+    const fan = (dst: number[], keep: Uint8Array | null) => {
+      let p = 0, switched = false;
+      for (let k = 4; k < op.length; k += 4) {
+        if (keep && !keep[k >> 2]) continue;
+        const t = op[k];
+        if (!switched && t > 0.5) {
+          // the triangle a, c, previous outer point
+          emitTri(dst, iax, iaz, a.h, icx, icz, c.h, op[p + 1], op[p + 2], op[p + 3]);
+          switched = true;
+        }
+        if (switched) emitTri(dst, icx, icz, c.h, op[k + 1], op[k + 2], op[k + 3], op[p + 1], op[p + 2], op[p + 3]);
+        else emitTri(dst, iax, iaz, a.h, op[k + 1], op[k + 2], op[k + 3], op[p + 1], op[p + 2], op[p + 3]);
+        p = k;
+      }
+      if (!switched) emitTri(dst, iax, iaz, a.h, icx, icz, c.h, op[p + 1], op[p + 2], op[p + 3]);
+    };
+    fan(out, null);
+    const n = op.length >> 2;
+    if (n <= 2) { fan(vis, null); return; }
+    // drawn strip: the outer edge is straight in plan, keep the points where its height bends
+    const keep = new Uint8Array(n);
+    keep[0] = keep[n - 1] = 1;
+    for (let k = 0; k < n - 1;) {
+      let j = k + 1;
+      while (j + 1 < n) {
+        const t0 = op[k * 4], h0 = op[k * 4 + 3], t1 = op[(j + 1) * 4], h1 = op[(j + 1) * 4 + 3];
+        let ok = true;
+        for (let r = k + 1; r <= j && ok; r++) {
+          const u = t1 > t0 ? (op[r * 4] - t0) / (t1 - t0) : 0;
+          if (Math.abs(h0 + (h1 - h0) * u - op[r * 4 + 3]) > VIS_TOL) ok = false;
+        }
+        if (!ok) break;
+        j++;
+      }
+      keep[j] = 1;
+      k = j;
+    }
+    fan(vis, keep);
   };
+  const op: number[] = [];
 
   let curEdge = -1;
   const chain = (pts: EP[], railsToo: boolean) => {
@@ -402,5 +442,6 @@ export function buildShoulders(
     chain(pts, false);
   }
   const tris = Float32Array.from(out);
-  return { tris, n: tris.length / 9, rails, ms: performance.now() - t0, msProbe, probes };
+  const vt = Float32Array.from(vis);
+  return { tris, n: tris.length / 9, vis: vt, nVis: vt.length / 9, rails, ms: performance.now() - t0, msProbe, probes };
 }

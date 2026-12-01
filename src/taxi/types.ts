@@ -182,3 +182,51 @@ export interface TaxiUi {
   /** on-foot prompt near things you can use, e.g. 'Press F to get in' ('' hides it) */
   setPrompt(text: string): void;
 }
+
+// ───────────────────────────── passengers who fly ─────────────────────────────
+
+/**
+ * A passenger who flies ("charter"): hailed near an airport, driven to the player's aircraft, flown to another
+ * airport and driven to an address there. Plain JSON data: the world is rebuilt at the destination, so the game
+ * carries this object from the old TaxiGame to the new one (`TaxiGame.resumeCharter`).
+ */
+export interface CharterTrip {
+  passenger: PassengerInfo;
+  /** stable seed of the person (look / name), for letting them out at the end */
+  seed: number;
+  fromIata: string;
+  toIata: string;
+  /** destination for display, e.g. 'Nice' */
+  toName: string;
+  distanceKm: number;
+  /** agreed air fare in USD (paid at the very end together with the meter) */
+  airFareUsd: number;
+  /** meter of the ground legs so far, USD */
+  groundFareUsd: number;
+  /**
+   * 'to-aircraft' = in the taxi on the way to the aircraft stand;
+   * 'boarding' = at the stand, waiting for the driver to walk over and board the aircraft;
+   * 'flying' = on board the aircraft (from boarding until it has landed and stopped at the destination airport);
+   * 'landed' = at the destination airport, waiting for the driver to get into the taxi for the last leg
+   */
+  stage: 'to-aircraft' | 'boarding' | 'flying' | 'landed';
+}
+
+/** The airport whose stand the player's aircraft waits at (world coordinates of the stand), as the game reports it. */
+export interface Airfield {
+  iata: string;
+  name: string;
+  lat: number;
+  lon: number;
+  /** aircraft stand */
+  x: number;
+  z: number;
+}
+
+/** What the game tells the taxi career about the flight. */
+export type FlightEvent =
+  /** the driver took the pilot's seat (a charter passenger in stage 'boarding' boards too) */
+  | { type: 'boarded' }
+  /** the aircraft has landed and come to a stop: `iata` = airport it stands on ('' if not on an airport), `score` 0..100 */
+  | { type: 'landed'; iata: string; score: number }
+  | { type: 'crashed' };

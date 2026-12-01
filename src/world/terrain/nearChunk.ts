@@ -11,12 +11,14 @@ import { TIER, TILE_PX, type ImageryService, type QueuedJob, type TileQueue } fr
 import { StorageTexture, type Uploader } from './texture';
 
 /**
- * Conservative per-vertex sink for the stride-2 / stride-4 index buffers: for every coarse triangle the
+ * Conservative per-vertex sink for the stride-2 / stride-4 index buffers: for every coarse triangle that covers
+ * a vertex changed by `deform` (road beds, water, tunnel cuts — where thin road/water/lid meshes lie just above
+ * the terrain) the
  * largest amount by which it rises above the full-resolution surface (checked at all full-res vertices it
  * covers, which is exact for piecewise-linear surfaces sharing the a→d diagonal), applied to its vertices.
  * Result: normalized uint16 pairs (stride 2, stride 4) in mm, incl. skirt vertices (copied from the edge).
  */
-function computeLodSink(H: Float32Array, N: number): Uint16Array {
+function computeLodSink(H: Float32Array, deformed: Uint8Array, N: number): Uint16Array {
   const V = N + 1, nGrid = V * V;
   const out = new Uint16Array((nGrid + 4 * V) * 2);
   const sink = new Float32Array(nGrid);
@@ -28,20 +30,25 @@ function computeLodSink(H: Float32Array, N: number): Uint16Array {
       for (let I = 0; I < M; I++) {
         const a = J * s * V + I * s, b = a + s, c = a + s * V, d = c + s;
         const ha = H[a], hb = H[b], hc = H[c], hd = H[d];
-        let m0 = 0, m1 = 0;
+        let m0 = 0, m1 = 0, d0 = 0, d1 = 0;
         for (let j = 0; j <= s; j++)
           for (let i = 0; i <= s; i++) {
             const fu = i / s, fv = j / s;
-            const hf = H[a + j * V + i];
+            const hf = H[a + j * V + i], df = deformed[a + j * V + i];
             if (fu >= fv) {
               const e = ha + (hb - ha) * fu + (hd - hb) * fv - hf;
               if (e > m0) m0 = e;
+              d0 |= df;
             }
             if (fu <= fv) {
               const e = ha + (hc - ha) * fv + (hd - hc) * fu - hf;
               if (e > m1) m1 = e;
+              d1 |= df;
             }
           }
+        // natural terrain: no sink (nothing thin lies on it; objects on it are tall). Deformed: never rise above.
+        if (!d0) m0 = 0;
+        if (!d1) m1 = 0;
         const m = m0 > m1 ? m0 : m1;
         if (m > sink[a]) sink[a] = m;
         if (m > sink[d]) sink[d] = m;
@@ -138,6 +145,8 @@ export class NearChunk {
     const { minX, minZ, maxX, maxZ } = this.bounds;
     const cell = this.cell;
     const hb = new Float32Array(B * B);
+    // vertices changed by `deform` (roads, water, tunnel cuts): only coarse triangles touching them get a LOD sink
+    const deformed = new Uint8Array((N + 1) * (N + 1));
     let tSlice = performance.now();
     let nanCount = 0;
     for (let j = -1; j <= N + 1; j++) {
@@ -150,7 +159,9 @@ export class NearChunk {
           nanCount++;
           h = 0;
         }
-        hb[row + i] = deform ? deform(x, z, h) : h;
+        const hd = deform ? deform(x, z, h) : h;
+        hb[row + i] = hd;
+        if (hd !== h && i >= 0 && j >= 0 && i <= N && j <= N && Math.abs(hd - h) > 0.005) deformed[j * (N + 1) + i] = 1;
       }
       if (performance.now() - tSlice > sliceMs) {
         busy += performance.now() - tSlice;
@@ -170,7 +181,7 @@ export class NearChunk {
     await yieldToMain();
     if (this.disposed) return;
     tSlice = performance.now();
-    geo.setAttribute('lodSink', new THREE.BufferAttribute(computeLodSink(heights, N), 2, true));
+    geo.setAttribute('lodSink', new THREE.BufferAttribute(computeLodSink(heights, deformed, N), 2, true));
     const mesh = new THREE.Mesh(geo, material);
     mesh.position.set((minX + maxX) / 2, 0, (minZ + maxZ) / 2);
     mesh.receiveShadow = true;

@@ -792,7 +792,7 @@ export class AircraftVisual {
     for (const p of this.props) p.rotation.z = this.propAngle * ((p.userData as { side: number }).side > 0 ? 1 : -1);
     if (this.discMat) {
       const fast = Math.min(1, Math.max(0, (st.rpm - 0.15) / 0.35));
-      this.discMat.opacity = 0.32 * fast;
+      this.discMat.opacity = 0.22 * fast;
       for (const b of this.propBlades) b.visible = fast < 0.8;
     }
     // gear: 0 = up, 1 = down

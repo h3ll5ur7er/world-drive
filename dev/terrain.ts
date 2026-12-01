@@ -372,6 +372,43 @@ async function main() {
     renderer.info.autoReset = true;
     log(`drawn triangles: near ${tn}, far ${tf} (lod ${terrain.lodEnabled ? 'on' : 'off'})`);
   }
+  // overdraw (fragments rasterised per pixel, depth test off — what log depth shades) per group
+  {
+    const nearG = terrain.group.getObjectByName('terrain-near')!, farG = terrain.group.getObjectByName('terrain-far')!;
+    const W = 320, Hh = Math.round((320 * innerHeight) / innerWidth);
+    const rt = new THREE.WebGLRenderTarget(W, Hh, { depthBuffer: false });
+    const flat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color().setRGB(1 / 255, 1 / 255, 1 / 255, THREE.LinearSRGBColorSpace),
+      blending: THREE.AdditiveBlending, depthTest: false, depthWrite: false, transparent: true, fog: false, toneMapped: false,
+    });
+    const farProbe = terrain.debugFarOverdrawMaterial();
+    const od = (show: THREE.Object3D, mat: (m: THREE.Mesh) => THREE.Material) => {
+      const swapped: [THREE.Mesh, THREE.Material][] = [];
+      show.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (m.isMesh) (swapped.push([m, m.material as THREE.Material]), (m.material = mat(m)));
+      });
+      const hide = [nearG, farG].filter((g) => g !== show);
+      hide.forEach((g) => (g.visible = false));
+      const bg = scene.background;
+      scene.background = null;
+      renderer.setRenderTarget(rt);
+      renderer.setClearColor(0, 0);
+      renderer.clear();
+      renderer.render(scene, camera);
+      const px = new Uint8Array(W * Hh * 4);
+      renderer.readRenderTargetPixels(rt, 0, 0, W, Hh, px);
+      renderer.setRenderTarget(null);
+      scene.background = bg;
+      hide.forEach((g) => (g.visible = true));
+      for (const [m, mm] of swapped) m.material = mm;
+      let sum = 0, cov = 0;
+      for (let i = 0; i < px.length; i += 4) (sum += px[i]), (cov += px[i] ? 1 : 0);
+      return `${(sum / (W * Hh)).toFixed(2)} layers (cover ${((100 * cov) / (W * Hh)).toFixed(0)}%)`;
+    };
+    log(`overdraw: near ${od(nearG, () => flat)}, far (real vertex shader) ${od(farG, () => farProbe)}, far (flat, like the game audit) ${od(farG, () => flat)}`);
+    rt.dispose();
+  }
   // conservative LOD sink statistics (how much coarse chunks are lowered)
   {
     const all: number[][] = [[], []];

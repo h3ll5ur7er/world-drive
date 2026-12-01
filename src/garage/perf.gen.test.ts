@@ -4,7 +4,6 @@
  * Run it after changing a car, an upgrade or the vehicle physics (perf.test.ts fails when the
  * stored table no longer matches the simulation).
  */
-import { writeFileSync } from 'node:fs';
 import { test } from 'vitest';
 import { initRapier } from '../vehicle/testutil';
 import { CARS, MAX_LEVEL } from './catalog';
@@ -12,10 +11,12 @@ import { buildSpec, buildTuning, noUpgrades, type UpgradeLevels } from './build'
 import { measureAccel, measureBrake, measureCornering } from './measure';
 import type { CarPerf, PerfTable } from './perf';
 
+const env = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
+
 const r2 = (v: number) => Math.round(v * 100) / 100;
 const r3 = (v: number) => Math.round(v * 1000) / 1000;
 
-test.skipIf(!process.env.GARAGE_MEASURE)('generate perf.data.ts', async () => {
+test.skipIf(!env.GARAGE_MEASURE)('generate perf.data.ts', async () => {
   const R = await initRapier();
   const table: PerfTable = {};
   const L = [0, 1, 2, 3].slice(0, MAX_LEVEL + 1);
@@ -43,5 +44,6 @@ import type { PerfTable } from './perf';
 
 export const PERF: PerfTable = ${JSON.stringify(table)};
 `;
-  writeFileSync(new URL('./perf.data.ts', import.meta.url), src);
+  const fs = (await import(/* @vite-ignore */ 'node:' + 'fs')) as { writeFileSync(path: URL, data: string): void };
+  fs.writeFileSync(new URL('./perf.data.ts', import.meta.url), src);
 }, 1_200_000);

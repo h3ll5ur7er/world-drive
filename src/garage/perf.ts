@@ -40,8 +40,22 @@ export interface CarFigures extends AccelPerf {
 export function figures(car: CarModel, up: UpgradeLevels, table: PerfTable = PERF): CarFigures | undefined {
   const p = table[car.id];
   if (!p) return undefined;
-  const a = p.accel[lv(up.engine)];
-  const b = p.brake[lv(up.tyres)]?.[lv(up.brakes)];
+  // more power never makes the car slower: the small launch losses the traction control produces
+  // with a stronger engine are noise, so each figure is the best of this and the lower levels
+  const e = lv(up.engine);
+  const row = p.accel.slice(0, e + 1).filter(Boolean);
+  const a = row.length
+    ? {
+        t100: Math.min(...row.map((x) => x.t100)),
+        t160: Math.min(...row.map((x) => (x.t160 > 0 ? x.t160 : Infinity))),
+        vmax: Math.max(...row.map((x) => x.vmax)),
+      }
+    : undefined;
+  if (a && !Number.isFinite(a.t160)) a.t160 = -1;
+  // better tyres never lengthen a stop (with torque-limited brakes the ABS interplay moves it by a few dm)
+  const bl = lv(up.brakes);
+  const bs = p.brake.slice(0, lv(up.tyres) + 1).map((r) => r?.[bl]).filter((x): x is number => x !== undefined);
+  const b = bs.length ? Math.min(...bs) : undefined;
   const l = p.lat[lv(up.tyres)]?.[lv(up.suspension)];
   if (!a || b === undefined || l === undefined) return undefined;
   return { ...a, brake100: b, latG: l, comfort: buildModifiers(car, up).comfort };

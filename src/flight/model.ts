@@ -72,7 +72,7 @@ export type CrashCause = '' | 'hard-landing' | 'nose-gear' | 'terrain' | 'water'
 
 /** per-surface rolling resistance, braking and lateral friction coefficients */
 const FRICTION: Record<number, [number, number, number]> = {
-  [Surface.Asphalt]: [0.015, 0.55, 0.8],
+  [Surface.Asphalt]: [0.015, 0.42, 0.8],
   [Surface.Gravel]: [0.04, 0.4, 0.6],
   [Surface.Dirt]: [0.05, 0.4, 0.55],
   [Surface.Grass]: [0.06, 0.35, 0.5],
@@ -218,6 +218,8 @@ export class FlightModel {
   private bankHold = 0;
   private apThrI = 0;
   private lastV = 0;
+  private protLowered = false;
+  private gammaWanted = 0;
   private accelF = 0;
   /** raw-mode elevator trim */
   trimElevator = 0;
@@ -328,9 +330,6 @@ export class FlightModel {
 
   get engineRunning(): boolean {
     return this.engineOn && this.startT >= this.spec.startTime;
-  }
-  airborneTPublic(): number {
-    return this.airborneT;
   }
   get asleep(): boolean {
     return this.sleeping;
@@ -691,6 +690,7 @@ export class FlightModel {
     // touchdown / take-off bookkeeping
     if (!this.settling && !this.crashed) {
       const vs = -this.vel.y;
+      if (this.airborneT > 1 && this.touchdownRate !== 0) this.touchdownRate = 0; // airborne again: new flight
       if (mainNow && !this.mainContact && this.airborneT > 0.3) {
         this.touchdownRate = Math.max(0, vs);
         this.lastTouchdownSpeed = this.touchdownRate;
@@ -698,7 +698,6 @@ export class FlightModel {
         if (vs > 6) this.crash('hard-landing');
       }
       if (noseNow && !this.noseContact && !mainNow && this.airborneT > 0.3 && vs > 4) this.crash('nose-gear');
-      if (this.airborneT > 1 && this.touchdownRate !== 0) this.touchdownRate = 0;
     }
     this.mainContact = mainNow;
     this.noseContact = noseNow;
@@ -904,11 +903,31 @@ export class FlightModel {
           this.pitchActive = false;
           this.gammaHold = gamma;
           this.gammaInt = 0;
-          this.altHoldOn = Math.abs(gamma) < 0.035;
+          this.protLowered = false;
+          // just after lift-off a released stick keeps a gentle climb instead of skimming the runway
+          if (this.airborneT < 8 && this.groundKnown && this.pos.y - this.groundY < 80) this.gammaHold = Math.max(gamma, 0.07);
+          // released while the stall protection is working: hold (at most) level and let it sort out the speed
+          if (A.stallProtection && alpha > aPeak - 0.09) {
+            this.gammaHold = clamp(gamma, -0.05, 0);
+            this.gammaWanted = 0;
+            this.protLowered = true;
+          }
+          this.altHoldOn = Math.abs(this.gammaHold) < 0.035;
           if (this.altHoldOn) {
             this.gammaHold = 0;
             this.altHold = this.pos.y + this.vel.y * 1.5;
           }
+        }
+        // stall protection: a flight path the aircraft cannot sustain is lowered until it can
+        if (A.stallProtection && alpha > aPeak - 0.09 && !this.wow) {
+          if (!this.protLowered) this.gammaWanted = Math.min(this.altHoldOn ? 0 : this.gammaHold, 0);
+          this.protLowered = true;
+          this.altHoldOn = false;
+          this.gammaHold = Math.min(this.gammaHold, gamma) - 0.04 * h;
+        } else if (this.protLowered && alpha < aPeak - 0.15) {
+          // speed is back: return to the flight path that was wanted (at most level)
+          this.gammaHold = Math.min(this.gammaWanted, this.gammaHold + 0.03 * h);
+          if (this.gammaHold >= this.gammaWanted) this.protLowered = false;
         }
         let gC = this.gammaHold;
         if (this.altHoldOn) gC = Math.asin(clamp(clamp(0.1 * (this.altHold - this.pos.y), -4, 4) / Veff, -0.3, 0.3));

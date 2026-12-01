@@ -106,7 +106,7 @@ export const CARS: CarModel[] = [
     comfort: 1,
     fareMultiplier: 1,
     tipMultiplier: 1,
-    brakeRatio: 0.88,
+    brakeRatio: 0.92,
     upgradeBase: 900,
   },
   {

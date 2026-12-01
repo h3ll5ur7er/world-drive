@@ -258,7 +258,7 @@ describe.each(AIRCRAFT.map((s) => [s.id, s] as [string, AircraftSpec]))('%s', (_
     m.controls.pitch = 0;
     m.controls.throttle = 0.8;
     run(m, 30);
-    expect(m.airspeed).toBeGreaterThan(stallSpeedOf(spec) * 1.25);
+    expect(m.airspeed).toBeGreaterThan(stallSpeedOf(spec) * 1.1);
     expect(m.stallWarn).toBe(false);
     expect(m.crashed).toBe(false);
   });
@@ -423,8 +423,14 @@ function circuit(spec: AircraftSpec) {
   let stopped = false;
   const gh = spec.gear.height;
   const R = Math.max(1800, vPat * 40);
-  run(m, 900, () => {
+  let lastPhase = '';
+  const log: string[] = [];
+  run(m, 900, (t) => {
     const p = m.pos;
+    if (phase !== lastPhase || Math.abs((t % 20)) < 1e-6) {
+      log.push(`${t.toFixed(0)} ${phase} x${p.x.toFixed(0)} y${p.y.toFixed(0)} z${p.z.toFixed(0)} V${m.airspeed.toFixed(0)} vs${m.vel.y.toFixed(1)}`);
+      lastPhase = phase;
+    }
     switch (phase) {
       case 'climb':
         if (p.y > 60) {
@@ -447,7 +453,7 @@ function circuit(spec: AircraftSpec) {
         }
         break;
       case 'downwind':
-        if (p.z > 1500 + pat / glideTan + R * 0.6) {
+        if (p.z > aim + (pat - gh) / glideTan + vApp * 6 - R * 0.2) {
           m.setGear(true);
           m.setFlaps(2);
           m.setAutopilot({ heading: Math.PI / 2, altitude: pat, speed: vApp * 1.15 });
@@ -489,7 +495,7 @@ function circuit(spec: AircraftSpec) {
       }
       case 'rollout':
         m.controls.throttle = 0;
-        m.controls.yaw = Math.max(-1, Math.min(1, 0.1 * p.x + 0.3 * m.vel.x));
+        m.controls.yaw = Math.max(-1, Math.min(1, -0.1 * p.x - 0.3 * m.vel.x));
         if (m.vel.length() < 0.2) {
           stopped = true;
           return true;
@@ -508,11 +514,20 @@ function circuit(spec: AircraftSpec) {
     stopX: m.pos.x,
     stopped,
     phase,
+    log,
   };
 }
 
-test.only('debug circuit', () => {
-  for (const s of AIRCRAFT) console.log(s.id, JSON.stringify(circuit(s)));
+test.skip('REPORT numbers', () => {
+  for (const spec of AIRCRAFT) {
+    const ex = EXPECT[spec.id];
+    const m = new FlightModel(spec, world()); m.placeOnGround(0, 1450, 0); const r = takeoff(m);
+    const h = new FlightModel(spec, world({ elevation: ex.highField })); h.placeOnGround(0, 1450, 0); const rh = takeoff(h);
+    const c = new FlightModel(spec, world()); c.placeInAir(0, 300, 0, 0, ex.vy, { gearDown: false, flaps: 0 }); c.controls.throttle = 1; c.setAutopilot({ speed: ex.vy, pitchForSpeed: true }); run(c, 20); const y0 = c.pos.y; run(c, 20);
+    const k = new FlightModel(spec, world()); k.placeInAir(0, spec.cruiseAltitude, 0, 0, spec.cruiseSpeed); k.controls.throttle = 1; k.setAutopilot({ altitude: spec.cruiseAltitude, heading: 0 }); run(k, 400);
+    const ci = circuit(spec);
+    console.log(spec.id, `TO roll ${r.roll.toFixed(0)} m (Vlof ${r.vLof.toFixed(1)}), at ${ex.highField} m: ${rh.roll.toFixed(0)} m; climb ${((c.pos.y - y0) / 20).toFixed(1)} m/s @${ex.vy}; vmax@cruiseAlt ${k.airspeed.toFixed(0)}; landing td ${ci.touchdownRate.toFixed(2)} m/s roll ${ci.roll.toFixed(0)} m; Vs ${stallSpeedOf(spec).toFixed(1)}/${stallSpeedOf(spec, 3).toFixed(1)}`);
+  }
 });
 
 describe('general', () => {

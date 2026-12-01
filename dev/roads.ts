@@ -8,7 +8,7 @@ import { CHUNK_ZOOM, GeoFrame } from '../src/core/geo';
 import { makeGroundHit, type VectorChunk, type Quality } from '../src/core/types';
 import { ElevationSource } from '../src/data/elevation';
 import { VectorTileSource } from '../src/data/vectorTiles';
-import { buildRoadChunk, type RoadChunk } from '../src/world/roads';
+import { buildRoadChunk as buildNew, type RoadChunk } from '../src/world/roads';
 import type { RoadNet } from '../src/world/roads/network';
 import { stitchRoads } from '../src/world/roads/stitch';
 import { edgeScan } from './edgescan';
@@ -20,7 +20,11 @@ const TERRAIN_RES: Record<Quality, number> = { low: 128, medium: 256, high: 384 
 
 interface Built { vc: VectorChunk; rc: RoadChunk; net: RoadNet; N: number; size: number; hb: Float32Array; mesh: THREE.Mesh }
 
+// &orig=1: the pre-LOD module (temporary copy in src/world/roads/_orig) for before / after comparisons
+let buildRoadChunk = buildNew;
+
 async function main() {
+  if (P.get('orig')) buildRoadChunk = ((await import('../src/world/roads/_orig/index')) as unknown as { buildRoadChunk: typeof buildNew }).buildRoadChunk;
   if (P.get('dxz')) (globalThis as any).__roadsDbgXZ = P.get('dxz')!.split(',').map(Number);
   if (P.get('rounds')) (globalThis as any).__roadsRounds = Number(P.get('rounds'));
   if (P.get('skip')) (globalThis as any).__roadsSkip = P.get('skip');
@@ -321,9 +325,53 @@ async function main() {
     (window as any).__edgeScan = r;
   }
   if (P.get('checks')) runChecks(built, elev);
+  if (P.get('lod')) for (const bt of built) bt.rc.setLod?.(P.get('lod') === 'auto' ? null : (Number(P.get('lod')) as 0 | 1));
   renderer.render(scene, camera);
+  if (P.get('tris')) (window as any).__result = triReport(built, camera, renderer, scene);
   (window as any).__built = built;
   (window as any).__ready = true;
+}
+
+// ───────────────────────────── triangle report ─────────────────────────────
+/** road triangles per mesh name: as drawn now (camera LOD; all / in the frustum), and forced LOD0 / LOD1; per category (LOD0, LOD1) */
+function triReport(built: Built[], camera: THREE.PerspectiveCamera, renderer: THREE.WebGLRenderer, scene: THREE.Scene) {
+  const frustum = new THREE.Frustum().setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+  const count = (m: THREE.Mesh) => { const g = m.geometry; const n = g.index ? g.index.count : g.getAttribute('position').count; return Math.floor(Math.min(n, g.drawRange.count) / 3); };
+  const sum = (key: 'now' | 'vis') => {
+    const per: Record<string, number> = {};
+    let tot = 0;
+    for (const bt of built) bt.rc.group.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (!m.isMesh) return;
+      if (key === 'vis' && !frustum.intersectsObject(m)) return;
+      const n = count(m);
+      const k = m.name.startsWith('roads-L') && m.name !== 'roads-L0' ? 'roads-L1..9' : m.name;
+      per[k] = (per[k] ?? 0) + n;
+      tot += n;
+    });
+    return { tot, per };
+  };
+  const now = sum('now'), vis = sum('vis');
+  const forced: Record<string, unknown> = {};
+  const hasLod = !!built[0].rc.setLod;
+  if (hasLod) {
+    for (const lv of [0, 1] as const) {
+      for (const bt of built) bt.rc.setLod!(lv);
+      forced['lod' + lv] = sum('now');
+    }
+    for (const bt of built) bt.rc.setLod!(P.get('lod') && P.get('lod') !== 'auto' ? (Number(P.get('lod')) as 0 | 1) : null);
+    renderer.render(scene, camera);
+  }
+  const cats: Record<string, [number, number]> = {};
+  for (const bt of built) {
+    const c = (bt.rc as any).stats.cats as Record<string, [number, number]> | undefined;
+    if (c) for (const k in c) { cats[k] ??= [0, 0]; cats[k][0] += c[k][0]; cats[k][1] += c[k][1]; }
+  }
+  const ms = built.map((bt) => Math.round((bt.rc as any).stats.ms));
+  const msMesh = built.map((bt) => Math.round((bt.rc as any).stats.msMesh));
+  const r = { camera: camera.position.toArray().map(Math.round), now, vis, ...forced, cats, buildMs: ms, meshMs: msMesh };
+  log('TRIS ' + JSON.stringify(r));
+  return r;
 }
 
 // ───────────────────────────── stand-in terrain ─────────────────────────────

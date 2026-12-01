@@ -16,7 +16,7 @@ import type { ElevationSource } from '../../data/elevation';
 import { DetailPatch } from './detail';
 import { FAR_CONFIG, FarTerrain } from './far';
 import { ImageryService, PROVIDERS, TileQueue } from './imagery';
-import { MASK_N, makeGrainTexture, makeFarMaterial, makeNearMaterial, makeTerrainUniforms, type TerrainUniforms } from './material';
+import { MASK_N, makeGrainTexture, makeFarMaterial, makeFarOverdrawMaterial, makeNearMaterial, makeTerrainUniforms, type TerrainUniforms } from './material';
 import { NearChunk, type Deform, type ImageryCtx } from './nearChunk';
 import { StorageTexture, Uploader } from './texture';
 
@@ -455,6 +455,11 @@ export class Terrain {
       chunkZooms: [...this.chunks.values()].map((c) => `${c.tx},${c.ty}:z${c.texZoom}/s${c.lod}`).join(' '),
       uploads: this.uploader.copies,
     };
+  }
+
+  /** Diagnostics: additive depth-test-off material with the real far vertex shader (sink + curvature). */
+  debugFarOverdrawMaterial(): THREE.Material {
+    return makeFarOverdrawMaterial(this.uniforms);
   }
 
   /** True while imagery / far tiles are still streaming (for loading screens / tests). */

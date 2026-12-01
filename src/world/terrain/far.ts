@@ -319,7 +319,7 @@ export class FarTerrain {
         hb[(j + 1) * B + i + 1] = dem.sample(x, z);
       }
     }
-    const geo = buildGridGeometry(C, size, hb, size * 0.03);
+    const geo = buildGridGeometry(C, size, hb, size * 0.0);
     const mat = this.makeMaterial();
     const shown = t.oldTex ?? t.tex;
     if (shown) mat.map = shown.texture;

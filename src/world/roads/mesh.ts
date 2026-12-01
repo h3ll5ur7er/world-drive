@@ -28,6 +28,8 @@ const MARK_ROAD = 64;
 const SINK = 0.01;
 /** depth of the (near-vertical) edge skirts */
 const SKIRT_D = 0.35;
+/** a skirt is drawn where the terrain beside the edge lies more than this below it */
+const SKIRT_FLUSH = 0.04;
 /** shoulder (verge strip) colour: muted gravel / dry-grass tone */
 const VERGE_COLOR = 0x7a7562;
 /** guard rail (galvanised steel) */
@@ -410,8 +412,18 @@ export function buildMeshes(
   opts: MeshOpts,
 ): {
   group: THREE.Group;
-  stats: { vertices: number; triangles: number; shoulderTris: number; railRuns: number; msShoulders: number };
+  stats: {
+    vertices: number;
+    /** triangles drawn at LOD0 / LOD1 (all cells), and per category [LOD0, LOD1] */
+    triangles: number;
+    trianglesLod1: number;
+    cats: Record<string, [number, number]>;
+    shoulderTris: number;
+    railRuns: number;
+    msShoulders: number;
+  };
   barriers: PrismCollider[];
+  lod: RoadLod;
 } {
   const b = net.bounds;
   const ox = (b.minX + b.maxX) / 2, oz = (b.minZ + b.maxZ) / 2;
@@ -526,6 +538,13 @@ export function buildMeshes(
     mb.restore(st0);
   }
 
+  /**
+   * Skirts (short near-vertical strips below ribbon / cap / fillet edges, x,z,h,ux,uz per point) are
+   * emitted after the shoulders exist: only where they can show, i.e. where the edge is neither
+   * covered (shoulder, fill, other ribbon at about its level) nor flush with the terrain.
+   */
+  const skirtJobs: { pts: number[]; col: THREE.Color }[] = [];
+
   // tunnel segments (for decks of roads crossing over trenches)
   const tunnelSegs: number[] = [];
   const tunnelBox: number[] = []; // x0,z0,x1,z1 per tunnel edge (expanded)
@@ -608,19 +627,26 @@ export function buildMeshes(
     const c = ceilingOver(e, x, z, ux, uz, wl, wa, y0);
     if (c - 0.05 < y1) y1 = c - 0.05;
     if (y1 < y0 + 0.3) return;
+    const st0 = mb.set(LOD_BOTH, 'portal');
     if (solid) solidBox(mb, x, z, ux, uz, wl, wa, y0, y1, col);
     else box(mb, x, z, ux, uz, wl, wa, y0, y1, col);
+    mb.restore(st0);
   }
   /** solid concrete parapet on one side (visible + prism), only where free */
   function parapet(e: Edge, rows: Row[], side: number, th: number) {
     const hw = e.style.hw, pw = 0.3, ph = 0.95, sd = side;
     for (const run of freeRuns(e, rows, side, [hw + 0.05, hw + DECK_GAP])) {
-      loft(st, run, [
+      // LOD1: inner face, top, and the outer face down to the deck bottom (the deck slab has no sides there)
+      lodLoft(st, run, [sd * hw, sd * (hw + pw)], [
         [sd * hw, 0, sd * hw, ph, -sd, 0],
         [sd * hw, ph, sd * (hw + pw), ph, 0, 1],
         [sd * (hw + pw), ph, sd * (hw + pw), -th, sd, 0],
         [sd * (hw + pw), -th, sd * hw, -th, 0, -1],
-      ], concrete);
+      ], [
+        [sd * hw, 0, sd * hw, ph, -sd, 0],
+        [sd * hw, ph, sd * (hw + pw), ph, 0, 1],
+        [sd * (hw + pw), ph, sd * (hw + pw), -th, sd, 0],
+      ], concrete, 'parapet');
       rowPrisms(run, sd * hw, sd * (hw + pw), -0.4, ph);
     }
   }
@@ -809,23 +835,18 @@ export function buildMeshes(
     // lower road pulled the terrain down.
     if (isRoad) {
       const ecol = srgb(s.color, e.tint * 0.6);
-      const st0 = L0.set(LOD0_ONLY, 'skirt');
       for (const side of [-1, 1]) {
-        let pt = -1, pb = -1;
+        const pts: number[] = [];
         for (let k = 0; k < rows.length; k++) {
           if (!keepAll[k]) continue;
           const r = rows[k];
           const ex = r.x + r.lx * s.hw * side, ez = r.z + r.lz * s.hw * side;
           const h = H(r.seg, ex, ez) - (r.sink ? SINK : 0);
           const ll = Math.hypot(r.lx, r.lz) || 1;
-          const ux = (r.lx / ll) * side, uz = (r.lz / ll) * side;
-          const t = L0.v(ex, h, ez, ux, 0.3, uz, ecol);
-          const bt = L0.v(ex + ux * 0.06, h - SKIRT_D, ez + uz * 0.06, ux, 0.3, uz, ecol);
-          if (pt >= 0) L0.quad(pt, t, pb, bt, ux, 0, uz);
-          pt = t; pb = bt;
+          pts.push(ex, ez, h, (r.lx / ll) * side, (r.lz / ll) * side);
         }
+        skirtJobs.push({ pts, col: ecol });
       }
-      L0.restore(st0);
     }
     if (e.chain === 'tunnel') tube(e, rows);
     if (tunnelSegs.length) overTrench(e, rows);
@@ -848,7 +869,9 @@ export function buildMeshes(
       }
       if (!over) continue;
       const th = 0.7;
+      const st0 = st.set(LOD_BOTH, 'trench');
       loft(st, [a, c], [[-s.hw, 0, -s.hw, -th, -1, 0], [-s.hw, -th, s.hw, -th, 0, -1], [s.hw, -th, s.hw, 0, 1, 0]], concrete);
+      st.restore(st0);
       // a car deck over the open trench gets parapets (where nothing drivable continues beside it)
       if (s.kind === 'road' && s.drivable) for (const side of [-1, 1]) parapet(e, [a, c], side, th);
     }
@@ -862,19 +885,20 @@ export function buildMeshes(
   function tube(e: Edge, rows: Row[]) {
     const W = e.style.hw + 1, T = 0.4, CH = TUBE_H - T;
     const hw = e.style.hw;
-    loft(tb, rows, [
+    // LOD1: only the top of the lid (visible from above where the tube is not covered)
+    lodLoft(tb, rows, [-W - T, W + T], [
       [-W, CH, W, CH, 0, -1],
       [W + T, CH + T, -W - T, CH + T, 0, 1],
-    ], white);
+    ], [[W + T, CH + T, -W - T, CH + T, 0, 1]], white, 'tube');
     // kerb strip + walls per side, only where no other road (twin tube, slip road) shares the space;
     // the walls are solid (the car cannot leave the tube sideways into the cutting)
     for (const sd of [-1, 1]) {
       for (const run of freeRuns(e, rows, sd, [hw + 0.05, W, W + T + 0.3])) {
-        loft(tb, run, [
+        lodLoft(tb, run, [sd * hw, sd * (W + T)], [
           [sd * hw, 0, sd * W, 0, 0, 1],
           [sd * W, 0, sd * W, CH, -sd, 0],
           [sd * (W + T), 0, sd * (W + T), CH + T, sd, 0],
-        ], white);
+        ], null, white, 'tube');
         rowPrisms(run, sd * W, sd * (W + T), -0.5, TUBE_H);
       }
     }
@@ -950,39 +974,48 @@ export function buildMeshes(
     }
   }
 
-  function bridgeStructure(e: Edge, rows: Row[]) {
+  function bridgeStructure(e: Edge, rows: Row[], drop1: boolean) {
     const hw = e.style.hw;
     if (e.chain === 'pier') {
       const th = 0.35;
-      loft(st, rows, [[-hw, 0, -hw, -th, -1, 0], [-hw, -th, hw, -th, 0, -1], [hw, -th, hw, 0, 1, 0]], srgb(0x6a5038));
+      const prof = [[-hw, 0, -hw, -th, -1, 0], [-hw, -th, hw, -th, 0, -1], [hw, -th, hw, 0, 1, 0]];
+      lodLoft(st, rows, [-hw, hw], prof, prof, srgb(0x6a5038), 'pier');
+      const st0 = st.set(LOD0_ONLY, 'pier');
       posts(e, rows, 3, 0.2, srgb(0x5a4430), true);
+      st.restore(st0);
       return;
     }
     const th = deckThickness(e.style);
     if (e.style.kind !== 'path') {
-      // deck slab (always) + a parapet per side where the deck edge is not joined by another deck
-      loft(st, rows, [[-hw, 0, -hw, -th, -1, 0], [-hw, -th, hw, -th, 0, -1], [hw, -th, hw, 0, 1, 0]], concrete);
+      // deck slab (always) + a parapet per side where the deck edge is not joined by another deck;
+      // LOD1: the slab's bottom only (the LOD1 parapet reaches down to the deck bottom)
+      lodLoft(st, rows, [-hw, hw], [[-hw, 0, -hw, -th, -1, 0], [-hw, -th, hw, -th, 0, -1], [hw, -th, hw, 0, 1, 0]], [[-hw, -th, hw, -th, 0, -1]], concrete, 'deck');
       for (const side of [-1, 1]) parapet(e, rows, side, th);
     } else {
       const t2 = th;
-      loft(st, rows, [
+      const prof = [
         [-hw, 0, -hw, -t2, -1, 0],
         [-hw, -t2, hw, -t2, 0, -1],
         [hw, -t2, hw, 0, 1, 0],
-      ], railingCol);
+      ];
+      lodLoft(st, rows, [-hw, hw], prof, drop1 ? null : prof, railingCol, 'deck');
       for (const sd of [-1, 1]) {
         for (const run of freeRuns(e, rows, sd, [hw + 0.05, hw + 0.2])) {
-          loft(st, run, [
+          lodLoft(st, run, [sd * (hw - 0.03), sd * (hw + 0.03)], [
             [sd * (hw - 0.03), 1.05, sd * (hw + 0.03), 1.05, 0, 1],
             [sd * (hw + 0.03), 1.05, sd * (hw + 0.03), 0.97, sd, 0],
             [sd * (hw - 0.03), 0.97, sd * (hw - 0.03), 1.05, -sd, 0],
-          ], railingCol);
+          ], null, railingCol, 'railing');
+          const st0 = st.set(LOD0_ONLY, 'railing');
           posts(e, run, 2, 0.05, railingCol, false, [sd]);
+          st.restore(st0);
           rowPrisms(run, sd * (hw - 0.04), sd * (hw + 0.1), -0.3, 1.05);
         }
       }
     }
+    const st0 = st.set(drop1 ? LOD0_ONLY : LOD_BOTH, 'pillar');
     pillars(e, rows, th);
+    st.restore(st0);
   }
 
   /** small square posts at both edges every `step` m (railings / pier piles) */
@@ -1004,7 +1037,7 @@ export function buildMeshes(
             y0 = (g === g ? Math.min(g, h - 0.5) : h - 2) - 0.5;
             y1 = h - 0.05;
           }
-          box(st, px, pz, ux, uz, w, w, y0, y1, col);
+          box(st, px, pz, ux, uz, w, w, y0, y1, col, false);
         }
         next += step;
       }
@@ -1025,7 +1058,7 @@ export function buildMeshes(
           const bottom = h - th;
           if (g === g && bottom - g > 1.5) {
             const ll = Math.hypot(a.lx, a.lz) || 1;
-            box(st, x, z, a.lx / ll, a.lz / ll, Math.min(hw * 1.2, 5), 1.0, g - 1.5, bottom, concrete);
+            box(st, x, z, a.lx / ll, a.lz / ll, Math.min(hw * 1.2, 5), 1.0, g - 1.5, bottom, concrete, false);
           }
         }
         next += step;
@@ -1033,8 +1066,8 @@ export function buildMeshes(
     }
   }
 
-  /** vertical box centred at (x,z): `wl` along lateral (ux,uz), `wa` along the road; 4 sides + top */
-  function box(mb: MB, x: number, z: number, ux: number, uz: number, wl: number, wa: number, y0: number, y1: number, col: THREE.Color) {
+  /** vertical box centred at (x,z): `wl` along lateral (ux,uz), `wa` along the road; 4 sides + top (unless hidden under a deck / beam) */
+  function box(mb: MB, x: number, z: number, ux: number, uz: number, wl: number, wa: number, y0: number, y1: number, col: THREE.Color, top = true) {
     const ax = -uz, az = ux;
     const hl = wl / 2, ha = wa / 2;
     const cx = [x - ux * hl - ax * ha, x + ux * hl - ax * ha, x + ux * hl + ax * ha, x - ux * hl + ax * ha];
@@ -1050,6 +1083,7 @@ export function buildMeshes(
       const d = mb.v(cx[k2], y1, cz[k2], fx, 0, fz, col);
       mb.quad(a, b2, c, d, fx, 0, fz);
     }
+    if (!top) return;
     const t0 = mb.v(cx[0], y1, cz[0], 0, 1, 0, col), t1 = mb.v(cx[1], y1, cz[1], 0, 1, 0, col);
     const t2 = mb.v(cx[2], y1, cz[2], 0, 1, 0, col), t3 = mb.v(cx[3], y1, cz[3], 0, 1, 0, col);
     mb.quad(t0, t1, t3, t2, 0, 1, 0);
@@ -1076,7 +1110,7 @@ export function buildMeshes(
     const flush = () => {
       if (run.length >= 2)
         for (const g of [-0.7175, 0.7175])
-          loftSmooth(st, run, [[g - 0.036, 0.02, -1, 0.2], [g - 0.036, 0.17, -0.6, 0.8], [g + 0.036, 0.17, 0.6, 0.8], [g + 0.036, 0.02, 1, 0.2]], railCol);
+          lodLoft(st, run, [g], [[g - 0.036, 0.02, -1, 0.2], [g - 0.036, 0.17, -0.6, 0.8], [g + 0.036, 0.17, 0.6, 0.8], [g + 0.036, 0.02, 1, 0.2]], null, railCol, 'rails', true);
       run = [];
     };
     for (const r of rows) {
@@ -1114,10 +1148,9 @@ export function buildMeshes(
       normalAt(seg, nd.x, nd.z, hc, true);
       const c0 = L0.v(nd.x, hc, nd.z, nrm[0], nrm[1], nrm[2], col);
       const deadEnd = nd.ends.length === 1 && !e.chain && e.style.kind === 'road';
-      const capSk = SKIRT_D;
       const ecol = srgb(e.style.color, e.tint * 0.6);
       const ring: number[] = [];
-      const skT: number[] = [], skB: number[] = [];
+      const sk: number[] = [];
       // half disc beyond the end (the ribbon itself covers the other half)
       const a0 = Math.atan2(oz2, ox2) - Math.PI / 2;
       const hs = discSteps >> 1;
@@ -1128,18 +1161,21 @@ export function buildMeshes(
         const h = hAt(x, z);
         normalAt(seg, x, z, h, true);
         ring.push(L0.v(x, h, z, nrm[0], nrm[1], nrm[2], col));
-        if (deadEnd) {
-          skT.push(L0.v(x, h, z, ca, 0.3, sa, ecol));
-          skB.push(L0.v(x + ca * 0.06, h - capSk, z + sa * 0.06, ca, 0.3, sa, ecol));
-        }
+        if (deadEnd) sk.push(x, z, h, ca, sa);
       }
-      for (let k = 0; k < hs; k++) {
-        L0.tri(c0, ring[k], ring[k + 1], 0, 1, 0);
-        if (deadEnd) {
-          const a = a0 + ((k + 0.5) / hs) * Math.PI;
-          L0.quad(skT[k], skT[k + 1], skB[k], skB[k + 1], Math.cos(a), 0, Math.sin(a));
-        }
+      // LOD1: a 2-segment half disc (both versions in the node's LOD cell); paths too narrow for LOD1: none
+      const drop1 = e.style.kind === 'path' && 2 * hw < LOD1_MIN_PATH_W;
+      const cell = L0.cellAt(nd.x, nd.z);
+      const st0 = L0.set(LOD0_ONLY, 'cap', drop1 ? -1 : cell);
+      for (let k = 0; k < hs; k++) L0.tri(c0, ring[k], ring[k + 1], 0, 1, 0);
+      if (!drop1) {
+        L0.set(LOD1_ONLY, 'cap', cell);
+        const h2 = hs >> 1;
+        L0.tri(c0, ring[0], ring[h2], 0, 1, 0);
+        L0.tri(c0, ring[h2], ring[hs], 0, 1, 0);
       }
+      if (deadEnd) skirtJobs.push({ pts: sk, col: ecol });
+      L0.restore(st0);
     }
   }
 
@@ -1153,19 +1189,28 @@ export function buildMeshes(
     const P = p.pts;
     const ids: number[] = [];
     for (let k = 0; k < m; k++) ids.push(L0.v(P[k * 6], P[k * 6 + 2], P[k * 6 + 1], P[k * 6 + 3], P[k * 6 + 4], P[k * 6 + 5], col));
+    // LOD1: every other arc point (both versions in the corner's LOD cell)
+    const drop1 = e.style.kind === 'path' && 2 * e.style.hw < LOD1_MIN_PATH_W;
+    const cell = L0.cellAt(P[0], P[1]);
+    const st0 = L0.set(LOD0_ONLY, 'fillet', drop1 ? -1 : cell);
     for (let k = 1; k < m - 1; k++) L0.tri(ids[0], ids[k], ids[k + 1], 0, 1, 0);
+    if (!drop1) {
+      L0.set(LOD1_ONLY, 'fillet', cell);
+      const sub: number[] = [ids[0], ids[1]];
+      for (let k = p.arc0; k < p.arc1; k += 2) sub.push(ids[k]);
+      sub.push(ids[p.arc1], ids[m - 1]);
+      for (let k = 1; k < sub.length - 1; k++) if (sub[k] !== sub[k + 1]) L0.tri(sub[0], sub[k], sub[k + 1], 0, 1, 0);
+    }
+    L0.restore(st0);
     const cx = P[0], cz = P[1];
-    let pt = -1, pb = -1;
+    const sk: number[] = [];
     for (let k = p.arc0; k <= p.arc1; k++) {
       const x = P[k * 6], z = P[k * 6 + 1], h = P[k * 6 + 2];
-      let ux = x - cx, uz = z - cz;
+      const ux = x - cx, uz = z - cz;
       const l = Math.hypot(ux, uz) || 1;
-      ux /= l; uz /= l;
-      const t = L0.v(x, h, z, ux, 0.3, uz, fcol);
-      const bt = L0.v(x + ux * 0.06, h - SKIRT_D, z + uz * 0.06, ux, 0.3, uz, fcol);
-      if (pt >= 0) L0.quad(pt, t, pb, bt, ux, 0, uz);
-      pt = t; pb = bt;
+      sk.push(x, z, h, ux / l, uz / l);
     }
+    skirtJobs.push({ pts: sk, col: fcol });
   }
 
   // ───────────── shoulders (verge strips) + guard rails ─────────────
@@ -1174,14 +1219,16 @@ export function buildMeshes(
   q.ensureLattice();
   const msLattice = performance.now() - tLat;
   const sh = (globalThis as { __roadsNoShoulders?: boolean }).__roadsNoShoulders
-    ? { tris: new Float32Array(0), n: 0, rails: [], ms: 0, msProbe: 0, probes: 0 }
+    ? { tris: new Float32Array(0), n: 0, vis: new Float32Array(0), nVis: 0, rails: [], ms: 0, msProbe: 0, probes: 0 }
     : buildShoulders(net, q, { cell: opts.cell, discSteps, rowsOf: (e) => makeRows(e, 0, e.n - 1), fillets: fil.polys });
   q.setShoulders(sh.tris, sh.n);
+  emitSkirts();
   {
     // shared vertices (exactly equal coordinates), smooth normals
     const vc = srgb(VERGE_COLOR);
-    const T = sh.tris;
-    const nT = sh.n;
+    // (drawn strips: sh.vis; the physical ones, sh.tris, went to the queries above)
+    const T = sh.vis;
+    const nT = sh.nVis;
     const vid = new Int32Array(nT * 3);
     const map = new Map<number, number>();
     const vp: number[] = [];
@@ -1213,7 +1260,9 @@ export function buildMeshes(
       const l = Math.hypot(nx, ny, nz) || 1;
       L0.v(vp[v * 3], vp[v * 3 + 2], vp[v * 3 + 1], nx / l, l > 1e-9 ? ny / l : 1, nz / l, vc);
     }
+    const st0 = L0.set(LOD0_ONLY, 'shoulder');
     for (let t = 0; t < nT; t++) if (keep[t]) L0.tri(base + vid[t * 3], base + vid[t * 3 + 1], base + vid[t * 3 + 2], 0, 1, 0);
+    L0.restore(st0);
     // guard rails: W-beam (a bent plate) on posts every 4 m, 0.35–0.5 m beside the edge
     const gc = srgb(GUARD_COLOR);
     const inB = (x: number, z: number) => x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ;
@@ -1229,8 +1278,9 @@ export function buildMeshes(
       const railRun = (rr: (Row & { g: number })[]) => {
         for (const r of rr) if (r.g === undefined) r.g = r.h - 0.3;
         rowPrisms(rr, 0.3, 0.5, -1.0, 0.8);
-        // beam: front + back faces and a top lip
-        loft(st, rr, [[0.36, 0.5, 0.36, 0.75, -1, 0], [0.36, 0.75, 0.42, 0.75, 0, 1], [0.42, 0.75, 0.42, 0.5, 1, 0], [0.42, 0.5, 0.36, 0.5, 0, -1]], gc);
+        // beam: front + back faces and a top lip (its underside is never seen); LOD1: the front face
+        lodLoft(st, rr, [0.36, 0.42], [[0.36, 0.5, 0.36, 0.75, -1, 0], [0.36, 0.75, 0.42, 0.75, 0, 1], [0.42, 0.75, 0.42, 0.5, 1, 0]], [[0.36, 0.5, 0.36, 0.75, -1, 0]], gc, 'guardBeam');
+        const st0 = st.set(LOD0_ONLY, 'guardPost');
         let acc = 0;
         for (let k = 0; k < rr.length; k++) {
           if (k > 0) acc += Math.hypot(rr[k].x - rr[k - 1].x, rr[k].z - rr[k - 1].z);
@@ -1240,6 +1290,7 @@ export function buildMeshes(
             box(st, r.x + r.lx * 0.46, r.z + r.lz * 0.46, r.lx, r.lz, 0.1, 0.1, r.g - 0.3, r.h + 0.7, gc);
           }
         }
+        st.restore(st0);
       };
       // (one point beyond the core on either side: the neighbour chunk continues the rail, no gap)
       const inK = (k: number) => k >= 0 && k < m && inB(P[k * 6], P[k * 6 + 1]);
@@ -1252,53 +1303,74 @@ export function buildMeshes(
     }
   }
 
+  function emitSkirts() {
+    const st0 = L0.set(LOD0_ONLY, 'skirt');
+    const sHit = makeGroundHit();
+    const needed = (x: number, z: number, h: number, ux: number, uz: number) => {
+      const px = x + ux * 0.1, pz = z + uz * 0.1;
+      if (q.sample(px, pz, sHit, h - 0.3) && Math.abs(sHit.height - h) < 0.3) return false;
+      const g = q.groundAt(px, pz);
+      return !(g === g) || g < h - SKIRT_FLUSH;
+    };
+    for (const { pts: S, col } of skirtJobs) {
+      const n = S.length / 5;
+      if (n < 2) continue;
+      const nv = new Uint8Array(n);
+      for (let k = 0; k < n; k++) nv[k] = needed(S[k * 5], S[k * 5 + 1], S[k * 5 + 2], S[k * 5 + 3], S[k * 5 + 4]) ? 1 : 0;
+      const sp = new Uint8Array(n - 1);
+      for (let k = 0; k + 1 < n; k++) {
+        const a = k * 5, c = a + 5;
+        sp[k] = nv[k] || nv[k + 1] || needed((S[a] + S[c]) / 2, (S[a + 1] + S[c + 1]) / 2, (S[a + 2] + S[c + 2]) / 2, (S[a + 3] + S[c + 3]) / 2, (S[a + 4] + S[c + 4]) / 2) ? 1 : 0;
+      }
+      const top = new Int32Array(n).fill(-1), bot = new Int32Array(n);
+      const vert = (k: number) => {
+        if (top[k] < 0) {
+          const o = k * 5, x = S[o], z = S[o + 1], h = S[o + 2], ux = S[o + 3], uz = S[o + 4];
+          top[k] = L0.v(x, h, z, ux, 0.3, uz, col);
+          bot[k] = L0.v(x + ux * 0.06, h - SKIRT_D, z + uz * 0.06, ux, 0.3, uz, col);
+        }
+      };
+      for (let k = 0; k + 1 < n; k++) {
+        if (!(sp[k] || (k > 0 && sp[k - 1]) || (k + 2 < n && sp[k + 1]))) continue;
+        vert(k); vert(k + 1);
+        const ux = S[k * 5 + 3] + S[k * 5 + 8], uz = S[k * 5 + 4] + S[k * 5 + 9];
+        L0.quad(top[k], top[k + 1], bot[k], bot[k + 1], ux, 0, uz);
+      }
+    }
+    L0.restore(st0);
+  }
+
   // ───────────── assemble ─────────────
   const group = new THREE.Group();
   group.name = 'roads';
   const mats = roadLayerMaterials();
-  let vertices = 0, triangles = 0;
-  for (let l = 0; l < N_LAYERS; l++) {
-    const g = layers[l].geometry();
-    if (!g) continue;
-    vertices += layers[l].nv;
-    triangles += layers[l].ni / 3;
-    const mesh = new THREE.Mesh(g, mats[l]);
+  let vertices = 0;
+  const cats: Record<string, [number, number]> = {};
+  const add = (mb: MB, mat: THREE.Material, name: string, setup: (m: THREE.Mesh) => void) => {
+    const r = mb.geometry();
+    if (!r) return;
+    vertices += mb.nv;
+    mb.catStats(cats);
+    const mesh = new THREE.Mesh(r.g, mat);
     mesh.position.set(ox, 0, oz);
-    mesh.receiveShadow = true;
-    mesh.name = `roads-L${l}`;
-    mesh.renderOrder = l;
+    mesh.name = name;
+    setup(mesh);
+    lod.attach(mesh, r.buckets);
     group.add(mesh);
-  }
-  const tg = tb.geometry();
-  if (tg) {
-    vertices += tb.nv;
-    triangles += tb.ni / 3;
-    const mesh = new THREE.Mesh(tg, tunnelMaterial());
-    mesh.position.set(ox, 0, oz);
-    mesh.castShadow = true;
-    mesh.receiveShadow = false;
-    mesh.name = 'road-tunnels';
-    group.add(mesh);
-  }
-  const lg = tl.geometry();
-  if (lg) {
-    const mesh = new THREE.Mesh(lg, tunnelLightMaterial());
-    mesh.position.set(ox, 0, oz);
-    mesh.name = 'road-tunnel-lights';
-    group.add(mesh);
-  }
-  const sg = st.geometry();
-  if (sg) {
-    vertices += st.nv;
-    triangles += st.ni / 3;
-    const mesh = new THREE.Mesh(sg, structureMaterial());
-    mesh.position.set(ox, 0, oz);
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    mesh.name = 'road-structures';
-    group.add(mesh);
-  }
+  };
+  for (let l = 0; l < N_LAYERS; l++)
+    add(layers[l], mats[l], `roads-L${l}`, (m) => { m.receiveShadow = true; m.renderOrder = l; });
+  add(tb, tunnelMaterial(), 'road-tunnels', (m) => { m.castShadow = true; m.receiveShadow = false; });
+  add(tl, tunnelLightMaterial(), 'road-tunnel-lights', () => {});
+  add(st, structureMaterial(), 'road-structures', (m) => { m.castShadow = true; m.receiveShadow = true; });
+  let tri0 = 0, tri1 = 0;
+  for (const c in cats) { tri0 += cats[c][0]; tri1 += cats[c][1]; }
   group.updateMatrixWorld(true);
   if ((globalThis as { __roadsShDbg?: boolean }).__roadsShDbg) console.log(`shoulders: ${sh.probes} probes ${sh.msProbe.toFixed(1)} ms of ${sh.ms.toFixed(1)} ms; lattice ${msLattice.toFixed(1)} ms`);
-  return { group, stats: { vertices, triangles, shoulderTris: sh.n, railRuns: sh.rails.length, msShoulders: sh.ms }, barriers };
+  return {
+    group,
+    stats: { vertices, triangles: tri0, trianglesLod1: tri1, cats, shoulderTris: sh.n, railRuns: sh.rails.length, msShoulders: sh.ms },
+    barriers,
+    lod,
+  };
 }

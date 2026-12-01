@@ -2,10 +2,10 @@
  * The height of airport pavement: one position-based function h(x, z) shared by every runway,
  * taxiway and apron, computed identically by every chunk that sees a point.
  *
- *  1. H(x, z): a heavily low-passed DEM. Raw DEM samples on a world-aligned 20 m lattice are
+ *  1. H(x, z): a heavily low-passed DEM. Raw DEM samples on a world-aligned 40 m lattice are
  *     averaged with a separable Gaussian (σ = 130 m, normalised convolution; samples near dataset
- *     runways weigh 1, others 0.15 so hills beside an airport do not lift its runways) onto a
- *     world-aligned 40 m node lattice, which is evaluated as a uniform cubic B-spline (C², with
+ *     runways weigh 1, others 0.15 so hills beside an airport do not lift its runways) into node
+ *     values on the same lattice, which is evaluated as a uniform cubic B-spline (C², with
  *     analytic gradient). A node only depends on DEM samples within 3σ = 390 m of it, always in
  *     a fixed order, so two chunks compute bit-identical nodes wherever both have them (each
  *     chunk has the DEM of itself ± 1 tile, far more than the ~600 m it needs).
@@ -19,7 +19,7 @@ import type { ElevationSource } from '../../data/elevation';
 import type { RunwayGeo } from './runways';
 
 export const NODE = 40;
-const DS = 20;
+const DS = 40;
 const SIGMA = 130;
 const K = Math.ceil((3 * SIGMA) / DS);
 const KER = (() => {

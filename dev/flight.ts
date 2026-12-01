@@ -73,7 +73,7 @@ function groundTexture(): THREE.CanvasTexture {
   return t;
 }
 const grass = new THREE.Mesh(new THREE.PlaneGeometry(20000, 20000).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ map: groundTexture(), roughness: 1 }));
-grass.position.y = elev - 0.02;
+grass.position.y = elev - 0.12;
 grass.receiveShadow = true;
 scene.add(grass);
 function runwayTexture(): THREE.CanvasTexture {
@@ -98,7 +98,7 @@ function runwayTexture(): THREE.CanvasTexture {
   return t;
 }
 const rwy = new THREE.Mesh(new THREE.PlaneGeometry(44, 3000).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ map: runwayTexture(), roughness: 0.9 }));
-rwy.position.y = elev + 0.01;
+rwy.position.y = elev + 0.03;
 rwy.receiveShadow = true;
 scene.add(rwy);
 // hangars / boxes for scale

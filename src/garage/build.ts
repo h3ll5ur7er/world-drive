@@ -31,9 +31,9 @@ export function buildTuning(car: CarModel, up: UpgradeLevels): VehicleTuning {
   const e = lv(up.engine);
   if (e > 0) {
     const f = ENGINE_TORQUE[e];
-    // more power from the mid-range up; the launch (traction-limited anyway) stays as it was
+    // more power in the upper half of the rev range; the launch (traction-limited anyway) stays as it was
     o.torqueCurve = base.torqueCurve.map(([r, nm]) => {
-      const k = 1 + (f - 1) * smooth(1500, 3500, r);
+      const k = 1 + (f - 1) * smooth(0.45 * spec.redlineRpm, 0.7 * spec.redlineRpm, r);
       return [r, Math.round(nm * k * 10) / 10] as [number, number];
     });
     o.clutchMaxTorque = base.clutchMaxTorque * f;

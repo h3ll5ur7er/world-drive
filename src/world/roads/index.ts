@@ -16,6 +16,7 @@ import type { EdgeInput } from '../graph';
 import { buildGraphEdges } from './graphExport';
 import { HeightField } from './heightField';
 import { buildFillets, buildMeshes } from './mesh';
+import type { RoadLod } from './lod';
 import { RoadNet } from './network';
 import { stitchRoads } from './stitch';
 import { RoadQueries } from './spatial';
@@ -55,6 +56,13 @@ export interface RoadChunk {
   readonly barriers?: import('../../core/types').PrismCollider[];
   /** Centrelines of this chunk for the routable world graph (see world/graph.ts). Optional until implemented. */
   graphEdges?(): import('../graph').EdgeInput[];
+  /**
+   * Distance LOD of the meshes. Nothing to call per frame: each road mesh picks full detail for the
+   * parts of the chunk within ~230 m of the camera (170 m at 'low') and the decimated version beyond,
+   * in its own onBeforeRender. `setLod(0 | 1)` forces one level for the whole chunk, `setLod(null)`
+   * returns to distance-based selection. Optional.
+   */
+  setLod?(level: 0 | 1 | null): void;
   dispose(): void;
 }
 
@@ -69,7 +77,10 @@ export interface RoadBuildStats {
   edges: number;
   segments: number;
   vertices: number;
+  /** triangles at full detail (LOD0) / all-distant (LOD1), and per category [LOD0, LOD1] */
   triangles: number;
+  trianglesLod1: number;
+  cats: Record<string, [number, number]>;
   /** shoulder (verge strip) triangles, guard-rail runs, barrier prisms, ms in the shoulder pass (part of msMesh) */
   shoulderTris: number;
   railRuns: number;
@@ -99,7 +110,7 @@ class RoadChunkImpl implements RoadChunk {
   /** bridge parapets / railings, guard rails, tunnel walls + portals (see mesh.ts) */
   barriers: PrismCollider[] = [];
 
-  constructor(group: THREE.Group, net: RoadNet, q: RoadQueries, stats: RoadBuildStats, classOf: RoadClass[]) {
+  constructor(group: THREE.Group, net: RoadNet, q: RoadQueries, stats: RoadBuildStats, classOf: RoadClass[], readonly lod: RoadLod) {
     this.group = group;
     this.net = net;
     this.queries = q;
@@ -166,6 +177,12 @@ class RoadChunkImpl implements RoadChunk {
     return this.graphCache;
   }
 
+  setLod(level: 0 | 1 | null): void {
+    this.lod.setForced(level);
+    // (meshes recompose on their next draw; also now, for code that reads the geometry)
+    this.group.traverse((o) => (o.userData.lodCompose as (() => void) | undefined)?.());
+  }
+
   dispose(): void {
     this.queries.lid?.dispose();
     this.group.traverse((o) => {
@@ -203,7 +220,7 @@ export function buildRoadChunk(
   const cell = opts.terrainCellSize;
   const q = new RoadQueries(net, fil.tris, { cell });
   const t3 = performance.now();
-  const { group, stats, barriers } = buildMeshes(net, q, fil, { quality: opts.quality, cell });
+  const { group, stats, barriers, lod } = buildMeshes(net, q, fil, { quality: opts.quality, cell });
   const t4 = performance.now();
   // class per edge (for RoadSpawn)
   const classOf: RoadClass[] = net.edges.map((e) => edgeClass(e.style.key));
@@ -218,12 +235,14 @@ export function buildRoadChunk(
     segments: net.nSeg,
     vertices: stats.vertices,
     triangles: stats.triangles,
+    trianglesLod1: stats.trianglesLod1,
+    cats: stats.cats,
     shoulderTris: stats.shoulderTris,
     railRuns: stats.railRuns,
     barriers: barriers.length,
     msShoulders: stats.msShoulders,
   };
-  const rc = new RoadChunkImpl(group, net, q, st, classOf);
+  const rc = new RoadChunkImpl(group, net, q, st, classOf, lod);
   rc.leftHandTraffic = opts.leftHandTraffic === true;
   rc.barriers = barriers;
   return rc;

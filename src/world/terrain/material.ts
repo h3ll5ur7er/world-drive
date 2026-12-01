@@ -192,18 +192,16 @@ uniform float uGrain;
   return m;
 }
 
-export function makeFarMaterial(u: TerrainUniforms): THREE.MeshStandardMaterial {
-  const m = new THREE.MeshStandardMaterial({ roughness: 1, metalness: 0, color: 0xffffff });
-  m.onBeforeCompile = (shader) => {
-    patchCommon(shader, u);
-    shader.uniforms.uMask = u.uMask;
-    shader.uniforms.uMaskOrigin = u.uMaskOrigin;
-    shader.uniforms.uChunkSize = u.uChunkSize;
-    shader.uniforms.uCurv = u.uCurv;
-    shader.vertexShader = shader.vertexShader
-      .replace(
-        '#include <common>',
-        `#include <common>
+/** Far vertex shader: earth curvature + sink under loaded near chunks (shared by the far material and its overdraw probe). */
+function patchFarVertex(shader: THREE.WebGLProgramParametersWithUniforms, u: TerrainUniforms): void {
+  shader.uniforms.uMask = u.uMask;
+  shader.uniforms.uMaskOrigin = u.uMaskOrigin;
+  shader.uniforms.uChunkSize = u.uChunkSize;
+  shader.uniforms.uCurv = u.uCurv;
+  shader.vertexShader = shader.vertexShader
+    .replace(
+      '#include <common>',
+      `#include <common>
 uniform sampler2D uMask;
 uniform vec2 uMaskOrigin;
 uniform float uChunkSize;
@@ -213,10 +211,10 @@ float terrMask(vec2 p) {
   if (ip.x < 0 || ip.y < 0 || ip.x >= ${MASK_N} || ip.y >= ${MASK_N}) return 0.0;
   return texelFetch(uMask, ip, 0).r;
 }`,
-      )
-      .replace(
-        '#include <project_vertex>',
-        `{
+    )
+    .replace(
+      '#include <project_vertex>',
+      `{
   vec4 tw = modelMatrix * vec4(transformed, 1.0);
   vec2 mc = (tw.xz - uMaskOrigin) / uChunkSize;
   const float E = 0.01;
@@ -225,7 +223,25 @@ float terrMask(vec2 p) {
   transformed.y -= dot(d, d) * uCurv + inside * 400.0;
 }
 #include <project_vertex>`,
-      );
+    );
+}
+
+/** Diagnostics: flat additive material with the real far vertex shader, to count rasterised far fragments. */
+export function makeFarOverdrawMaterial(u: TerrainUniforms): THREE.MeshBasicMaterial {
+  const m = new THREE.MeshBasicMaterial({
+    color: new THREE.Color().setRGB(1 / 255, 1 / 255, 1 / 255, THREE.LinearSRGBColorSpace),
+    blending: THREE.AdditiveBlending, depthTest: false, depthWrite: false, transparent: true, fog: false, toneMapped: false,
+  });
+  m.onBeforeCompile = (shader) => patchFarVertex(shader, u);
+  m.customProgramCacheKey = () => 'wd-terrain-far-od';
+  return m;
+}
+
+export function makeFarMaterial(u: TerrainUniforms): THREE.MeshStandardMaterial {
+  const m = new THREE.MeshStandardMaterial({ roughness: 1, metalness: 0, color: 0xffffff });
+  m.onBeforeCompile = (shader) => {
+    patchCommon(shader, u);
+    patchFarVertex(shader, u);
     shader.fragmentShader = shader.fragmentShader.replace(
       '#include <map_fragment>',
       `#ifdef USE_MAP
