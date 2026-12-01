@@ -155,6 +155,7 @@ if (lineup) {
       plane.placeInAir(0, elev + 600, 600, 0, spec.cruiseSpeed * 0.8);
       plane.model.quat.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, -1), 0.5));
       plane.model.prevQuat.copy(plane.model.quat);
+      plane.model.captureHolds();
       break;
     case 'approach':
       plane.placeInAir(0, elev + 90, 3200, 0, vs * 1.3, { gearDown: true, flaps: 3 });

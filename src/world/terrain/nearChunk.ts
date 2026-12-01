@@ -6,9 +6,58 @@ import * as THREE from 'three';
 import { CHUNK_ZOOM, type Bounds2, type GeoFrame } from '../../core/geo';
 import { Surface, type GroundHit } from '../../core/types';
 import type { ElevationSource } from '../../data/elevation';
-import { buildGridGeometry, disposeGridGeometry } from './grid';
+import { buildGridGeometry, disposeGridGeometry, lodIndex } from './grid';
 import { TIER, TILE_PX, type ImageryService, type QueuedJob, type TileQueue } from './imagery';
 import { StorageTexture, type Uploader } from './texture';
+
+/**
+ * Conservative per-vertex sink for the stride-2 / stride-4 index buffers: for every coarse triangle the
+ * largest amount by which it rises above the full-resolution surface (checked at all full-res vertices it
+ * covers, which is exact for piecewise-linear surfaces sharing the a→d diagonal), applied to its vertices.
+ * Result: normalized uint16 pairs (stride 2, stride 4) in mm, incl. skirt vertices (copied from the edge).
+ */
+function computeLodSink(H: Float32Array, N: number): Uint16Array {
+  const V = N + 1, nGrid = V * V;
+  const out = new Uint16Array((nGrid + 4 * V) * 2);
+  const sink = new Float32Array(nGrid);
+  for (let si = 0; si < 2; si++) {
+    const s = si === 0 ? 2 : 4;
+    const M = N / s;
+    sink.fill(0);
+    for (let J = 0; J < M; J++)
+      for (let I = 0; I < M; I++) {
+        const a = J * s * V + I * s, b = a + s, c = a + s * V, d = c + s;
+        const ha = H[a], hb = H[b], hc = H[c], hd = H[d];
+        let m0 = 0, m1 = 0;
+        for (let j = 0; j <= s; j++)
+          for (let i = 0; i <= s; i++) {
+            const fu = i / s, fv = j / s;
+            const hf = H[a + j * V + i];
+            if (fu >= fv) {
+              const e = ha + (hb - ha) * fu + (hd - hb) * fv - hf;
+              if (e > m0) m0 = e;
+            }
+            if (fu <= fv) {
+              const e = ha + (hc - ha) * fv + (hd - hc) * fu - hf;
+              if (e > m1) m1 = e;
+            }
+          }
+        const m = m0 > m1 ? m0 : m1;
+        if (m > sink[a]) sink[a] = m;
+        if (m > sink[d]) sink[d] = m;
+        if (m0 > sink[b]) sink[b] = m0;
+        if (m1 > sink[c]) sink[c] = m1;
+      }
+    for (let v = 0; v < nGrid; v++) out[v * 2 + si] = Math.min(65535, Math.ceil(sink[v] * 1000));
+    for (let e = 0; e < 4; e++)
+      for (let k = 0; k <= N; k++) {
+        const i = e === 0 || e === 1 ? k : e === 2 ? 0 : N;
+        const j = e === 2 || e === 3 ? k : e === 0 ? 0 : N;
+        out[(nGrid + e * V + k) * 2 + si] = out[(j * V + i) * 2 + si];
+      }
+  }
+  return out;
+}
 
 /** Overlays are lifted by this much (m) so they win the depth test over coincident chunk triangles. */
 const OVERLAY_LIFT = 0.01;
@@ -117,6 +166,11 @@ export class NearChunk {
     this.heights = heights;
     this.hb = hb;
     const geo = buildGridGeometry(N, maxX - minX, hb, Math.max(30, cell * 4));
+    busy += performance.now() - tSlice;
+    await yieldToMain();
+    if (this.disposed) return;
+    tSlice = performance.now();
+    geo.setAttribute('lodSink', new THREE.BufferAttribute(computeLodSink(heights, N), 2, true));
     const mesh = new THREE.Mesh(geo, material);
     mesh.position.set((minX + maxX) / 2, 0, (minZ + maxZ) / 2);
     mesh.receiveShadow = true;
@@ -201,6 +255,7 @@ export class NearChunk {
     geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(P), 3));
     geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(P.length), 3));
     geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(U), 2));
+    geo.setAttribute('lodSink', new THREE.BufferAttribute(new Uint16Array(K.length * 2), 2, true)); // overlay never sinks
     geo.setIndex(new THREE.BufferAttribute(idx, 1));
     geo.computeBoundingBox();
     geo.computeBoundingSphere();
@@ -282,6 +337,22 @@ export class NearChunk {
       }
       on.needsUpdate = true;
     }
+  }
+
+  // ───────────────────────── render LOD ─────────────────────────
+
+  /** current render stride (1 = full grid, 2, 4); physics queries always use the full grid */
+  lod = 1;
+
+  setLod(stride: number): void {
+    if (stride === this.lod || !this.mesh) return;
+    this.lod = stride;
+    this.mesh.geometry.setIndex(lodIndex(this.N, stride));
+    (this.mesh.material.userData.lodSel as THREE.IUniform<THREE.Vector2>).value.set(stride === 2 ? 1 : 0, stride === 4 ? 1 : 0);
+  }
+
+  get renderTriangles(): number {
+    return this.mesh ? (this.mesh.geometry.index!.count / 3) | 0 : 0;
   }
 
   // ───────────────────────── queries ─────────────────────────

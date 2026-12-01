@@ -4038,11 +4038,11 @@
     display: none;
   }
   .wd-fl-panel {
-    left: 50%;
+    /* the left third belongs to the flight stick */
+    left: 34%;
     right: auto;
     top: calc(var(--sat) + 6px);
     bottom: auto;
-    transform: translateX(-50%);
     gap: 5px;
   }
   .wd-fl-pfd {
@@ -4065,7 +4065,10 @@
   }
   .wd-fl-strip {
     top: calc(var(--sat) + 172px);
-    width: min(440px, 46vw);
+    left: 34%;
+    transform: none;
+    align-items: flex-start;
+    width: min(440px, 50vw);
     min-width: 0;
     gap: 4px;
   }
@@ -4081,7 +4084,8 @@
     padding: 4px 10px;
   }
   .wd-fl-stall {
-    top: 56%;
+    top: 72%;
+    left: 52%;
     font-size: 22px;
   }
   .wd-fl-score,

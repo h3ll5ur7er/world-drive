@@ -12,8 +12,8 @@ const frame = new GeoFrame(BRN.lat, BRN.lon);
 const Z = CHUNK_ZOOM;
 const demH = (x: number, z: number) => 509 + 0.012 * x - 0.008 * z + 2.5 * Math.sin(x / 140) * Math.cos(z / 190) + 0.6 * Math.sin(x / 23 + z / 31);
 
-const es = new ElevationSource(frame);
-{
+function synthDem(frame: GeoFrame, demH: (x: number, z: number) => number): ElevationSource {
+  const es = new ElevationSource(frame);
   const ts = es.tileSize;
   const pxPerMerc = 2 ** Z * ts;
   const t = frame.tileAt(0, 0, Z);
@@ -26,12 +26,14 @@ const es = new ElevationSource(frame);
       }
       (es as any).tiles.set(tileKey(Z, tx, ty), { z: Z, x: tx, y: ty, size: ts, data, min: 0, max: 0 });
     }
+  return es;
 }
+const es = synthDem(frame, demH);
 
 const rw = runwayGeo(BRN, 0, frame);
 
-function emptyChunk(tx: number, ty: number, lines: LineFeature[] = []): VectorChunk {
-  return { z: Z, tx, ty, bounds: frame.tileBounds(Z, tx, ty), roads: [], buildings: [], landcover: [], landuse: [], water: [], waterways: [], places: [], aeroways: [], aerowayLines: lines, aerodromes: [] };
+function emptyChunk(tx: number, ty: number, lines: LineFeature[] = [], fr: GeoFrame = frame): VectorChunk {
+  return { z: Z, tx, ty, bounds: fr.tileBounds(Z, tx, ty), roads: [], buildings: [], landcover: [], landuse: [], water: [], waterways: [], places: [], aeroways: [], aerowayLines: lines, aerodromes: [] };
 }
 
 // a taxiway leaving the runway at right angles 500 m from end A, 300 m long
@@ -199,6 +201,57 @@ describe('airport surfaces', () => {
     const t0 = performance.now();
     expect(buildAirportChunk(emptyChunk(ft.x, ft.y), es, frame, opts)).toBeNull();
     expect(performance.now() - t0).toBeLessThan(20);
+  });
+});
+
+describe('crossing runways (ZRH, synthetic DEM)', () => {
+  it('every centreline is smooth through crossings and chunk borders; mesh vertices lie on sample()', () => {
+    const ap = findAirport('ZRH')!;
+    const fr = new GeoFrame(ap.lat, ap.lon);
+    const dem = (x: number, z: number) => 425 + 0.004 * x + 0.006 * z + 4 * Math.sin(x / 300) * Math.cos(z / 260) + 0.8 * Math.sin(x / 37 - z / 29);
+    const e = synthDem(fr, dem);
+    const built = new Map<string, AirportChunk | null>();
+    const get = (x: number, z: number) => {
+      const t = fr.tileAt(x, z, Z);
+      const k = `${t.x}/${t.y}`;
+      if (!built.has(k)) built.set(k, buildAirportChunk(emptyChunk(t.x, t.y, [], fr), e, fr, opts));
+      return built.get(k)!;
+    };
+    void fr;
+    const h = makeGroundHit();
+    for (let i = 0; i < ap.runways.length; i++) {
+      const g = runwayGeo(ap, i, fr);
+      let prev = NaN, maxStep = 0;
+      for (const lat of [0, g.hw * 0.8]) {
+        prev = NaN;
+        for (let s = 0; s <= g.L; s += 0.5) {
+          const x = g.ax + g.ux * s + g.rx * lat, z = g.az + g.uz * s + g.rz * lat;
+          const c = get(x, z);
+          expect(c).not.toBeNull();
+          expect(c!.sample(x, z, h)).toBe(true);
+          if (prev === prev) maxStep = Math.max(maxStep, Math.abs(h.height - prev));
+          prev = h.height;
+        }
+      }
+      expect(maxStep).toBeLessThan(0.03);
+    }
+    // rendered pavement vertices sit on the sampled surface
+    let worst = 0, n = 0;
+    for (const c of built.values()) {
+      if (!c) continue;
+      c.group.traverse((o: any) => {
+        const p = o.geometry?.attributes?.position;
+        if (!p || o.name !== 'airport-pavement') return;
+        for (let k = 0; k < p.count; k += 7) {
+          const x = p.getX(k), z = p.getZ(k);
+          const hh = c.heightAt!(x, z);
+          worst = Math.max(worst, Math.abs(hh - p.getY(k)));
+          n++;
+        }
+      });
+    }
+    expect(n).toBeGreaterThan(100);
+    expect(worst).toBeLessThan(0.002);
   });
 });
 

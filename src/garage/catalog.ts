@@ -31,6 +31,11 @@ export interface CarModel {
   comfort: number;
   fareMultiplier: number;
   tipMultiplier: number;
+  /**
+   * stock brakes: total brake torque at full pedal / (m g r), split 2:1 front/rear.
+   * ≈ 1.45+ is grip-limited (ABS working); lower values are torque-limited (longer stops).
+   */
+  brakeRatio: number;
   /** price of the first upgrade level (USD); later levels cost more (see UPGRADE_PRICE_STEPS) */
   upgradeBase: number;
 }
@@ -96,11 +101,12 @@ export const CARS: CarModel[] = [
     price: 0,
     minTier: 0,
     spec: DEFAULT_CAR,
-    tuning: {},
+    tuning: { loadSensitivity: 0.08 },
     paints: [RED, TAXI_YELLOW, WHITE, BLUE],
     comfort: 1,
     fareMultiplier: 1,
     tipMultiplier: 1,
+    brakeRatio: 0.88,
     upgradeBase: 900,
   },
   {
@@ -130,17 +136,17 @@ export const CARS: CarModel[] = [
       drive: 'rwd',
     },
     tuning: {
+      loadSensitivity: 0.08,
       ...engine(350, 1500, 2500, 4600),
       launchRpm: 1300,
       springPreloadFraction: 0.2,
       dragArea: 0.29 * 2.25,
-      brakeTorqueFront: 2400,
-      brakeTorqueRear: 1300,
     },
     paints: [TAXI_YELLOW, BLACK, WHITE, SILVER],
     comfort: 1.35,
     fareMultiplier: 1,
     tipMultiplier: 1.12,
+    brakeRatio: 0.9,
     upgradeBase: 1400,
   },
   {
@@ -170,17 +176,17 @@ export const CARS: CarModel[] = [
       drive: 'fwd',
     },
     tuning: {
+      loadSensitivity: 0.12,
       ...engine(350, 1750, 2750, 5200),
       launchRpm: 1400,
       comY: -0.12,
       dragArea: 0.34 * 3.0,
-      brakeTorqueFront: 2900,
-      brakeTorqueRear: 1300,
     },
     paints: [WHITE, BLACK, TAXI_YELLOW, SILVER],
     comfort: 1.2,
     fareMultiplier: 1.12,
     tipMultiplier: 1.05,
+    brakeRatio: 0.82,
     upgradeBase: 1600,
   },
   {
@@ -210,6 +216,7 @@ export const CARS: CarModel[] = [
       drive: 'rwd',
     },
     tuning: {
+      loadSensitivity: 0.05,
       torqueCurve: motorCurve(420, 5200, 14000),
       engineInertia: 0.06,
       engineDragA: 4,
@@ -221,13 +228,12 @@ export const CARS: CarModel[] = [
       comY: -0.27,
       frontWeight: 0.48,
       dragArea: 0.23 * 2.3,
-      brakeTorqueFront: 2900,
-      brakeTorqueRear: 1600,
     },
     paints: [WHITE, BLUE, SILVER, BLACK],
     comfort: 1.3,
     fareMultiplier: 1,
     tipMultiplier: 1.15,
+    brakeRatio: 0.95,
     upgradeBase: 2200,
   },
   {
@@ -257,18 +263,18 @@ export const CARS: CarModel[] = [
       drive: 'awd',
     },
     tuning: {
+      loadSensitivity: -0.02,
       ...engine(560, 1900, 5300, 7000),
       launchRpm: 1400,
       comY: -0.2,
       springPreloadFraction: 0.28,
-      dragArea: 0.3 * 2.2,
-      brakeTorqueFront: 3200,
-      brakeTorqueRear: 1700,
+      dragArea: 0.34 * 2.25,
     },
     paints: [BLACK, BLUE, RED, WHITE],
     comfort: 0.8,
     fareMultiplier: 1.05,
     tipMultiplier: 0.95,
+    brakeRatio: 1.05,
     upgradeBase: 3200,
   },
   {
@@ -298,17 +304,17 @@ export const CARS: CarModel[] = [
       drive: 'rwd',
     },
     tuning: {
-      ...engine(760, 1800, 4000, 6300),
+      loadSensitivity: 0.04,
+      ...engine(680, 1700, 4200, 6300),
       launchRpm: 1200,
       springPreloadFraction: 0.18,
-      dragArea: 0.28 * 2.5,
-      brakeTorqueFront: 4000,
-      brakeTorqueRear: 2200,
+      dragArea: 0.3 * 2.6,
     },
     paints: [BLACK, SILVER, WHITE, BLUE],
     comfort: 1.75,
     fareMultiplier: 1.15,
     tipMultiplier: 1.3,
+    brakeRatio: 0.98,
     upgradeBase: 6000,
   },
   {
@@ -338,19 +344,20 @@ export const CARS: CarModel[] = [
       drive: 'awd',
     },
     tuning: {
+      loadSensitivity: -0.08,
       ...engine(720, 3000, 6500, 8500),
       launchRpm: 1400,
-      frontWeight: 0.5,
+      frontWeight: 0.56,
       comY: -0.12,
       springPreloadFraction: 0.32,
-      dragArea: 0.37 * 2.0,
-      brakeTorqueFront: 4000,
-      brakeTorqueRear: 2600,
+      dragArea: 0.4 * 2.0,
+      tcsGripMargin: 0.95,
     },
     paints: [ORANGE, RED, GREEN, BLACK],
     comfort: 0.6,
     fareMultiplier: 1,
     tipMultiplier: 1.05,
+    brakeRatio: 1.12,
     upgradeBase: 12_000,
   },
 ];
@@ -363,8 +370,8 @@ export function carById(id: string): CarModel | undefined {
 
 // ── upgrades ──────────────────────────────────────────────────────────────
 
-export type UpgradeKind = 'engine' | 'tyres' | 'brakes' | 'suspension' | 'transmission' | 'equipment';
-export const UPGRADE_KINDS: UpgradeKind[] = ['engine', 'tyres', 'brakes', 'suspension', 'transmission', 'equipment'];
+export type UpgradeKind = 'engine' | 'tyres' | 'brakes' | 'suspension' | 'equipment';
+export const UPGRADE_KINDS: UpgradeKind[] = ['engine', 'tyres', 'brakes', 'suspension', 'equipment'];
 export const MAX_LEVEL = 3;
 /** price of level n = upgradeBase × factor (× kind factor) */
 export const UPGRADE_PRICE_STEPS = [1, 2.6, 6.5];
@@ -384,7 +391,7 @@ export const UPGRADES: Record<UpgradeKind, UpgradeInfo> = {
   engine: {
     kind: 'engine',
     name: 'Engine tune',
-    levels: ['Stage 1 remap: +10 % power', 'Stage 2 intake & exhaust: +20 % power', 'Stage 3 turbo upgrade: +32 % power'],
+    levels: ['Stage 1 remap: +10 % power at high revs', 'Stage 2 intake & exhaust: +20 % power', 'Stage 3 turbo upgrade: +32 % power'],
     priceFactor: 1.4,
     stats: ['Acceleration', 'Speed'],
   },
@@ -398,7 +405,7 @@ export const UPGRADES: Record<UpgradeKind, UpgradeInfo> = {
   brakes: {
     kind: 'brakes',
     name: 'Brakes',
-    levels: ['Performance pads', 'Bigger discs & calipers', 'Race brake kit'],
+    levels: ['Performance pads: +13 % brake force', 'Bigger discs & calipers: +26 %', 'Race brake kit: +39 %'],
     priceFactor: 0.6,
     stats: ['Braking'],
   },
@@ -407,14 +414,7 @@ export const UPGRADES: Record<UpgradeKind, UpgradeInfo> = {
     name: 'Comfort suspension',
     levels: ['Comfort dampers: +10 % comfort', 'Adaptive dampers: +20 % comfort', 'Air suspension: +32 % comfort'],
     priceFactor: 1,
-    stats: ['Comfort', 'Handling'],
-  },
-  transmission: {
-    kind: 'transmission',
-    name: 'Transmission',
-    levels: ['Quicker shifts', 'Short-ratio final drive', 'Dual-clutch shift program'],
-    priceFactor: 0.9,
-    stats: ['Acceleration'],
+    stats: ['Comfort'],
   },
   equipment: {
     kind: 'equipment',
@@ -430,11 +430,6 @@ export const ENGINE_TORQUE = [1, 1.1, 1.2, 1.32];
 export const COMFORT_GAIN = [1, 1.1, 1.2, 1.32];
 export const EQUIP_FARE = [1, 1, 1.05, 1.1];
 export const EQUIP_TIP = [1, 1.06, 1.06, 1.12];
-
-/** single-speed cars (EVs) have no transmission upgrade */
-export function upgradeAvailable(car: CarModel, kind: UpgradeKind): boolean {
-  return kind !== 'transmission' || car.spec.gearRatios.length > 1;
-}
 
 export function upgradePrice(car: CarModel, kind: UpgradeKind, level: number): number {
   const step = UPGRADE_PRICE_STEPS[level - 1];

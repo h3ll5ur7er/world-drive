@@ -734,7 +734,7 @@ export class AircraftVisual {
       this.cockpit.add(b);
       return b;
     };
-    const shieldY = this.eye.y - 0.17;
+    const shieldY = this.eye.y - 0.3;
     const panelZ = ws + 0.5;
     // glare shield, instrument panel (tilted back a little), screens, pedestal
     box(hw * 1.92, 0.04, 0.34, 0, shieldY, panelZ - 0.12, panelMat);

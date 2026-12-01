@@ -87,7 +87,7 @@ export class FlightCamera {
       _p.copy(this.eye).applyQuaternion(obj.quaternion).add(pos);
       cam.position.copy(_p);
       // look a little down so the glare shield and the nose are in view
-      _q.copy(obj.quaternion).multiply(_q2.setFromAxisAngle(_v.set(1, 0, 0), -0.1));
+      _q.copy(obj.quaternion).multiply(_q2.setFromAxisAngle(_v.set(1, 0, 0), -0.06));
       cam.quaternion.copy(_q);
       this.lens(68, 0.1);
       return;

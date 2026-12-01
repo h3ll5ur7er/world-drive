@@ -21,6 +21,7 @@ import { TUBE_H } from './spatial';
 import type { Edge, RoadNet } from './network';
 import type { FillTris, RoadQueries } from './spatial';
 import { buildShoulders, DECK_GAP } from './shoulders';
+import { LOD0_ONLY, LOD1_ONLY, LOD_BOTH, RoadLod, type LodBuckets } from './lod';
 
 const MARK_ROAD = 64;
 /** lower-priority ribbons overlapping a dominant one are pushed this far below it */
@@ -34,7 +35,82 @@ const GUARD_COLOR = 0xa9adb0;
 /** barrier prisms are cut into pieces of at most this length (one y0 / y1 per piece) */
 const PRISM_LEN = 6;
 
-/** Growable typed-array mesh builder. */
+// ───────────── distance LOD (see lod.ts) ─────────────
+/** LOD cells per chunk side (~104 m cells on a z14 tile) */
+const LOD_GRID = 16;
+/** near (full detail) radius around the camera, with hysteresis */
+const LOD_RADII: Record<Quality, { rIn: number; rOut: number }> = {
+  low: { rIn: 170, rOut: 210 },
+  medium: { rIn: 230, rOut: 270 },
+  high: { rIn: 300, rOut: 340 },
+};
+/** decimation tolerance of rows: height, plan, max span length, min cos between normals (−1: unchecked) */
+interface Tol { h: number; l: number; max: number; cos: number }
+/** LOD0 (full detail): the drawn surface stays within ~1 cm of the exact one (what sample() returns) */
+const T0: Tol = { h: 0.01, l: 0.03, max: 40, cos: Math.cos(0.03) };
+/** LOD1 (distant cells; the LOD1 version of a piece is never closer than rIn − max) */
+const T1: Tol = { h: 0.15, l: 0.2, max: 55, cos: -1 };
+/** paths narrower than this (full width) are not drawn at LOD1 */
+const LOD1_MIN_PATH_W = 2.5;
+
+/**
+ * Greedy row decimation. P holds m points (x, y, z) per row, N (optional) unit normals. Returns keep
+ * flags: from each kept row, the next kept row is the farthest candidate (`cand`, all rows if null)
+ * such that every row in between lies within `tol` of the chord (all m columns; plan distance and
+ * height, normals within tol.cos) and the chord is at most tol.max long. First / last / pinned rows
+ * are always kept.
+ */
+export function keepRows(n: number, m: number, P: Float64Array, N: Float64Array | null, tol: Tol, cand: Uint8Array | null, pin: Uint8Array | null): Uint8Array {
+  const keep = new Uint8Array(n);
+  if (n === 0) return keep;
+  keep[0] = keep[n - 1] = 1;
+  const next = (r: number) => { r++; if (cand) while (r < n - 1 && !cand[r]) r++; return r; };
+  const fits = (k: number, j: number): boolean => {
+    const o0 = k * m * 3, o1 = j * m * 3;
+    if (Math.hypot(P[o1] - P[o0], P[o1 + 2] - P[o0 + 2]) > tol.max) return false;
+    for (let c = 0; c < m; c++) {
+      const a = o0 + c * 3, b = o1 + c * 3;
+      const ax = P[a], ay = P[a + 1], az = P[a + 2];
+      const dx = P[b] - ax, dy = P[b + 1] - ay, dz = P[b + 2] - az;
+      const L2 = dx * dx + dz * dz;
+      for (let r = k + 1; r < j; r++) {
+        const o = r * m * 3 + c * 3;
+        let t = L2 > 1e-12 ? ((P[o] - ax) * dx + (P[o + 2] - az) * dz) / L2 : 0;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        const ex = ax + dx * t - P[o], ez = az + dz * t - P[o + 2];
+        if (ex * ex + ez * ez > tol.l * tol.l || Math.abs(ay + dy * t - P[o + 1]) > tol.h) return false;
+        if (N && tol.cos > -1) {
+          const nx = N[a] + (N[b] - N[a]) * t, ny = N[a + 1] + (N[b + 1] - N[a + 1]) * t, nz = N[a + 2] + (N[b + 2] - N[a + 2]) * t;
+          const d = (nx * N[o] + ny * N[o + 1] + nz * N[o + 2]) / (Math.hypot(nx, ny, nz) || 1);
+          if (d < tol.cos) return false;
+        }
+      }
+    }
+    return true;
+  };
+  let k = 0;
+  while (k < n - 1) {
+    let best = next(k);
+    while (best < n - 1 && !(pin && pin[best]) && best - k < 256) {
+      const nx = next(best);
+      if (!fits(k, nx)) break;
+      best = nx;
+    }
+    keep[best] = 1;
+    k = best;
+  }
+  return keep;
+}
+
+/** triangle categories (build statistics / LOD reports) */
+export const CATS = [
+  'ribbon', 'path', 'skirt', 'cap', 'fillet', 'shoulder', 'guardBeam', 'guardPost', 'deck', 'parapet',
+  'railing', 'pillar', 'pier', 'tube', 'portal', 'rails', 'trench', 'light',
+] as const;
+export type Cat = (typeof CATS)[number];
+const CAT: Record<Cat, number> = Object.fromEntries(CATS.map((c, i) => [c, i])) as Record<Cat, number>;
+
+/** Growable typed-array mesh builder; triangles are tagged with a LOD mode, a LOD cell and a category. */
 class MB {
   p: Float32Array;
   n: Float32Array;
@@ -42,15 +118,42 @@ class MB {
   m: Float32Array;
   t: Float32Array;
   i: Uint32Array;
+  /** per triangle: mode (LOD0_ONLY / LOD1_ONLY / LOD_BOTH) << 5 | category */
+  tm: Uint8Array;
+  /** per triangle LOD cell */
+  tc: Uint16Array;
   nv = 0;
   ni = 0;
-  constructor(readonly ox: number, readonly oz: number, readonly marks: boolean, cap = 1024) {
+  /** current emission state */
+  mode = LOD_BOTH;
+  cat = 0;
+  /** ≥ 0: all triangles go to this LOD cell (pieces whose LOD0 and LOD1 versions must switch together) */
+  cell = -1;
+  constructor(readonly ox: number, readonly oz: number, readonly marks: boolean, readonly grid: RoadLod, cap = 1024) {
     this.p = new Float32Array(3 * cap);
     this.n = new Float32Array(3 * cap);
     this.c = new Float32Array(3 * cap);
     this.i = new Uint32Array(3 * cap);
+    this.tm = new Uint8Array(cap);
+    this.tc = new Uint16Array(cap);
     this.m = new Float32Array(marks ? 4 * cap : 0);
     this.t = new Float32Array(marks ? 2 * cap : 0);
+  }
+  /** set the emission state; returns the previous one (for restore()) */
+  set(mode: number, cat: Cat, cell = -1): number {
+    const prev = this.mode | (this.cat << 2) | ((this.cell + 1) << 8);
+    this.mode = mode;
+    this.cat = CAT[cat];
+    this.cell = cell;
+    return prev;
+  }
+  restore(st: number): void {
+    this.mode = st & 3;
+    this.cat = (st >> 2) & 63;
+    this.cell = (st >> 8) - 1;
+  }
+  cellAt(x: number, z: number): number {
+    return this.grid.cellOf(x, z);
   }
   private growV(): void {
     const cap = (this.p.length / 3) * 2;
@@ -75,7 +178,21 @@ class MB {
     return this.nv++;
   }
   private push3(a: number, b: number, c: number): void {
-    if (this.ni + 3 > this.i.length) { const b2 = new Uint32Array(this.i.length * 2); b2.set(this.i); this.i = b2; }
+    if (this.ni + 3 > this.i.length) {
+      const b2 = new Uint32Array(this.i.length * 2); b2.set(this.i); this.i = b2;
+      const m2 = new Uint8Array(this.i.length / 3); m2.set(this.tm); this.tm = m2;
+      const c2 = new Uint16Array(this.i.length / 3); c2.set(this.tc); this.tc = c2;
+    }
+    const t = this.ni / 3;
+    this.tm[t] = (this.mode << 5) | this.cat;
+    if (this.cell >= 0) this.tc[t] = this.cell;
+    else {
+      const p = this.p;
+      this.tc[t] = this.grid.cellOf(
+        (p[a * 3] + p[b * 3] + p[c * 3]) / 3 + this.ox,
+        (p[a * 3 + 2] + p[b * 3 + 2] + p[c * 3 + 2]) / 3 + this.oz,
+      );
+    }
     this.i[this.ni++] = a; this.i[this.ni++] = b; this.i[this.ni++] = c;
   }
   /** triangle oriented so its normal faces (fx,fy,fz) */
@@ -93,7 +210,17 @@ class MB {
     this.tri(a, b, d, fx, fy, fz);
     this.tri(a, d, c, fx, fy, fz);
   }
-  geometry(): THREE.BufferGeometry | null {
+  /** triangles per category and LOD: [cat][0] = LOD0 total, [cat][1] = LOD1 total */
+  catStats(out: Record<string, [number, number]>): void {
+    for (let t = 0; t < this.ni / 3; t++) {
+      const mode = this.tm[t] >> 5, cat = CATS[this.tm[t] & 31];
+      const r = (out[cat] ??= [0, 0]);
+      if (mode !== LOD1_ONLY) r[0]++;
+      if (mode !== LOD0_ONLY) r[1]++;
+    }
+  }
+  /** geometry + LOD buckets (null if empty) */
+  geometry(): { g: THREE.BufferGeometry; buckets: LodBuckets } | null {
     if (!this.ni) return null;
     const g = new THREE.BufferGeometry();
     const nv = this.nv;
@@ -104,11 +231,34 @@ class MB {
       g.setAttribute('aMark', new THREE.BufferAttribute(this.m.slice(0, nv * 4), 4));
       g.setAttribute('aTrim', new THREE.BufferAttribute(this.t.slice(0, nv * 2), 2));
     }
-    const idx = this.i.slice(0, this.ni);
-    g.setIndex(nv > 65535 ? new THREE.BufferAttribute(idx, 1) : new THREE.BufferAttribute(Uint16Array.from(idx), 1));
+    // bucket the triangles: per cell [LOD0-only | shared | LOD1-only]
+    const nt = this.ni / 3;
+    const nc = this.grid.n * this.grid.n;
+    const cnt = new Uint32Array(nc * 3 + 1);
+    const slot = (t: number) => {
+      const mode = this.tm[t] >> 5;
+      return this.tc[t] * 3 + (mode === LOD0_ONLY ? 0 : mode === LOD_BOTH ? 1 : 2);
+    };
+    for (let t = 0; t < nt; t++) cnt[slot(t) + 1] += 3;
+    for (let k = 1; k <= nc * 3; k++) cnt[k] += cnt[k - 1];
+    const off = cnt.slice();
+    const big = nv > 65535;
+    const master = big ? new Uint32Array(this.ni) : new Uint16Array(this.ni);
+    const fill = cnt; // running write positions
+    for (let t = 0; t < nt; t++) {
+      const k = slot(t);
+      const o = fill[k];
+      master[o] = this.i[t * 3]; master[o + 1] = this.i[t * 3 + 1]; master[o + 2] = this.i[t * 3 + 2];
+      fill[k] = o + 3;
+    }
+    // the index buffer holds one composition: at most the larger of near / far per cell
+    let cap = 0;
+    for (let c = 0; c < nc; c++) cap += Math.max(off[3 * c + 2] - off[3 * c], off[3 * c + 3] - off[3 * c + 1]);
+    const idx = big ? new Uint32Array(cap) : new Uint16Array(cap);
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
     g.computeBoundingSphere();
     g.computeBoundingBox();
-    return g;
+    return { g, buckets: { master, off } };
   }
 }
 
@@ -266,6 +416,8 @@ export function buildMeshes(
   const b = net.bounds;
   const ox = (b.minX + b.maxX) / 2, oz = (b.minZ + b.maxZ) / 2;
   const layers: MB[] = [];
+  const size = b.maxX - b.minX;
+  const lod = new RoadLod(b.minX, b.minZ, size / LOD_GRID, LOD_GRID, LOD_RADII[opts.quality]);
   // capacity estimate from the per-layer sample counts (avoids regrowth)
   const est = new Array(N_LAYERS).fill(256);
   for (const e of net.edges) {
@@ -273,11 +425,12 @@ export function buildMeshes(
     if (e.style.prio > 1) est[layerOf(e.style.prio, true)] += 40;
   }
   for (const e of net.edges) est[0] += e.n * 4 + 40;
-  for (let l = 0; l < N_LAYERS; l++) layers.push(new MB(ox, oz, true, est[l]));
+  for (let l = 0; l < N_LAYERS; l++) layers.push(new MB(ox, oz, true, lod, est[l]));
   const L0 = layers[0];
-  const st = new MB(ox, oz, false, 4096);
-  const tb = new MB(ox, oz, false, 1024); // tunnel tubes + portals
-  const tl = new MB(ox, oz, false, 256); // tunnel lights
+  const st = new MB(ox, oz, false, lod, 4096);
+  const tb = new MB(ox, oz, false, lod, 1024); // tunnel tubes + portals
+  const tl = new MB(ox, oz, false, lod, 256); // tunnel lights
+  tl.set(LOD0_ONLY, 'light');
   const white = new THREE.Color(1, 1, 1);
   const concrete = srgb(CONCRETE_COLOR);
   const railCol = srgb(RAIL_COLOR);
@@ -323,6 +476,54 @@ export function buildMeshes(
       ]),
       y0, y1,
     });
+  }
+
+  // ───────────── LOD helpers ─────────────
+  /** cross-section points (x, row.h, z) at the given lats (× the mitred lateral) per row */
+  function rowPts(rows: Row[], lats: number[]): Float64Array {
+    const P = new Float64Array(rows.length * lats.length * 3);
+    let o = 0;
+    for (const r of rows) for (const l of lats) { P[o++] = r.x + r.lx * l; P[o++] = r.h; P[o++] = r.z + r.lz * l; }
+    return P;
+  }
+  /**
+   * Loft with two levels of detail: prof0 along the rows decimated to T0 (LOD0), prof1 (null: nothing)
+   * along the rows decimated to T1 (LOD1). Spans between consecutive LOD1 rows are grouped by LOD cell
+   * (both versions of a span switch together); spans that are identical in both levels are shared.
+   */
+  function lodLoft(mb: MB, rows: Row[], lats: number[], prof0: number[][], prof1: number[][] | null, col: THREE.Color, cat: Cat, smooth = false) {
+    if (rows.length < 2) return;
+    const emit = smooth ? loftSmooth : loft;
+    const P = rowPts(rows, lats);
+    const k0 = keepRows(rows.length, lats.length, P, null, T0, null, null);
+    const pick = (a: number, c: number, k: Uint8Array) => { const out: Row[] = []; for (let r = a; r <= c; r++) if (k[r]) out.push(rows[r]); return out; };
+    const st0 = mb.set(LOD0_ONLY, cat);
+    if (!prof1) { emit(mb, pick(0, rows.length - 1, k0), prof0, col); mb.restore(st0); return; }
+    const k1 = keepRows(rows.length, lats.length, P, null, T1, k0, null);
+    const idx1: number[] = [];
+    for (let r = 0; r < rows.length; r++) if (k1[r]) idx1.push(r);
+    const keyOf = (sp: number) => {
+      const A = idx1[sp], B = idx1[sp + 1];
+      if (prof1 === prof0) {
+        let inner = false;
+        for (let r = A + 1; r < B && !inner; r++) if (k0[r]) inner = true;
+        if (!inner) return -1;
+      }
+      return mb.cellAt(rows[A].x, rows[A].z);
+    };
+    let g0 = 0, key = keyOf(0);
+    for (let sp = 1; sp < idx1.length; sp++) {
+      const kk = sp < idx1.length - 1 ? keyOf(sp) : NaN;
+      if (kk === key) continue;
+      const A = idx1[g0], B = idx1[sp];
+      if (key < 0) { mb.set(LOD_BOTH, cat); emit(mb, pick(A, B, k0), prof0, col); }
+      else {
+        mb.set(LOD0_ONLY, cat, key); emit(mb, pick(A, B, k0), prof0, col);
+        mb.set(LOD1_ONLY, cat, key); emit(mb, pick(A, B, k1), prof1, col);
+      }
+      g0 = sp; key = kk;
+    }
+    mb.restore(st0);
   }
 
   // tunnel segments (for decks of roads crossing over trenches)
@@ -523,6 +724,12 @@ export function buildMeshes(
     const r0 = e.b0 ? e.b0.reach + 1 : -1, r1 = e.b1 ? e.len - e.b1.reach - 1 : Infinity;
     const rows = makeRows(e, i0, i1);
     const isJ = (sm: number) => sm < trimA || sm > trimB;
+    const cat: Cat = isRoad ? 'ribbon' : 'path';
+    /** not drawn at LOD1 at all */
+    const drop1 = s.kind === 'path' && 2 * s.hw < LOD1_MIN_PATH_W;
+    /** rows drawn at LOD0 (for the skirts) */
+    const keepAll = new Uint8Array(rows.length);
+    const m = lats.length;
     // ── surface, in pieces of constant layer
     let k = 0;
     while (k + 1 < rows.length) {
@@ -530,11 +737,14 @@ export function buildMeshes(
       let k2 = k + 1;
       while (k2 + 1 < rows.length && isJ((rows[k2].s + rows[k2 + 1].s) / 2) === j0) k2++;
       const L = layers[layerOf(s.prio, j0)];
-      let prev: number[] | null = null;
-      for (let r = k; r <= k2; r++) {
-        const row = rows[r];
-        const ids: number[] = [];
-        for (const lat of lats) {
+      const nR = k2 - k + 1;
+      const P = new Float64Array(nR * m * 3), N = new Float64Array(nR * m * 3);
+      const pin = new Uint8Array(nR);
+      for (let r = 0; r < nR; r++) {
+        const row = rows[k + r];
+        if (row.sink) pin[r] = 1; // (sunk under a dominant ribbon: no decimation there)
+        for (let c = 0; c < m; c++) {
+          const lat = lats[c];
           const vx = row.x + row.lx * lat, vz = row.z + row.lz * lat;
           let h = H(row.seg, vx, vz);
           if (row.sink) {
@@ -542,16 +752,56 @@ export function buildMeshes(
             if (hd === hd && hd - SINK < h) h = hd - SINK;
           }
           normalAt(row.seg, vx, vz, h, row.sink || row.s < r0 || row.s > r1 || e.tilt !== null);
-          ids.push(L.v(vx, h, vz, nrm[0], nrm[1], nrm[2], col, lat, row.s, s.hw, code, trimA, trimB));
+          const o = (r * m + c) * 3;
+          P[o] = vx; P[o + 1] = h; P[o + 2] = vz;
+          N[o] = nrm[0]; N[o + 1] = nrm[1]; N[o + 2] = nrm[2];
         }
-        if (prev) for (let m = 0; m + 1 < ids.length; m++) L.quad(prev[m], prev[m + 1], ids[m], ids[m + 1], 0, 1, 0);
-        prev = ids;
       }
+      const k0 = keepRows(nR, m, P, N, T0, null, pin);
+      const ids: number[][] = new Array(nR);
+      for (let r = 0; r < nR; r++) {
+        if (!k0[r]) continue;
+        keepAll[k + r] = 1;
+        const row = rows[k + r];
+        const id: number[] = [];
+        for (let c = 0; c < m; c++) {
+          const o = (r * m + c) * 3;
+          id.push(L.v(P[o], P[o + 1], P[o + 2], N[o], N[o + 1], N[o + 2], col, lats[c], row.s, s.hw, code, trimA, trimB));
+        }
+        ids[r] = id;
+      }
+      const strip = (a: number, c: number, keep: Uint8Array) => {
+        let prev = -1;
+        for (let r = a; r <= c; r++) {
+          if (!keep[r]) continue;
+          if (prev >= 0) for (let cc = 0; cc + 1 < m; cc++) L.quad(ids[prev][cc], ids[prev][cc + 1], ids[r][cc], ids[r][cc + 1], 0, 1, 0);
+          prev = r;
+        }
+      };
+      const st0 = L.set(LOD0_ONLY, cat);
+      if (drop1) strip(0, nR - 1, k0);
+      else {
+        const k1 = keepRows(nR, m, P, null, T1, k0, null);
+        let A = 0;
+        for (let B = 1; B < nR; B++) {
+          if (!k1[B]) continue;
+          let inner = false;
+          for (let r = A + 1; r < B && !inner; r++) if (k0[r]) inner = true;
+          if (!inner) { L.set(LOD_BOTH, cat); strip(A, B, k1); }
+          else {
+            const cell = L.cellAt(rows[k + A].x, rows[k + A].z);
+            L.set(LOD0_ONLY, cat, cell); strip(A, B, k0);
+            L.set(LOD1_ONLY, cat, cell); strip(A, B, k1);
+          }
+          A = B;
+        }
+      }
+      L.restore(st0);
       k = k2;
     }
     // ── sides
     if (e.chain === 'bridge' || e.chain === 'pier') {
-      bridgeStructure(e, rows);
+      bridgeStructure(e, rows, drop1);
       return;
     }
     // skirts: short, near-vertical strips in a darkened road tone. The terrain meets the ribbon
@@ -559,9 +809,11 @@ export function buildMeshes(
     // lower road pulled the terrain down.
     if (isRoad) {
       const ecol = srgb(s.color, e.tint * 0.6);
+      const st0 = L0.set(LOD0_ONLY, 'skirt');
       for (const side of [-1, 1]) {
         let pt = -1, pb = -1;
         for (let k = 0; k < rows.length; k++) {
+          if (!keepAll[k]) continue;
           const r = rows[k];
           const ex = r.x + r.lx * s.hw * side, ez = r.z + r.lz * s.hw * side;
           const h = H(r.seg, ex, ez) - (r.sink ? SINK : 0);
@@ -573,6 +825,7 @@ export function buildMeshes(
           pt = t; pb = bt;
         }
       }
+      L0.restore(st0);
     }
     if (e.chain === 'tunnel') tube(e, rows);
     if (tunnelSegs.length) overTrench(e, rows);

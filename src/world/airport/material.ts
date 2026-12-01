@@ -12,7 +12,8 @@ import * as THREE from 'three';
 let grainTex: THREE.Texture | null = null;
 let paveMat: THREE.MeshStandardMaterial | null = null;
 let lineMat: THREE.MeshStandardMaterial | null = null;
-let lightMat: THREE.MeshBasicMaterial | null = null;
+let lightMat: THREE.PointsMaterial | null = null;
+let lightTex: THREE.Texture | null = null;
 
 function valueNoise(size: number, cells: number, seed: number): Float32Array {
   const lat = new Float32Array(cells * cells);
@@ -267,12 +268,40 @@ export function taxiLineMaterial(): THREE.MeshStandardMaterial {
   return m;
 }
 
-/** Emissive runway / threshold lights (vertex colours per instance). */
-export function lightMaterial(): THREE.MeshBasicMaterial {
+/** Runway / threshold lights: additive point sprites, world-sized (1.6 m) but never smaller than 2.5 px. */
+export function lightMaterial(): THREE.PointsMaterial {
   if (lightMat) return lightMat;
-  lightMat = new THREE.MeshBasicMaterial({ color: 0xffffff, fog: true });
-  lightMat.name = 'airport-lights';
-  return lightMat;
+  const S = 32;
+  const data = new Uint8Array(S * S * 4);
+  for (let j = 0; j < S; j++)
+    for (let i = 0; i < S; i++) {
+      const r = Math.hypot(i + 0.5 - S / 2, j + 0.5 - S / 2) / (S / 2);
+      const a = Math.max(0, 1 - r) ** 1.6;
+      const k = (j * S + i) * 4;
+      data[k] = data[k + 1] = data[k + 2] = 255;
+      data[k + 3] = Math.round(a * 255);
+    }
+  lightTex = new THREE.DataTexture(data, S, S, THREE.RGBAFormat);
+  lightTex.needsUpdate = true;
+  lightTex.magFilter = THREE.LinearFilter;
+  lightTex.minFilter = THREE.LinearFilter;
+  const m = new THREE.PointsMaterial({
+    size: 1.6,
+    sizeAttenuation: true,
+    vertexColors: true,
+    map: lightTex,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    fog: false,
+  });
+  m.name = 'airport-lights';
+  m.onBeforeCompile = (sh) => {
+    sh.vertexShader = sh.vertexShader.replace('#include <logdepthbuf_vertex>', 'gl_PointSize = clamp(gl_PointSize, 2.5, 28.0);\n#include <logdepthbuf_vertex>');
+  };
+  m.customProgramCacheKey = () => 'world-drive-airport-lights-v1';
+  lightMat = m;
+  return m;
 }
 
 export function disposeAirportMaterials(): void {
@@ -280,6 +309,8 @@ export function disposeAirportMaterials(): void {
   lineMat?.dispose();
   lightMat?.dispose();
   grainTex?.dispose();
+  lightTex?.dispose();
+  lightTex = null;
   paveMat = lineMat = lightMat = null;
   grainTex = null;
 }

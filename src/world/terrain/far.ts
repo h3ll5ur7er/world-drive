@@ -15,7 +15,7 @@ import * as THREE from 'three';
 import { SOURCES } from '../../core/config';
 import { tileKey, type Bounds2, type GeoFrame } from '../../core/geo';
 import { fetchDemTile, type DemTile } from '../../data/elevation';
-import { buildGridGeometry, disposeGridGeometry } from './grid';
+import { buildGridGeometry, disposeGridGeometry, gridIndex } from './grid';
 import { TIER, TILE_PX, type ImageryService, type QueuedJob, type TileQueue } from './imagery';
 import { StorageTexture, type Uploader } from './texture';
 
@@ -116,6 +116,8 @@ class FarTile {
   failed: number[] = [];
   jobs: QueuedJob[] = [];
   generation = 0;
+  /** private index buffer with the triangles hidden under loaded near chunks removed (null = shared full index) */
+  culledIndex: THREE.BufferAttribute | null = null;
   constructor(readonly level: number, readonly z: number, readonly x: number, readonly y: number, frame: GeoFrame) {
     this.key = tileKey(z, x, y);
     this.bounds = frame.tileBounds(z, x, y);
@@ -149,6 +151,58 @@ export class FarTerrain {
   private dirty = true;
   private generation = 0;
   stats = { tiles: 0, visible: 0, triangles: 0, textureBytes: 0, ready: 0 };
+  /** near-coverage: world rect of loaded near chunks (null = none) and the per-vertex "sunk" rule of the shader */
+  private nearRect: { minX: number; minZ: number; maxX: number; maxZ: number } | null = null;
+  private sunkAt: ((x: number, z: number) => boolean) | null = null;
+
+  /**
+   * The set of loaded near chunks changed. Far triangles whose three vertices are all sunk under near chunks
+   * (vertex shader rule) are removed from the index buffer, so they are neither rasterised nor shaded.
+   */
+  nearChanged(rect: { minX: number; minZ: number; maxX: number; maxZ: number } | null, sunkAt: (x: number, z: number) => boolean): void {
+    this.nearRect = rect;
+    this.sunkAt = sunkAt;
+    for (const t of this.tiles.values()) this.applyCull(t);
+    this.dirty = true;
+  }
+
+  private applyCull(t: FarTile): void {
+    const mesh = t.mesh;
+    if (!mesh) return;
+    const geo = mesh.geometry;
+    const C = this.cfg.cells[t.level];
+    const full = gridIndex(C);
+    const r = this.nearRect, b = t.bounds;
+    const overlaps = r !== null && this.sunkAt !== null && b.minX < r.maxX && b.maxX > r.minX && b.minZ < r.maxZ && b.maxZ > r.minZ;
+    if (!overlaps) {
+      if (t.culledIndex) {
+        (t.culledIndex.array as Uint32Array).set(full.array as Uint32Array);
+        t.culledIndex.needsUpdate = true;
+        geo.setDrawRange(0, full.count);
+      }
+      return;
+    }
+    const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+    const n = pos.count, ox = mesh.position.x, oz = mesh.position.z;
+    const sunk = new Uint8Array(n);
+    for (let v = 0; v < n; v++) sunk[v] = this.sunkAt!(pos.getX(v) + ox, pos.getZ(v) + oz) ? 1 : 0;
+    const src = full.array as Uint32Array;
+    if (!t.culledIndex) {
+      t.culledIndex = new THREE.BufferAttribute(new Uint32Array(src.length), 1);
+      geo.setIndex(t.culledIndex);
+    }
+    const dst = t.culledIndex.array as Uint32Array;
+    let k = 0;
+    for (let i = 0; i < src.length; i += 3) {
+      const a = src[i], bb = src[i + 1], c = src[i + 2];
+      if (sunk[a] && sunk[bb] && sunk[c]) continue;
+      dst[k++] = a;
+      dst[k++] = bb;
+      dst[k++] = c;
+    }
+    t.culledIndex.needsUpdate = true;
+    geo.setDrawRange(0, k);
+  }
 
   constructor(
     private frame: GeoFrame,
@@ -279,6 +333,7 @@ export class FarTerrain {
     mesh.name = `terrain-far-${t.key}`;
     t.mesh = mesh;
     this.group.add(mesh);
+    this.applyCull(t);
   }
 
   private startImagery(t: FarTile): void {
@@ -352,7 +407,7 @@ export class FarTerrain {
       if (!t.mesh || !t.ready) return;
       t.mesh.visible = true;
       vis++;
-      tris += (t.mesh.geometry.index!.count / 3) | 0;
+      tris += (Math.min(t.mesh.geometry.index!.count, t.mesh.geometry.drawRange.count) / 3) | 0;
     };
     const visit = (t: FarTile) => {
       const l = t.level;
@@ -414,9 +469,10 @@ export class FarTerrain {
     t.oldTex = null;
     if (t.mesh) {
       t.mesh.removeFromParent();
-      disposeGridGeometry(t.mesh.geometry);
+      disposeGridGeometry(t.mesh.geometry); // frees a private culled index, keeps shared ones
       t.mesh.material.dispose();
       t.mesh = null;
+      t.culledIndex = null;
     }
   }
 

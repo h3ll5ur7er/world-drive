@@ -474,6 +474,8 @@ export class FlightHud {
     }
     c.restore();
     // value box
+    c.fillStyle = 'rgba(12, 16, 22, 0.96)';
+    c.fillRect(0, ah - fs * 1.3, SW, fs * 1.3);
     valueBox(c, 2, cy, SW - 6, fs * 1.9, ns(Math.max(0, Math.round(spd))), fs * 1.15, t.stall ? '#ff453a' : '#fff', 'left');
     c.font = fontStr(fs * 0.7, 750);
     c.fillStyle = '#9fb0c4';
@@ -516,7 +518,10 @@ export class FlightHud {
     }
     c.restore();
     valueBox(c, x0 + 4, cy, AW - 6, fs * 1.9, ns(Math.round(alt)), fs * 1.1, '#fff', 'right');
-    // vertical speed
+    // vertical speed (header box over the tape)
+    c.fillStyle = 'rgba(12, 16, 22, 0.96)';
+    c.fillRect(x0, 0, AW, fs * 2.3);
+    c.fillRect(x0, ah - fs * 1.3, AW, fs * 1.3);
     const vs = metric ? t.verticalSpeed : Math.round((t.verticalSpeed * 196.85) / 50) * 50;
     c.font = fontStr(fs * 0.82, 750);
     c.textAlign = 'center';

@@ -62,6 +62,11 @@ const QUALITY: Record<Quality, QualityCfg> = {
 
 const DETAIL_MAX_ZOOM = 19;
 
+/** render LOD distances (m, from focus to chunk bounds): stride 1 below D1, 2 below D2, else 4 */
+const LOD_D1 = 150;
+const LOD_D2 = 900;
+const LOD_HYST = 50;
+
 export class Terrain {
   /** add to the scene once; contains near chunks and far terrain */
   readonly group = new THREE.Group();
@@ -261,7 +266,21 @@ export class Terrain {
     lap('far');
     this.detail?.update(focus.x, focus.z, now);
     lap('detail');
-    for (const c of this.chunks.values()) if (c.mesh) c.tick(this.ctx, now);
+    for (const c of this.chunks.values()) {
+      if (!c.mesh) continue;
+      c.tick(this.ctx, now);
+      // render LOD by distance from focus to the chunk (hysteresis ±LOD_HYST); physics stays on the full grid
+      const b = c.bounds;
+      const dx = Math.max(b.minX - focus.x, 0, focus.x - b.maxX);
+      const dz = Math.max(b.minZ - focus.z, 0, focus.z - b.maxZ);
+      const d = Math.sqrt(dx * dx + dz * dz);
+      const h = LOD_HYST;
+      let s = c.lod;
+      if (s === 1) s = d > LOD_D1 + h ? (d > LOD_D2 + h ? 4 : 2) : 1;
+      else if (s === 2) s = d < LOD_D1 - h ? 1 : d > LOD_D2 + h ? 4 : 2;
+      else s = d < LOD_D1 - h ? 1 : d < LOD_D2 - h ? 2 : 4;
+      c.setLod(this.lodEnabled ? s : 1);
+    }
     if (now - this.lastManage > 500) {
       this.lastManage = now;
       this.manageUpgrades(now);
@@ -272,6 +291,7 @@ export class Terrain {
     if (this.maskDirty) {
       this.mask.needsUpdate = true;
       this.maskDirty = false;
+      this.far.nearChanged(this.loadedRect(), this.sunkAt);
     }
   }
 
@@ -316,6 +336,37 @@ export class Terrain {
     for (const c of this.chunks.values()) if (c.firstPaintDone) this.writeMask(c.tx, c.ty, 1);
     this.maskDirty = true;
   }
+
+  /** Same rule as the far vertex shader: a point is sunk if all 4 chunks around it (±0.01 chunk) are loaded. */
+  private readonly sunkAt = (x: number, z: number): boolean => {
+    const cs = this.uniforms.uChunkSize.value, o = this.uniforms.uMaskOrigin.value;
+    const mx = (x - o.x) / cs, mz = (z - o.y) / cs, E = 0.01;
+    return this.maskBit(mx - E, mz - E) && this.maskBit(mx + E, mz - E) && this.maskBit(mx - E, mz + E) && this.maskBit(mx + E, mz + E);
+  };
+
+  private maskBit(mx: number, mz: number): boolean {
+    const i = Math.floor(mx), j = Math.floor(mz);
+    return i >= 0 && j >= 0 && i < MASK_N && j < MASK_N && this.maskData[j * MASK_N + i] !== 0;
+  }
+
+  private loadedRect(): { minX: number; minZ: number; maxX: number; maxZ: number } | null {
+    let r: { minX: number; minZ: number; maxX: number; maxZ: number } | null = null;
+    for (const c of this.chunks.values()) {
+      if (!c.firstPaintDone) continue;
+      const b = c.bounds;
+      if (!r) r = { ...b };
+      else {
+        r.minX = Math.min(r.minX, b.minX);
+        r.minZ = Math.min(r.minZ, b.minZ);
+        r.maxX = Math.max(r.maxX, b.maxX);
+        r.maxZ = Math.max(r.maxZ, b.maxZ);
+      }
+    }
+    return r;
+  }
+
+  /** render-LOD switch (diagnostics / A-B tests); physics is unaffected either way */
+  lodEnabled = true;
 
   private writeMask(tx: number, ty: number, v: number): void {
     const i = tx - this.maskOx, j = ty - this.maskOy;
@@ -376,7 +427,7 @@ export class Terrain {
     for (const c of this.chunks.values()) {
       nearBytes += c.textureBytes;
       if (c.mesh) {
-        nearTris += (c.mesh.geometry.index!.count / 3) | 0;
+        nearTris += c.renderTriangles;
         if (c.mesh.visible) nearVisible++;
       }
     }
@@ -401,7 +452,8 @@ export class Terrain {
       imageryStats: { ...this.imagery.stats },
       detailZoom: this.detail?.zoom ?? 0,
       timings: Object.fromEntries(Object.entries(this.debugTimings).map(([k, v]) => [k, +v.toFixed(2)])),
-      chunkZooms: [...this.chunks.values()].map((c) => `${c.tx},${c.ty}:z${c.texZoom}`).join(' '),
+      chunkZooms: [...this.chunks.values()].map((c) => `${c.tx},${c.ty}:z${c.texZoom}/s${c.lod}`).join(' '),
+      uploads: this.uploader.copies,
     };
   }
 

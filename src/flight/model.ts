@@ -50,6 +50,8 @@ export interface AutopilotTarget {
   altitude?: number;
   /** true airspeed, m/s (drives the throttle) */
   speed?: number;
+  /** hold `speed` with pitch instead (throttle stays with the pilot; `altitude` is ignored): climb / descend at a set power */
+  pitchForSpeed?: boolean;
 }
 
 /** Pilot controls, already smoothed: −1..1 except throttle / brake 0..1. */
@@ -215,6 +217,8 @@ export class FlightModel {
   private altHold = 0;
   private bankHold = 0;
   private apThrI = 0;
+  private lastV = 0;
+  private accelF = 0;
   /** raw-mode elevator trim */
   trimElevator = 0;
 
@@ -354,6 +358,11 @@ export class FlightModel {
   setGear(down: boolean): void {
     if (!down && this.wow) return; // weight-on-wheels interlock
     this.gearLever = down;
+  }
+  /** the hold loops re-capture the current flight path / bank on the next step */
+  captureHolds(): void {
+    this.pitchActive = true;
+    this.rollActive = true;
   }
   setAutopilot(t: AutopilotTarget | null): void {
     this.autopilot = t ? { ...t } : null;
@@ -854,13 +863,17 @@ export class FlightModel {
     const Veff = Math.max(V, 15);
 
     // autopilot speed → throttle
-    if (ap && ap.speed !== undefined && !this.crashed) {
+    const accel = (V - this.lastV) / h;
+    this.lastV = V;
+    this.accelF += (accel - this.accelF) * Math.min(1, h * 4);
+    const pfs = ap !== null && ap.speed !== undefined && ap.pitchForSpeed === true;
+    if (ap && ap.speed !== undefined && !pfs && !this.crashed) {
       const e = ap.speed - V;
       this.apThrI = clamp(this.apThrI + 0.02 * e * h, 0, 1);
       c.throttle = clamp(this.apThrI + 0.06 * e, 0, 1);
     }
 
-    if (this.wow || this.crashed || V < 10) {
+    if (this.wow || this.crashed || V < 3) {
       // on the ground: direct surfaces; the hold loops re-capture after lift-off
       this.elevator = clamp(c.pitch, -1, 1);
       this.aileron = clamp(c.roll, -1, 1);
@@ -869,13 +882,15 @@ export class FlightModel {
       this.gammaInt = 0;
       return;
     }
-    const apPitch = ap !== null && ap.altitude !== undefined;
+    const apPitch = ap !== null && (ap.altitude !== undefined || pfs);
     const apRoll = ap !== null && ap.heading !== undefined;
 
     // ── pitch ──
     if (A.attitudeHold || apPitch) {
       let gdot: number;
-      if (apPitch) {
+      if (pfs) {
+        gdot = clamp(0.03 * (V - ap!.speed!) + 0.2 * this.accelF, -0.08, 0.08);
+      } else if (apPitch) {
         const lim = Math.min(12, 0.15 * V);
         const vs = clamp(0.12 * (ap!.altitude! - this.pos.y), -lim, lim);
         const gC = Math.asin(clamp(vs / Veff, -0.5, 0.5));
@@ -901,6 +916,13 @@ export class FlightModel {
         gdot = clamp(1.2 * (gC - gamma) + 0.4 * this.gammaInt, -0.12, 0.12);
       }
       if (A.overspeedProtection && V > 0.94 * s.maxSpeed) gdot += 0.03 * (V - 0.94 * s.maxSpeed);
+      // flight-path envelope: no loops / vertical dives from a held stick
+      if (A.attitudeHold || apPitch) {
+        if (gamma > 0.35 && gdot > 0) gdot *= Math.max(0, (0.5 - gamma) / 0.15);
+        if (gamma > 0.5) gdot = Math.min(gdot, -0.5 * (gamma - 0.5));
+        if (gamma < -0.45 && gdot < 0) gdot *= Math.max(0, (0.6 + gamma) / 0.15);
+        if (gamma < -0.6) gdot = Math.max(gdot, -0.5 * (gamma + 0.6));
+      }
       const cphi = Math.cos(phi);
       let n = (Math.cos(gamma) + (V * gdot) / G) / Math.max(cphi, 0.35);
       n = clamp(n, -1, s.kind === 'jet' ? 3 : 3.5);
@@ -931,8 +953,8 @@ export class FlightModel {
         this.rollActive = true;
         pC = c.roll * 1.2;
         const lim = 1.05;
-        if (pC > 0 && phi > lim - 0.25) pC *= clamp((lim - phi) / 0.25, 0, 1);
-        if (pC < 0 && phi < -lim + 0.25) pC *= clamp((lim + phi) / 0.25, 0, 1);
+        if (pC > 0 && phi > lim - 0.4) pC *= clamp((lim - phi) / 0.4, 0, 1);
+        if (pC < 0 && phi < -lim + 0.4) pC *= clamp((lim + phi) / 0.4, 0, 1);
         if (phi > lim) pC -= 2 * (phi - lim);
         if (phi < -lim) pC -= 2 * (phi + lim);
       } else {

@@ -9,34 +9,6 @@ import { FnGround, finiteState, Sim } from '../vehicle/testutil';
 
 const flat = () => new FnGround(() => 0);
 
-export interface Perf {
-  /** s, 0 → 100 km/h (automatic, full throttle) */
-  t100: number;
-  /** s, 0 → 200 km/h (-1 if not reached within the run) */
-  t200: number;
-  /** km/h, top speed */
-  vmax: number;
-  /** m, 100 → 0 km/h with full brake (ABS) */
-  brake100: number;
-  /** g, steady-state lateral acceleration on a 40 m skidpad-like constant-steer ramp */
-  latG: number;
-}
-
-export interface Stability {
-  /** max rear side-slip (deg) in a digital-steer lane change at 80 km/h */
-  laneSlipDeg: number;
-  /** max yaw rate (rad/s) during it */
-  laneYaw: number;
-  /** m lateral drift and deg heading change during a straight 100 → 0 stop */
-  stopDrift: number;
-  stopYawDeg: number;
-  /** max driven-wheel slip ratio during the full-throttle launch */
-  launchSlip: number;
-  /** lowest body up-vector y seen (rollover check) */
-  minUp: number;
-  finite: boolean;
-}
-
 function newSim(R: typeof RAPIER, spec: CarSpec, tuning: Partial<VehicleTuning>): Sim {
   return new Sim(R, flat(), { mode: 'automatic', spec, tuning });
 }
@@ -75,10 +47,11 @@ export function measureAccel(R: typeof RAPIER, spec: CarSpec, tuning: Partial<Ve
   s.run(0.5);
   s.input.throttle = 1;
   const t0 = s.t;
-  let t100 = -1, t200 = -1, launchSlip = 0, minUp = 1, last = 0, flatFor = 0;
+  let t100 = -1, t160 = -1, t200 = -1, launchSlip = 0, minUp = 1, last = 0, flatFor = 0;
   s.run(seconds, (ss) => {
     const v = ss.tel.speed * 3.6;
     if (t100 < 0 && v >= 100) t100 = ss.t - t0;
+    if (t160 < 0 && v >= 160) t160 = ss.t - t0;
     if (t200 < 0 && v >= 200) t200 = ss.t - t0;
     if (ss.t - t0 < 6 && ss.tel.wheels.some((w) => w.slipRatio > 0.3)) launchSlip += 1 / 120;
     if (ss.steps % 12 === 0) minUp = Math.min(minUp, upY(ss));
@@ -92,7 +65,7 @@ export function measureAccel(R: typeof RAPIER, spec: CarSpec, tuning: Partial<Ve
   const vmax = s.speed() * 3.6;
   const finite = finiteState(s.car);
   s.dispose();
-  return { t100, t200, vmax, launchSlip, minUp, finite };
+  return { t100, t160, t200, vmax, launchSlip, minUp, finite };
 }
 
 export function measureBrake(R: typeof RAPIER, spec: CarSpec, tuning: Partial<VehicleTuning>) {
@@ -163,17 +136,4 @@ export function measureLaneChange(R: typeof RAPIER, spec: CarSpec, tuning: Parti
   const r = { slipDeg: (maxSlip * 180) / Math.PI, yaw: maxYaw, minUp, kmh: s.speed() * 3.6, finite: finiteState(s.car) };
   s.dispose();
   return r;
-}
-
-export function measurePerf(R: typeof RAPIER, spec: CarSpec, tuning: Partial<VehicleTuning>, parts: { accel?: boolean; brake?: boolean; corner?: boolean } = {}): Partial<Perf> {
-  const out: Partial<Perf> = {};
-  if (parts.accel !== false) {
-    const a = measureAccel(R, spec, tuning);
-    out.t100 = a.t100;
-    out.t200 = a.t200;
-    out.vmax = a.vmax;
-  }
-  if (parts.brake !== false) out.brake100 = measureBrake(R, spec, tuning).dist;
-  if (parts.corner !== false) out.latG = measureCornering(R, spec, tuning).latG;
-  return out;
 }

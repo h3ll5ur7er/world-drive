@@ -17,7 +17,7 @@ import type { Airport } from '../../flight/airports';
 import { AirportField, FIELD_DEM_REACH, RUNWAY_BLEND } from './field';
 import { pointInRings, polyArea, splitConvex, tessellate, type Box } from './geom';
 import { lightMaterial, pavementMaterial, taxiLineMaterial } from './material';
-import { rectCorners, rectDistance, runwayGeo, runwaysTouching, type RunwayGeo } from './runways';
+import { rectCorners, rectDistance, rectTouchesBox, runwayGeo, runwaysTouching, type RunwayGeo } from './runways';
 
 export { runwayGeo, type RunwayGeo } from './runways';
 
@@ -87,7 +87,7 @@ export function buildAirportChunk(
   // ── dataset runways: the wide set feeds the height field (DEM weights + runway planes) ──
   const fieldGrow = M + 160;
   const wide = runwaysTouching(frame, bd.minX - fieldGrow - FIELD_DEM_REACH, bd.minZ - fieldGrow - FIELD_DEM_REACH, bd.maxX + fieldGrow + FIELD_DEM_REACH, bd.maxZ + fieldGrow + FIELD_DEM_REACH, 120);
-  const near = wide.runways.filter((g) => rectDistanceToBox(g, bd, M) < reachRw + RUNWAY_BLEND);
+  const near = wide.runways.filter((g) => rectTouchesBox(g, reachRw + RUNWAY_BLEND, bd.minX - M, bd.minZ - M, bd.maxX + M, bd.maxZ + M));
   if (!near.length && !osmAreas.length && !osmLines.length) return null;
 
   // taxiway half width from the airport's main runway width (nearest dataset airport)
@@ -263,7 +263,7 @@ export function buildAirportChunk(
     for (let i = RW.start[k], i1 = RW.start[k + 1]; i < i1; i++) {
       const g = runways[RW.items[i]];
       const px = x - g.cx, pz = z - g.cz;
-      if (Math.abs(px * g.ux + pz * g.uz) <= g.hl && Math.abs(px * g.rx + pz * g.rz) <= g.half) return true;
+      if (Math.abs(px * g.ux + pz * g.uz) <= g.hl + 1e-3 && Math.abs(px * g.rx + pz * g.rz) <= g.half + 1e-3) return true;
     }
     for (let i = SG.start[k], i1 = SG.start[k + 1]; i < i1; i++) if (segD2(SG.items[i], x, z) <= hw2) return true;
     for (let i = PL.start[k], i1 = PL.start[k + 1]; i < i1; i++) if (inPoly(k, PL.items[i], x, z)) return true;
@@ -594,23 +594,6 @@ export function buildAirportChunk(
   };
 }
 
-/** distance from the runway rectangle to the box grown by m (0 if they touch) — conservative via corners/centre */
-function rectDistanceToBox(g: RunwayGeo, b: Box, m: number): number {
-  const minX = b.minX - m, minZ = b.minZ - m, maxX = b.maxX + m, maxZ = b.maxZ + m;
-  // closest point of the box to the rectangle: sample box clamp of rectangle corners & centre, and rectangle distance of box corners
-  let best = Infinity;
-  const c = rectCorners(g);
-  for (let i = 0; i < 8; i += 2) {
-    const x = Math.min(maxX, Math.max(minX, c[i])), z = Math.min(maxZ, Math.max(minZ, c[i + 1]));
-    best = Math.min(best, Math.hypot(x - c[i], z - c[i + 1]));
-  }
-  for (const [x, z] of [[minX, minZ], [maxX, minZ], [maxX, maxZ], [minX, maxZ]]) best = Math.min(best, rectDistance(g, x, z));
-  // the centreline crossing the box
-  const cx = Math.min(maxX, Math.max(minX, g.cx)), cz = Math.min(maxZ, Math.max(minZ, g.cz));
-  best = Math.min(best, rectDistance(g, cx, cz));
-  return best;
-}
-
 function nearestAirport(frame: GeoFrame, airports: Airport[], b: Box): Airport | null {
   let best: Airport | null = null, bd = Infinity;
   const cx = (b.minX + b.maxX) / 2, cz = (b.minZ + b.maxZ) / 2;
@@ -622,14 +605,14 @@ function nearestAirport(frame: GeoFrame, airports: Airport[], b: Box): Airport |
   return best;
 }
 
-/** Instanced edge (white), threshold (green) and end (red) lights for the chunk's runway parts. */
-function buildLights(runways: RunwayGeo[], field: AirportField, core: Box): THREE.InstancedMesh | null {
+/** Edge (warm white, every ~60 m) and threshold (green, both ends) lights for the chunk's runway parts (point sprites: no direction, so no red end bars). */
+function buildLights(runways: RunwayGeo[], field: AirportField, core: Box): THREE.Points | null {
   const pts: number[] = [];
   const cols: number[] = [];
   const inCore = (x: number, z: number) => x >= core.minX && x < core.maxX && z >= core.minZ && z < core.maxZ;
   const add = (x: number, z: number, r: number, g: number, b: number) => {
     if (!inCore(x, z)) return;
-    pts.push(x, field.height(x, z) + 0.35, z);
+    pts.push(x, field.height(x, z) + 0.4, z);
     cols.push(r, g, b);
   };
   for (const g of runways) {
@@ -638,34 +621,26 @@ function buildLights(runways: RunwayGeo[], field: AirportField, core: Box): THRE
     for (let i = 0; i <= n; i++) {
       const s = (g.L * i) / n;
       const x = g.ax + g.ux * s, z = g.az + g.uz * s;
-      add(x + g.rx * off, z + g.rz * off, 4, 3.6, 2.6);
-      add(x - g.rx * off, z - g.rz * off, 4, 3.6, 2.6);
+      add(x + g.rx * off, z + g.rz * off, 1, 0.9, 0.65);
+      add(x - g.rx * off, z - g.rz * off, 1, 0.9, 0.65);
     }
     const m = Math.max(4, Math.round((g.hw * 2) / 3));
     for (let i = 0; i <= m; i++) {
       const b = -g.hw + (2 * g.hw * i) / m;
-      add(g.ax + g.rx * b - g.ux * 0.5, g.az + g.rz * b - g.uz * 0.5, 0.4, 4, 0.8);
-      add(g.bx + g.rx * b + g.ux * 0.5, g.bz + g.rz * b + g.uz * 0.5, 0.4, 4, 0.8);
-      add(g.ax + g.rx * b + g.ux * 1.5, g.az + g.rz * b + g.uz * 1.5, 4, 0.3, 0.2);
-      add(g.bx + g.rx * b - g.ux * 1.5, g.bz + g.rz * b - g.uz * 1.5, 4, 0.3, 0.2);
+      add(g.ax + g.rx * b - g.ux * 0.5, g.az + g.rz * b - g.uz * 0.5, 0.15, 1, 0.3);
+      add(g.bx + g.rx * b + g.ux * 0.5, g.bz + g.rz * b + g.uz * 0.5, 0.15, 1, 0.3);
     }
   }
   if (!pts.length) return null;
-  const geo = new THREE.SphereGeometry(0.35, 6, 4);
-  const mesh = new THREE.InstancedMesh(geo, lightMaterial(), pts.length / 3);
-  const mtx = new THREE.Matrix4();
-  const col = new THREE.Color();
-  for (let i = 0; i < pts.length / 3; i++) {
-    mtx.makeTranslation(pts[3 * i], pts[3 * i + 1], pts[3 * i + 2]);
-    mesh.setMatrixAt(i, mtx);
-    col.setRGB(cols[3 * i], cols[3 * i + 1], cols[3 * i + 2]);
-    mesh.setColorAt(i, col);
-  }
-  mesh.name = 'airport-lights';
-  mesh.frustumCulled = false;
-  mesh.castShadow = false;
-  mesh.receiveShadow = false;
-  return mesh;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+  geo.computeBoundingSphere();
+  const pts3 = new THREE.Points(geo, lightMaterial());
+  pts3.name = 'airport-lights';
+  pts3.matrixAutoUpdate = false;
+  pts3.renderOrder = 2;
+  return pts3;
 }
 
 // ───────────────────────────── layout (dataset only) ─────────────────────────────

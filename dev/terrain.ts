@@ -77,6 +77,16 @@ async function main() {
     log(`probe: plain receiveShadow mesh → textures ${a}, after disposing it ${renderer.info.memory.textures}`);
   }
   const terrain = new Terrain({ frame, elevation, renderer, imagery, quality });
+  if (P.get('lod') === '0') terrain.lodEnabled = false;
+  if (P.get('wire') === '1') {
+    const orig = THREE.Mesh.prototype.onBeforeRender;
+    void orig;
+    terrain.group.traverse(() => {});
+    setInterval(() => terrain.group.traverse((o) => {
+      const m = o as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
+      if (m.isMesh && o.name.startsWith('terrain-chunk')) m.material.wireframe = true;
+    }), 500);
+  }
   if (P.has('flatten')) terrain.setLook({ flatten: num('flatten', 0.55) });
   scene.add(terrain.group);
 
@@ -343,6 +353,56 @@ async function main() {
       log(`overlay ${ch.tx},${ch.ty}: shares chunk material ${ov.material === nc.mesh.material}, map is current chunk texture ${ov.material.map === nc.mesh.material.map}, chunk imagery z${nc.texZoom}, visible ${nc.mesh.visible}`);
     }
     log(`seam normals vs intact hill: overlay max err ${maxOv.toExponential(2)} (${nOv} verts), rim chunk verts max err ${maxRim.toExponential(2)} (${nRim} verts)`);
+  }
+  // split rendered triangles near / far (frustum-culled, as drawn)
+  {
+    const nearG = terrain.group.getObjectByName('terrain-near')!, farG = terrain.group.getObjectByName('terrain-far')!;
+    renderer.info.autoReset = false;
+    const measure = () => {
+      renderer.info.reset();
+      renderer.render(scene, camera);
+      return renderer.info.render.triangles;
+    };
+    farG.visible = false;
+    const tn = measure();
+    farG.visible = true;
+    nearG.visible = false;
+    const tf = measure();
+    nearG.visible = true;
+    renderer.info.autoReset = true;
+    log(`drawn triangles: near ${tn}, far ${tf} (lod ${terrain.lodEnabled ? 'on' : 'off'})`);
+  }
+  // conservative LOD sink statistics (how much coarse chunks are lowered)
+  {
+    const all: number[][] = [[], []];
+    for (const ch of chunks) {
+      const nc = ch as unknown as NearChunk;
+      const a = nc.mesh.geometry.getAttribute('lodSink').array as Uint16Array;
+      const V = nc.N + 1;
+      for (let j = 0; j <= nc.N; j += 2)
+        for (let i = 0; i <= nc.N; i += 2) {
+          const v = j * V + i;
+          all[0].push(a[v * 2] / 1000);
+          if (i % 4 === 0 && j % 4 === 0) all[1].push(a[v * 2 + 1] / 1000);
+        }
+    }
+    const q = (v: number[], p: number) => v.sort((x, y) => x - y)[Math.floor((v.length - 1) * p)];
+    log(`LOD sink over coarse vertices (m) stride2: median ${q(all[0], 0.5).toFixed(3)} p90 ${q(all[0], 0.9).toFixed(3)} p99 ${q(all[0], 0.99).toFixed(2)} p95 ${q(all[0], 0.95).toFixed(3)} max ${q(all[0], 1).toFixed(2)}; stride4: median ${q(all[1], 0.5).toFixed(3)} p90 ${q(all[1], 0.9).toFixed(3)} p99 ${q(all[1], 0.99).toFixed(2)} p95 ${q(all[1], 0.95).toFixed(3)} max ${q(all[1], 1).toFixed(2)}`);
+  }
+  // idle check: nothing should be uploaded while the focus stands still
+  {
+    const u0 = terrain.stats().uploads;
+    await new Promise((r) => setTimeout(r, 5000));
+    log(`idle 5 s: texture copies ${terrain.stats().uploads - u0}, queued ${terrain.stats().queued}`);
+  }
+  if (P.get('lodcolor') === '1') {
+    terrain.group.traverse((o) => {
+      const m = o as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
+      if (!m.isMesh || !o.name.startsWith('terrain-chunk')) return;
+      const [, , tx, ty] = o.name.split('-').map(Number);
+      const lod = (terrain.getChunk(tx, ty) as unknown as NearChunk).lod;
+      m.material.color.set(lod === 1 ? 0xffffff : lod === 2 ? 0xff9090 : 0x9090ff);
+    });
   }
   const st = terrain.stats();
   log(`stats ${JSON.stringify(st)}`);
