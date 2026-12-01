@@ -65,6 +65,7 @@ const LOD1_MIN_PATH_W = 2.5;
 export function keepRows(n: number, m: number, P: Float64Array, N: Float64Array | null, tol: Tol, cand: Uint8Array | null, pin: Uint8Array | null): Uint8Array {
   const keep = new Uint8Array(n);
   if (n === 0) return keep;
+  if ((globalThis as { __roadsNoDecim?: boolean }).__roadsNoDecim) { keep.fill(1); return keep; } // (diagnostics: full detail)
   keep[0] = keep[n - 1] = 1;
   const next = (r: number) => { r++; if (cand) while (r < n - 1 && !cand[r]) r++; return r; };
   const fits = (k: number, j: number): boolean => {
@@ -796,28 +797,42 @@ export function buildMeshes(
         }
         ids[r] = id;
       }
-      const strip = (a: number, c: number, keep: Uint8Array) => {
+      const all = lats.map((_, c) => c);
+      const strip = (a: number, c: number, keep: Uint8Array, cols: number[]) => {
         let prev = -1;
         for (let r = a; r <= c; r++) {
           if (!keep[r]) continue;
-          if (prev >= 0) for (let cc = 0; cc + 1 < m; cc++) L.quad(ids[prev][cc], ids[prev][cc + 1], ids[r][cc], ids[r][cc + 1], 0, 1, 0);
+          if (prev >= 0) for (let q2 = 0; q2 + 1 < cols.length; q2++) {
+            const c0 = cols[q2], c1 = cols[q2 + 1];
+            L.quad(ids[prev][c0], ids[prev][c1], ids[r][c0], ids[r][c1], 0, 1, 0);
+          }
           prev = r;
         }
       };
       const st0 = L.set(LOD0_ONLY, cat);
-      if (drop1) strip(0, nR - 1, k0);
+      if (drop1) strip(0, nR - 1, k0, all);
       else {
         const k1 = keepRows(nR, m, P, null, T1, k0, null);
+        // LOD1 across the edges only, where the centre lies on the line between them (no crown / kink)
+        let cols1 = all;
+        if (m === 3) {
+          let flat = true;
+          for (let r = 0; r < nR && flat; r++) {
+            const o = r * 9;
+            if (Math.abs(P[o + 4] - (P[o + 1] + P[o + 7]) / 2) > 0.03) flat = false;
+          }
+          if (flat) cols1 = [0, 2];
+        }
         let A = 0;
         for (let B = 1; B < nR; B++) {
           if (!k1[B]) continue;
-          let inner = false;
+          let inner = cols1 !== all;
           for (let r = A + 1; r < B && !inner; r++) if (k0[r]) inner = true;
-          if (!inner) { L.set(LOD_BOTH, cat); strip(A, B, k1); }
+          if (!inner) { L.set(LOD_BOTH, cat); strip(A, B, k1, all); }
           else {
             const cell = L.cellAt(rows[k + A].x, rows[k + A].z);
-            L.set(LOD0_ONLY, cat, cell); strip(A, B, k0);
-            L.set(LOD1_ONLY, cat, cell); strip(A, B, k1);
+            L.set(LOD0_ONLY, cat, cell); strip(A, B, k0, all);
+            L.set(LOD1_ONLY, cat, cell); strip(A, B, k1, cols1);
           }
           A = B;
         }
@@ -855,10 +870,15 @@ export function buildMeshes(
 
   function overTrench(e: Edge, rows: Row[]) {
     const s = e.style;
+    const th = 0.7;
+    const prof = [[-s.hw, 0, -s.hw, -th, -1, 0], [-s.hw, -th, s.hw, -th, 0, -1], [s.hw, -th, s.hw, 0, 1, 0]];
+    // the deck slab is lofted along runs of consecutive spans over the trench
+    let run: Row[] = [];
+    const flush = () => { if (run.length >= 2) lodLoft(st, run, [-s.hw, s.hw], prof, prof, concrete, 'trench'); run = []; };
     for (let k = 0; k + 1 < rows.length; k++) {
       const a = rows[k], c = rows[k + 1];
       const mx = (a.x + c.x) / 2, mz = (a.z + c.z) / 2, mh = (a.h + c.h) / 2;
-      if (!nearTunnel(mx, mz)) continue;
+      if (!nearTunnel(mx, mz)) { flush(); continue; }
       let over = false;
       for (const ts of tunnelSegs) {
         const te = edges[net.sEdge[ts]];
@@ -867,14 +887,13 @@ export function buildMeshes(
         if (dx * dx + dz * dz > lim * lim) continue;
         if ((net.sh0[ts] + net.sh1[ts]) / 2 < mh - 2) { over = true; break; }
       }
-      if (!over) continue;
-      const th = 0.7;
-      const st0 = st.set(LOD_BOTH, 'trench');
-      loft(st, [a, c], [[-s.hw, 0, -s.hw, -th, -1, 0], [-s.hw, -th, s.hw, -th, 0, -1], [s.hw, -th, s.hw, 0, 1, 0]], concrete);
-      st.restore(st0);
+      if (!over) { flush(); continue; }
+      if (!run.length) run.push(a);
+      run.push(c);
       // a car deck over the open trench gets parapets (where nothing drivable continues beside it)
       if (s.kind === 'road' && s.drivable) for (const side of [-1, 1]) parapet(e, [a, c], side, th);
     }
+    flush();
   }
 
   /**

@@ -354,12 +354,13 @@ describe('destinations', () => {
   });
 
   it('finalises a far destination when the taxi gets close', () => {
-    // top tier + rng 0.99 → airport job → (no airports yet) long premium ride to a raw lat/lon
-    const h = harness({ profile: { licensed: true, rating: 5, ratedTrips: 100 }, rng: () => 0.99 });
+    // Intercity tier + rng 0.99 → intercity job (not a known town) → long ride to a raw lat/lon
+    const h = harness({ profile: { licensed: true, rating: 4.3, ratedTrips: 30 }, rng: () => 0.99 });
     h.roadRadius.r = 2500;
     boardOne(h);
     const d = h.game.destination!;
-    expect(d.airport).toBe(true);
+    expect(d.job).toBe('intercity');
+    expect(d.airport).toBe(false);
     expect(d.finalised).toBe(false);
     expect(d.distance).toBeGreaterThan(19000);
     expect(d.name).toMatch(/km .* of Thun$/);

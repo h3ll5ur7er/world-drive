@@ -10,6 +10,8 @@ import { CameraRig } from './camera';
 import { CarVisual } from './car';
 import { DEFAULT_START } from './core/config';
 import { GeoFrame, headingDeg } from './core/geo';
+import { cruiseSeconds, flightTimeText } from './game/flightGuide';
+import { BOARD_RADIUS, FlightOps, type CruiseInfo, type FlightArrival } from './game/flightOps';
 import { ParkingPractice, type ParkingKind } from './game/parking';
 import {
   makeGroundHit,
@@ -19,6 +21,7 @@ import {
   type TransmissionMode,
   type VehicleTelemetry,
 } from './core/types';
+import { findAirport, type FlightUi } from './flight';
 import { InputManager } from './input';
 import { DrivingExam } from './exam';
 import { Garage, type GarageUi } from './garage';
@@ -29,7 +32,16 @@ import { PerfGovernor } from './perf';
 import { RoadSigns, type PlayerRuleState } from './signs';
 import { NO_RULES, type RoadRules } from './sim/rules';
 import { ActorRegistry, makeActor, type Actor } from './sim/actors';
-import { TIERS as TAXI_TIERS, TaxiGame, type ExamResult, type FareApi, type TaxiUi } from './taxi';
+import {
+  TIERS as TAXI_TIERS,
+  TaxiGame,
+  type CharterTrip,
+  type ExamResult,
+  type FareApi,
+  type FlightEvent,
+  type TaxiContext,
+  type TaxiUi,
+} from './taxi';
 import { Traffic } from './traffic';
 import { UI, loadSettings, saveSettings, type HudFrame, type Place } from './ui';
 import { Vehicle } from './vehicle';
@@ -41,6 +53,8 @@ const PHYSICS_DT = 1 / 120;
 const MAX_SUBSTEPS = 8;
 /** Re-centre the world frame when the player teleports farther than this from the origin. */
 const REFRAME_DISTANCE = 20000;
+/** …and when the aircraft has flown this far from it. */
+const FLIGHT_REFRAME_DISTANCE = 100000;
 
 const PIXEL_RATIO_CAP: Record<Settings['quality'], number> = { low: 1, medium: 1.5, high: 2 };
 
@@ -68,6 +82,12 @@ interface Session {
   taxi: TaxiGame;
   exam: DrivingExam;
   examOffered: boolean;
+  /** the aircraft, its airport and the flight plan */
+  flight: FlightOps;
+  /** the taxi is put away (the player flew off; it is brought to the aircraft after landing) */
+  carStowed: boolean;
+  /** the parked taxi is registered with the other road users */
+  parkedListed: boolean;
   ready: boolean;
 }
 
@@ -99,6 +119,11 @@ class Game {
   private garageTick = 0;
   private prevEngineRunning = true;
   private focus = new THREE.Vector3();
+  /** fast-forwarded flight in progress: shown instead of the loading screen */
+  private cruise: { info: CruiseInfo; t0: number; dur: number } | null = null;
+  /** what tapping the contextual prompt does right now */
+  private promptAction: (() => void) | null = null;
+  private audioMuted = false;
 
   constructor() {
     // first-time players get defaults that suit the device (phones: lower quality, fewer extras)
@@ -126,20 +151,27 @@ class Game {
 
     this.ui = new UI(document.getElementById('ui')!, this.settings, {
       onStart: (p) => void this.start(p),
-      onTeleport: (p) => void this.teleportTo(p),
+      onTeleport: (p) => {
+        if (this.session?.flight.flying) this.ui.toast('Land and leave the aircraft before travelling', 3500, 'warn');
+        else void this.teleportTo(p);
+      },
       onSettingsChange: (s, key) => this.applySetting(s, key),
       onPauseChange: (paused) => {
         this.input.setEnabled(!paused && !!this.session?.ready);
-        this.audio.setPaused(paused);
+        this.session?.flight.setPaused(paused);
       },
       onResetCar: () => this.resetCar(),
       onPromptAction: () => {
         const s = this.session;
-        if (s && s.ready && !this.ui.paused) this.toggleOnFoot(s);
+        if (s && s.ready && !this.ui.paused) (this.promptAction ?? (() => this.toggleOnFoot(s)))();
       },
       onNavigate: (place) => {
         const s = this.session;
-        if (s && s.ready) void s.nav.setDestination(place, s.vehicle.telemetry);
+        if (s && s.ready && !s.flight.flying) void s.nav.setDestination(place, s.vehicle.telemetry);
+      },
+      onFlightPlan: () => {
+        const s = this.session;
+        if (s && s.ready && !this.ui.paused) s.flight.openPlanner();
       },
     });
 
@@ -147,17 +179,28 @@ class Game {
     this.garage.onCarChange = () => {
       const s = this.session;
       if (!s || !s.ready) return;
+      if (s.flight.flying || s.carStowed) {
+        this.ui.toast('Your car will be ready at your next stop', 4000);
+        return;
+      }
       const p = s.vehicle.telemetry.position;
       const ll = s.frame.toLatLon(p.x, p.z);
       this.ui.toast('Your car is being delivered…', 3000);
       void this.start({ lat: ll.lat, lon: ll.lon, name: this.placeName || 'your location' });
     };
     this.garage.onChange = () => this.pushGarage();
+    this.garage.onPlaneChange = () => this.session?.flight.refreshAircraft();
     window.addEventListener('resize', () => this.resize());
     window.addEventListener('keydown', (e) => {
       if ((e.code !== 'KeyK' && e.code !== 'KeyJ') || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+      const s = this.session;
+      if (s && s.flight.flying) {
+        // in the air J fast-forwards the flight
+        if (e.code === 'KeyJ' && s.ready && !this.ui.paused) s.flight.cruise();
+        return;
+      }
       this.toggleParking(e.code === 'KeyJ' ? 'bay' : 'parallel');
     });
     window.addEventListener('keydown', () => void this.audio.unlock(), { once: true });
@@ -187,6 +230,7 @@ class Game {
     const s = this.session;
     if (!s) return;
     this.session = null;
+    s.flight.dispose();
     s.exam.dispose();
     s.taxi.dispose();
     s.walker.dispose();
@@ -202,14 +246,24 @@ class Game {
     s.physics.free();
   }
 
-  private async start(place: Place): Promise<void> {
+  /**
+   * Build the world around `place`. With `arrival` the player comes by air: the aircraft continues its
+   * flight there (on final for the destination after a fast-forward) and the taxi is brought along.
+   */
+  private async start(place: Place, arrival: FlightArrival | null = null): Promise<void> {
     if (this.starting) return;
     this.starting = true;
     void this.audio.unlock();
     this.ui.showHud(false);
-    this.ui.showLoading(0.02, `Travelling to ${place.name}…`);
+    // a fast-forwarded flight shows its own en-route screen instead
+    const loading = (f: number, label: string) => {
+      if (!this.cruise) this.ui.showLoading(f, label);
+    };
+    loading(0.02, arrival ? 'Entering new airspace…' : `Travelling to ${place.name}…`);
     this.input.setEnabled(false);
     try {
+      // a passenger on board the aircraft comes along to the new world
+      const charter = arrival ? charterOf(this.session) : null;
       this.disposeSession();
       const settings = this.settings;
       const frame = new GeoFrame(place.lat, place.lon);
@@ -220,6 +274,7 @@ class Game {
       const env = new Environment(scene, this.renderer, { quality: settings.quality, lat: place.lat, lon: place.lon });
       env.setTimeOfDay(settings.timeOfDay);
       const world = new World({ frame, scene, renderer: this.renderer, rapier: RAPIER, physics, settings });
+      world.setNight(env.isNight);
       const carSpec = this.garage.carSpec();
       const vehicle = new Vehicle(RAPIER, physics, world, carSpec, this.garage.carTuning());
       vehicle.setTransmission(settings.transmission);
@@ -312,7 +367,7 @@ class Game {
       const navigate = (place: Place | null) => void nav.setDestination(place, vehicle.telemetry);
       const nearestRoad = (x: number, z: number, maxDist: number, streetsOnly?: boolean) =>
         world.nearestRoad(x, z, maxDist, streetsOnly);
-      const taxi = new TaxiGame({
+      const taxiCtx: TaxiContext & { airfield: () => ReturnType<FlightOps['airfield']>; canFly: () => boolean } = {
         frame,
         fares: {
           requestFares: (x, z, minDist, maxDist, count) => fareApi.requestFares?.(x, z, minDist, maxDist, count) ?? [],
@@ -326,7 +381,12 @@ class Game {
         toast,
         examActive: () => exam.active,
         modifiers: () => this.garage.modifiers(),
-      });
+        // flying: passengers near an airport may want to be flown somewhere
+        airfield: () => flight.airfield(),
+        canFly: () => this.garage.canFly().ok,
+      };
+      const taxi = new TaxiGame(taxiCtx);
+      if (charter) (taxi as unknown as Partial<CharterApi>).resumeCharter?.(charter);
       // the garage is paid from this career's purse
       this.garage.setWallet({
         cash: () => taxi.hud.cash,
@@ -344,9 +404,27 @@ class Game {
         guidance: () => nav.guidance,
         rules: signs.player,
         parking,
-        onFoot: () => session.onFoot,
+        onFoot: () => session.onFoot || flight.flying,
         settings: () => this.settings,
         toast,
+      });
+      const flight = new FlightOps({
+        frame,
+        scene,
+        world,
+        camera: this.camera,
+        overlay: document.body,
+        ui: this.ui as unknown as Partial<FlightUi>,
+        canFly: () => this.garage.canFly(),
+        payForFlight: () => this.garage.payForFlight(),
+        toast,
+        travel: (a, info) => void this.travelByAir(a, info),
+        requestLeave: () => {
+          if (this.session === session && session.ready && !this.ui.paused) this.leaveAircraft(session);
+        },
+        onEvent: (e) => (taxi as unknown as Partial<CharterApi>).flightEvent?.(e),
+        isNight: () => env.isNight,
+        volume: () => this.settings.masterVolume,
       });
       const session: Session = {
         frame,
@@ -370,12 +448,29 @@ class Game {
         taxi,
         exam,
         examOffered: false,
+        flight,
+        carStowed: false,
+        parkedListed: false,
         ready: false,
       };
       this.session = session;
 
-      await world.loadInitial(0, 0, (f, label) => this.ui.showLoading(f, label));
-      this.spawnAt(session, 0, 0, true);
+      if (arrival) {
+        // the taxi is put away until the aircraft has landed
+        this.stowCar(session);
+        await flight.arrive(arrival);
+        if (arrival.cruise) {
+          // let the runway appear before the curtain lifts, and the en-route screen finish
+          await waitFor(() => this.session !== session || flight.runwayLoaded(), 20000);
+          const c = this.cruise;
+          if (c) await waitFor(() => performance.now() - c.t0 >= c.dur, c.dur + 1000);
+        }
+        if (this.session !== session) return;
+        this.perf.hold(3000);
+      } else {
+        await world.loadInitial(0, 0, loading);
+        this.spawnAt(session, 0, 0, true);
+      }
       session.ready = true;
       (window as unknown as { __ready: boolean }).__ready = true;
       this.ui.setAttribution(world.attribution() + (SIGNS_ENABLED ? ' · Signals & signs: OSM via Overpass API' : ''));
@@ -384,8 +479,10 @@ class Game {
       this.input.setEnabled(!this.ui.paused);
       this.acc = 0;
       this.last = performance.now();
-      this.setHint(startHint(settings.transmission), 9000);
-      this.offerExam(session);
+      if (!arrival) {
+        this.setHint(startHint(settings.transmission), 9000);
+        this.offerExam(session);
+      }
       setHash(place.lat, place.lon);
     } catch (err) {
       console.error(err);
@@ -395,13 +492,117 @@ class Game {
       this.ui.showStartMenu(place);
     } finally {
       this.starting = false;
+      if (this.cruise) {
+        this.cruise = null;
+        (this.ui as unknown as Partial<FlightUi>).setCruise?.(null);
+      }
     }
+  }
+
+  /** Continue the flight in a world rebuilt around the destination (fast-forward) or around the aircraft. */
+  private async travelByAir(a: FlightArrival, info: CruiseInfo | null): Promise<void> {
+    // never from inside a frame: the session is replaced
+    await Promise.resolve();
+    if (this.starting) return;
+    let place: Place = { lat: a.lat, lon: a.lon, name: 'new airspace' };
+    const dest = info ? findAirport(a.destIata) : null;
+    if (info && dest) {
+      place = { lat: dest.lat, lon: dest.lon, name: info.toName };
+      this.cruise = { info, t0: performance.now(), dur: cruiseSeconds(info.km) * 1000 };
+      this.pushCruise();
+    }
+    await this.start(place, a);
+  }
+
+  private pushCruise(): void {
+    const c = this.cruise;
+    if (!c) return;
+    const f = Math.min(1, (performance.now() - c.t0) / c.dur);
+    const i = c.info;
+    (this.ui as unknown as Partial<FlightUi>).setCruise?.({
+      fromName: i.fromName,
+      toName: i.toName,
+      fromLat: i.fromLat,
+      fromLon: i.fromLon,
+      toLat: i.toLat,
+      toLon: i.toLon,
+      progress: f,
+      etaText: flightTimeText(i.km * (1 - f), i.speed),
+    });
+  }
+
+  /** Put the taxi away: no physics, not drawn, not in anyone's way. */
+  private stowCar(s: Session): void {
+    if (s.carStowed) return;
+    s.carStowed = true;
+    s.vehicle.body.setEnabled(false);
+    s.car.group.visible = false;
+    this.listParked(s, false);
+  }
+
+  private unstowCar(s: Session): void {
+    if (!s.carStowed) return;
+    s.carStowed = false;
+    s.vehicle.body.setEnabled(true);
+    s.car.group.visible = true;
+  }
+
+  private listParked(s: Session, on: boolean): void {
+    if (on === s.parkedListed) return;
+    s.parkedListed = on;
+    if (on) s.actors.add(s.parked);
+    else s.actors.remove(s.parked);
+  }
+
+  /** After a flight the taxi waits beside the aircraft (beyond the left wingtip). */
+  private deliverTaxi(s: Session): void {
+    const a = s.flight.aircraft;
+    if (!a) return;
+    const t = a.telemetry;
+    const tel = s.vehicle.telemetry;
+    if (!s.carStowed && tel.position.distanceTo(t.position) < 250) return;
+    const h = t.heading;
+    const side = a.spec.span / 2 + 3.5;
+    const x = t.position.x - Math.cos(h) * side - Math.sin(h);
+    const z = t.position.z - Math.sin(h) * side + Math.cos(h);
+    if (!s.world.sample(x, z, SPAWN_HIT, t.position.y)) return; // not loaded yet: try again next frame
+    this.unstowCar(s);
+    s.vehicle.teleport(x, z, h, SPAWN_HIT.height);
+    s.vehicle.updateTelemetry(0);
+    s.car.update(tel, 0);
+    s.taxi.reset();
+    s.signs.resetPlayer();
+    this.ui.toast('Your taxi is waiting beside the aircraft', 4000);
+  }
+
+  private boardAircraft(s: Session): void {
+    if (!s.flight.board()) return;
+    s.walker.leave();
+    s.onFoot = false;
+    // a passenger who flies along decides where the flight goes
+    const ch = (s.taxi as unknown as Partial<CharterApi>).charter;
+    const dest = ch && ch.stage === 'flying' ? findAirport(ch.toIata) : null;
+    if (dest) {
+      s.flight.setDestination(dest);
+      this.ui.toast(`Flight plan: ${ch!.passenger.name} to ${ch!.toName} (${dest.iata})`, 5000);
+    }
+    this.setHint('Shift = throttle · S pulls up, W pushes · A/D roll · B brakes · X gear · [ ] flaps · Z autopilot · G flight plan', 14000);
+  }
+
+  private leaveAircraft(s: Session): void {
+    const h = s.flight.leave(DOOR);
+    if (h !== h) return;
+    s.walker.enter(DOOR.x, DOOR.z, h, DOOR.y);
+    s.onFoot = true;
+    this.deliverTaxi(s);
+    if (!s.carStowed) this.listParked(s, true);
   }
 
   /** Teleport: within the current frame if close enough, otherwise rebuild the world around the new place. */
   private async teleportTo(place: Place): Promise<void> {
     const s = this.session;
     if (!s || !s.ready) return this.start(place);
+    if (s.flight.flying) return;
     const p = s.frame.toLocal(place.lat, place.lon);
     if (Math.hypot(p.x, p.z) > REFRAME_DISTANCE) return this.start(place);
     if (this.starting) return;
@@ -430,6 +631,7 @@ class Game {
   /** Put the car on the nearest road to (x,z), or on the terrain there if no road is near. */
   private spawnAt(s: Session, x: number, z: number, snapCamera: boolean): void {
     const road = this.findSpawn(s, x, z);
+    this.unstowCar(s);
     if (road) s.vehicle.teleport(road.x, road.z, road.heading, this.roadHeight(s, road));
     else s.vehicle.teleport(x, z, 0);
     s.vehicle.updateTelemetry(0);
@@ -468,6 +670,12 @@ class Game {
   private resetCar(): void {
     const s = this.session;
     if (!s || !s.ready) return;
+    if (s.flight.flying) {
+      s.flight.reset();
+      if (this.ui.paused) this.ui.setPaused(false);
+      return;
+    }
+    this.unstowCar(s);
     // "reset" means: back onto the closest road, whatever it is. On foot it brings the taxi to the driver
     // (who stays where they are), so a car left far away can be called.
     const p = s.onFoot ? s.walker.position : s.vehicle.telemetry.position;
@@ -498,6 +706,7 @@ class Game {
         break;
       case 'masterVolume':
         this.audio.setVolume(next.masterVolume);
+        s?.flight.setVolume(next.masterVolume);
         break;
       case 'timeOfDay':
         if (s) {
@@ -507,6 +716,7 @@ class Game {
           s.pedestrians.setNight(s.env.isNight);
           s.signs.setNight(s.env.isNight);
           s.walker.setNight(s.env.isNight);
+          s.world.setNight(s.env.isNight);
         }
         break;
       case 'mirrors':
@@ -528,7 +738,9 @@ class Game {
         this.perf.setQuality(next.quality);
         this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, PIXEL_RATIO_CAP[next.quality]));
         this.resize();
-        if (s && s.ready && prev.quality !== next.quality) {
+        if (s && s.ready && prev.quality !== next.quality && s.flight.flying) {
+          void this.travelByAir(s.flight.snapshot(false), null);
+        } else if (s && s.ready && prev.quality !== next.quality) {
           // geometry detail is baked into the chunks: rebuild the world where the car is
           const p = s.vehicle.telemetry.position;
           const ll = s.frame.toLatLon(p.x, p.z);
@@ -542,7 +754,7 @@ class Game {
 
   private toggleParking(kind: ParkingKind): void {
     const s = this.session;
-    if (!s || !s.ready || this.ui.paused) return;
+    if (!s || !s.ready || this.ui.paused || s.flight.flying) return;
     const tel = s.vehicle.telemetry;
     if (s.parking.active && !s.parking.isFinished) {
       s.parking.stop();
@@ -574,6 +786,7 @@ class Game {
     if (dt > 0.25) dt = 0.25;
     if (dt > 0) this.fps += (1 / dt - this.fps) * 0.05;
 
+    if (this.cruise) this.pushCruise();
     const s = this.session;
     if (!s) {
       this.renderer.setClearColor(0x0b1016);
@@ -582,26 +795,31 @@ class Game {
     }
     this.perf.beginFrame();
 
-    this.input.setMode(s.onFoot ? 'foot' : 'drive');
+    const fl = s.flight;
+    let flying = fl.flying;
+    this.input.setMode(s.onFoot || flying ? 'foot' : 'drive');
+    this.input.setTouchHidden(flying);
     const input = this.input.poll(dt);
     const paused = this.ui.paused || !s.ready;
 
     if (s.ready) {
       if (input.pause) this.ui.togglePause();
       if (!this.ui.paused) this.handleActions(s, input);
+      flying = fl.flying;
     }
 
     const tel = s.vehicle.telemetry;
     if (!paused) {
       // on foot the car stays parked: handbrake on, no driver input
-      s.vehicle.setInput(s.onFoot ? parkedInput(input) : input);
+      s.vehicle.setInput(s.onFoot || flying ? parkedInput(input) : input);
       const endPhysics = this.perf.section('physics');
       this.acc += dt;
       let steps = 0;
+      const drive = !s.carStowed;
       while (this.acc >= PHYSICS_DT && steps < MAX_SUBSTEPS) {
-        s.vehicle.prePhysics(PHYSICS_DT);
+        if (drive) s.vehicle.prePhysics(PHYSICS_DT);
         s.physics.step();
-        s.vehicle.postPhysics(PHYSICS_DT);
+        if (drive) s.vehicle.postPhysics(PHYSICS_DT);
         this.acc -= PHYSICS_DT;
         steps++;
       }
@@ -609,13 +827,28 @@ class Game {
       s.vehicle.updateTelemetry(this.acc / PHYSICS_DT);
       endPhysics();
       const endGameplay = this.perf.section('gameplay');
-      this.watchdogs(s, dt);
+      if (!flying && !s.carStowed) this.watchdogs(s, dt);
       guard('parking', () => s.parking.update(tel, dt));
       // publish the player to the other road users, then let them move
       const pl = s.player;
       FWD.set(0, 0, -1).applyQuaternion(tel.quaternion);
       const carHeading = Math.atan2(FWD.x, -FWD.z);
-      if (s.onFoot) {
+      if (flying && fl.aircraft) {
+        const at = fl.aircraft.telemetry;
+        pl.x = at.position.x;
+        pl.y = at.position.y;
+        pl.z = at.position.z;
+        pl.vx = at.velocity.x;
+        pl.vz = at.velocity.z;
+        pl.heading = at.heading;
+        pl.halfLength = 6;
+        pl.halfWidth = 6;
+        const pk = s.parked;
+        pk.x = tel.position.x;
+        pk.y = tel.position.y;
+        pk.z = tel.position.z;
+        pk.heading = carHeading;
+      } else if (s.onFoot) {
         // the walking driver is what traffic has to look out for; the taxi is a parked car
         const w = s.walker;
         pl.x = w.position.x;
@@ -642,7 +875,7 @@ class Game {
         pl.halfWidth = s.vehicle.telemetry.spec.width / 2;
       }
       guard('navigation', () => s.nav.update(tel, dt));
-      guard('taxi', () => s.taxi.update(tel, dt, s.onFoot));
+      guard('taxi', () => s.taxi.update(tel, dt, s.onFoot || flying));
       guard('exam', () => {
         const result = s.exam.update(tel, dt);
         if (result) this.finishExam(s, result);
@@ -651,12 +884,21 @@ class Game {
     }
 
     s.car.update(tel, paused ? 0 : dt);
-    if (s.onFoot) {
+    if (flying) s.car.setInteriorView(false);
+    else if (s.onFoot) {
       if (!paused) guard('walker', () => s.walker.update(input, dt));
       s.car.setInteriorView(false);
+      if (s.carStowed) this.deliverTaxi(s);
     } else {
       s.rig.update(tel, input, dt);
       s.car.setInteriorView(s.rig.interior);
+    }
+    // the aircraft: parked on its stand, or flown by the player (then it also owns the camera)
+    const air = flying && fl.aircraft ? fl.aircraft.telemetry.position : null;
+    guard('flight', () => fl.update(dt, air ?? (s.onFoot ? s.walker.position : tel.position), paused));
+    if (air && s.ready && !paused) {
+      if (!s.carStowed && air.distanceTo(tel.position) > 1500) this.stowCar(s);
+      if (!this.starting && Math.hypot(air.x, air.z) > FLIGHT_REFRAME_DISTANCE) void this.travelByAir(fl.snapshot(false), null);
     }
     // after the camera moved, so "out of sight" spawn checks use this frame's view
     if (!paused) {
@@ -672,16 +914,22 @@ class Game {
       end();
     }
 
-    this.focus.copy(s.onFoot ? s.walker.position : tel.position);
+    this.focus.copy(air ?? (s.onFoot ? s.walker.position : tel.position));
     const endWorld = this.perf.section('world');
     s.world.update(this.focus, dt);
     endWorld();
     s.env.update(this.focus, this.camera, dt);
+    // the car is not heard from the cockpit
+    const mute = this.ui.paused || flying;
+    if (mute !== this.audioMuted) {
+      this.audioMuted = mute;
+      this.audio.setPaused(mute);
+    }
     this.audio.update(tel, paused ? 0 : dt, { interior: !s.onFoot && s.rig.interior });
 
     if (s.ready) this.updateHud(s, dt, now);
 
-    if (this.settings.mirrors && !s.onFoot) {
+    if (this.settings.mirrors && !s.onFoot && !flying) {
       const endMirrors = this.perf.section('mirrors');
       s.car.renderMirrors(this.renderer, s.scene);
       endMirrors();
@@ -725,16 +973,23 @@ class Game {
       const wheelY = tel.position.y - s.vehicle.telemetry.spec.height / 2 + s.vehicle.telemetry.spec.rideHeight - s.vehicle.telemetry.spec.wheelRadius;
       s.walker.enter(door.x, door.z, Math.atan2(FWD.x, -FWD.z), wheelY);
       s.onFoot = true;
-      s.actors.add(s.parked);
+      this.listParked(s, true);
     } else {
-      if (s.walker.position.distanceTo(door) > 3.2) {
-        this.ui.toast('Walk up to your taxi to get in', 2500);
+      const dPlane = s.flight.doorDistance(s.walker.position);
+      const dCar = s.carStowed ? Infinity : s.walker.position.distanceTo(door);
+      if (dPlane <= BOARD_RADIUS && dPlane < dCar) {
+        this.boardAircraft(s);
+        return;
+      }
+      if (dCar > 3.2) {
+        this.ui.toast(dPlane < 60 ? 'Walk up to the aircraft door (left side) to board' : 'Walk up to your taxi to get in', 2500);
         return;
       }
       s.walker.leave();
       s.onFoot = false;
-      s.actors.remove(s.parked);
+      this.listParked(s, false);
       s.rig.reset(tel);
+      this.offerExam(s);
     }
   }
 
@@ -743,7 +998,7 @@ class Game {
     if (!s.onFoot) return;
     s.walker.leave();
     s.onFoot = false;
-    s.actors.remove(s.parked);
+    this.listParked(s, false);
   }
 
   /** First drive of a career: offer the driving exam. */
@@ -769,6 +1024,12 @@ class Game {
   }
 
   private handleActions(s: Session, input: ReturnType<InputManager['poll']>): void {
+    if (s.flight.flying) {
+      // the aircraft reads its own controls; the game only handles getting out and starting over
+      if (input.enterExit) this.leaveAircraft(s);
+      if (input.reset) s.flight.reset();
+      return;
+    }
     if (input.enterExit) this.toggleOnFoot(s);
     if (input.cycleCamera && !s.onFoot) s.rig.cycle();
     if (input.reset) this.resetCar();
@@ -815,13 +1076,14 @@ class Game {
 
   private updateHud(s: Session, dt: number, now: number): void {
     const tel = s.vehicle.telemetry;
-    const p = tel.position;
+    const flying = s.flight.flying && !!s.flight.aircraft;
+    const p = flying ? s.flight.aircraft!.telemetry.position : s.onFoot ? s.walker.position : tel.position;
     this.infoTimer -= dt;
     if (this.infoTimer <= 0) {
       this.infoTimer = 0.4;
       (this.ui as unknown as Partial<TaxiUi>).setCareer?.(s.taxi.profile);
       if (++this.garageTick % 5 === 0) this.pushGarage();
-      const road = s.world.nearestRoad(p.x, p.z, 25);
+      const road = flying ? null : s.world.nearestRoad(p.x, p.z, 25);
       this.roadName = road ? road.name : '';
       this.placeName = s.world.placeNameAt(p.x, p.z);
     }
@@ -845,18 +1107,35 @@ class Game {
     f.tel = tel;
     f.lat = ll.lat;
     f.lon = ll.lon;
-    f.headingDeg = s.onFoot ? ((s.walker.cameraYaw * 180) / Math.PI + 360) % 360 : headingDeg(FWD.x, FWD.z);
+    f.headingDeg = flying
+      ? ((s.flight.aircraft!.telemetry.heading * 180) / Math.PI + 360) % 360
+      : s.onFoot
+        ? ((s.walker.cameraYaw * 180) / Math.PI + 360) % 360
+        : headingDeg(FWD.x, FWD.z);
     f.roadName = this.roadName;
     f.placeName = this.placeName;
     f.fps = this.fps;
-    f.onFoot = s.onFoot;
+    f.onFoot = s.onFoot || flying;
     // taxi / exam / on-foot HUD (methods appear on the UI as that part lands)
     const tui = this.ui as unknown as Partial<TaxiUi>;
     tui.setExam?.(s.exam.active ? s.exam.hud : null);
     tui.setTaxi?.(s.exam.active ? null : s.taxi.hud);
     if (tui.setPrompt) {
       let prompt = '';
-      if (s.onFoot) prompt = s.walker.position.distanceTo(this.doorPosition(s, DOOR)) <= 3.2 ? 'F — get in' : '';
+      this.promptAction = null;
+      if (flying) {
+        const pr = s.flight.prompt();
+        if (pr) {
+          prompt = pr.text;
+          this.promptAction =
+            pr.kind === 'leave' ? () => this.leaveAircraft(s) : pr.kind === 'plan' ? () => s.flight.openPlanner() : () => s.flight.cruise();
+        }
+      } else if (s.onFoot) {
+        const dPlane = s.flight.doorDistance(s.walker.position);
+        const dCar = s.carStowed ? Infinity : s.walker.position.distanceTo(this.doorPosition(s, DOOR));
+        if (dPlane <= BOARD_RADIUS && dPlane < dCar) prompt = s.flight.boardLabel();
+        else if (dCar <= 3.2) prompt = 'F — get in';
+      }
       tui.setPrompt(prompt);
     }
     f.speedLimit = s.signs.player.speedLimit;
@@ -907,6 +1186,31 @@ function noSigns(): SignsSystem {
     resetPlayer: () => {},
     dispose: () => {},
   };
+}
+
+/** The taxi career's side of flying passengers (methods appear as that part lands). */
+interface CharterApi {
+  readonly charter: CharterTrip | null;
+  resumeCharter(trip: CharterTrip): void;
+  flightEvent(e: FlightEvent): void;
+}
+
+/** A passenger who is on board the aircraft (or has just landed with it): a copy to carry into the next world. */
+function charterOf(s: Session | null): CharterTrip | null {
+  const c = s ? (s.taxi as unknown as Partial<CharterApi>).charter : null;
+  return c && (c.stage === 'flying' || c.stage === 'landed') ? (JSON.parse(JSON.stringify(c)) as CharterTrip) : null;
+}
+
+/** Resolve when `done()` is true (checked a few times a second) or after `timeout` ms. */
+function waitFor(done: () => boolean, timeout: number): Promise<void> {
+  const t0 = performance.now();
+  return new Promise((resolve) => {
+    const tick = () => {
+      if (done() || performance.now() - t0 > timeout) resolve();
+      else setTimeout(tick, 150);
+    };
+    tick();
+  });
 }
 
 const failed = new Set<string>();

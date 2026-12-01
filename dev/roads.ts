@@ -15,6 +15,7 @@ import { edgeScan } from './edgescan';
 
 const P = new URLSearchParams(location.search);
 const logEl = document.getElementById('log')!;
+if (P.get('nolog')) logEl.style.display = 'none';
 const log = (s: string) => ((logEl.textContent += s + '\n'), console.log(s));
 const TERRAIN_RES: Record<Quality, number> = { low: 128, medium: 256, high: 384 };
 
@@ -24,7 +25,7 @@ interface Built { vc: VectorChunk; rc: RoadChunk; net: RoadNet; N: number; size:
 let buildRoadChunk = buildNew;
 
 async function main() {
-  if (P.get('orig')) buildRoadChunk = ((await import('../src/world/roads/_orig/index')) as unknown as { buildRoadChunk: typeof buildNew }).buildRoadChunk;
+  if (P.get("orig") === "1") buildRoadChunk = ((await import('../src/world/roads/_orig/index')) as unknown as { buildRoadChunk: typeof buildNew }).buildRoadChunk;
   if (P.get('dxz')) (globalThis as any).__roadsDbgXZ = P.get('dxz')!.split(',').map(Number);
   if (P.get('rounds')) (globalThis as any).__roadsRounds = Number(P.get('rounds'));
   if (P.get('skip')) (globalThis as any).__roadsSkip = P.get('skip');

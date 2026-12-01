@@ -52,20 +52,20 @@ interface QualityCfg {
   detail: boolean;
   /** max texture copies per frame */
   uploadBudget: number;
+  /** near render LOD: distance (m, focus → 32-cell block) below which blocks use stride 1, then stride 2; beyond stride 4 */
+  lod: [number, number];
 }
 
 const QUALITY: Record<Quality, QualityCfg> = {
-  low: { grid: 128, baseZoom: 15, hiZoom: 16, maxHi: 1, hiRadius: 300, detail: false, uploadBudget: 8 },
-  medium: { grid: 256, baseZoom: 16, hiZoom: 17, maxHi: 2, hiRadius: 600, detail: true, uploadBudget: 12 },
-  high: { grid: 384, baseZoom: 16, hiZoom: 17, maxHi: 4, hiRadius: 900, detail: true, uploadBudget: 16 },
+  low: { grid: 128, baseZoom: 15, hiZoom: 16, maxHi: 1, hiRadius: 300, detail: false, uploadBudget: 8, lod: [150, 1000] },
+  medium: { grid: 256, baseZoom: 16, hiZoom: 17, maxHi: 2, hiRadius: 600, detail: true, uploadBudget: 12, lod: [150, 600] },
+  high: { grid: 384, baseZoom: 16, hiZoom: 17, maxHi: 4, hiRadius: 900, detail: true, uploadBudget: 16, lod: [250, 900] },
 };
 
 const DETAIL_MAX_ZOOM = 19;
 
-/** render LOD distances (m, from focus to chunk bounds): stride 1 below D1, 2 below D2, else 4 */
-const LOD_D1 = 150;
-const LOD_D2 = 900;
-const LOD_HYST = 50;
+/** hysteresis (m) of the per-block render LOD distances (QualityCfg.lod) */
+const LOD_HYST = 40;
 
 export class Terrain {
   /** add to the scene once; contains near chunks and far terrain */
@@ -117,7 +117,7 @@ export class Terrain {
       this.imagery,
       this.queue,
       this.uploader,
-      () => makeFarMaterial(this.uniforms),
+      (cell) => makeFarMaterial(this.uniforms, cell),
       this.anisotropy,
     );
     this.group.add(this.far.group);
@@ -269,17 +269,8 @@ export class Terrain {
     for (const c of this.chunks.values()) {
       if (!c.mesh) continue;
       c.tick(this.ctx, now);
-      // render LOD by distance from focus to the chunk (hysteresis ±LOD_HYST); physics stays on the full grid
-      const b = c.bounds;
-      const dx = Math.max(b.minX - focus.x, 0, focus.x - b.maxX);
-      const dz = Math.max(b.minZ - focus.z, 0, focus.z - b.maxZ);
-      const d = Math.sqrt(dx * dx + dz * dz);
-      const h = LOD_HYST;
-      let s = c.lod;
-      if (s === 1) s = d > LOD_D1 + h ? (d > LOD_D2 + h ? 4 : 2) : 1;
-      else if (s === 2) s = d < LOD_D1 - h ? 1 : d > LOD_D2 + h ? 4 : 2;
-      else s = d < LOD_D1 - h ? 1 : d < LOD_D2 - h ? 2 : 4;
-      c.setLod(this.lodEnabled ? s : 1);
+      // per-block render LOD (physics stays on the full grid)
+      if (this.lodEnabled) c.updateLod(focus.x, focus.z, this.q.lod[0], this.q.lod[1], LOD_HYST);
     }
     if (now - this.lastManage > 500) {
       this.lastManage = now;
@@ -366,7 +357,14 @@ export class Terrain {
   }
 
   /** render-LOD switch (diagnostics / A-B tests); physics is unaffected either way */
-  lodEnabled = true;
+  get lodEnabled(): boolean {
+    return this._lod;
+  }
+  set lodEnabled(v: boolean) {
+    this._lod = v;
+    if (!v) for (const c of this.chunks.values()) if (c.mesh) c.setUniformLod(1);
+  }
+  private _lod = true;
 
   private writeMask(tx: number, ty: number, v: number): void {
     const i = tx - this.maskOx, j = ty - this.maskOy;
@@ -458,8 +456,9 @@ export class Terrain {
   }
 
   /** Diagnostics: additive depth-test-off material with the real far vertex shader (sink + curvature). */
-  debugFarOverdrawMaterial(): THREE.Material {
-    return makeFarOverdrawMaterial(this.uniforms);
+  debugFarOverdrawMaterial(mesh: THREE.Mesh): THREE.Material {
+    const cell = ((mesh.material as THREE.Material).userData.cell as THREE.IUniform<number> | undefined)?.value ?? 100;
+    return makeFarOverdrawMaterial(this.uniforms, cell);
   }
 
   /** True while imagery / far tiles are still streaming (for loading screens / tests). */

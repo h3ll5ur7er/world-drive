@@ -27,16 +27,26 @@ import {
   type Tier,
 } from './career';
 import { formatDistance, pickDestination, roadPlaceName, type DestEnv, type Destination } from './destinations';
-import { arrivalBonus, makePassenger, Mood, newMoodInput, receiptComment, starsFromMood, tipFor, type Passenger } from './passenger';
+import {
+  airportLabel,
+  CHARTER,
+  charterDestLabel,
+  charterFareUsd,
+  landingMoodDelta,
+  pickCharterDestination,
+  type CharterOffer,
+} from './charter';
+import { arrivalBonus, makePassenger, Mood, newMoodInput, receiptComment, starsFromMood, tipFor, TRAITS, type Passenger } from './passenger';
 import { regionAt, roundCash, WAIT_SPEED, type Region, type Tariff } from './region';
 import { pickWeighted } from './rng';
-import type { CareerProfile, ExamResult, FareApi, FareHandle, TaxiHudState, TripReceipt } from './types';
+import type { Airfield, CareerProfile, CharterTrip, ExamResult, FareApi, FareHandle, FlightEvent, TaxiHudState, TripReceipt } from './types';
 
 export * from './types';
 export { TIERS, JOB_RANGE, JOB_PAY, STORAGE_KEY, type JobType, type Tier, type LedgerEntry } from './career';
 export { TRAITS } from './passenger';
 export { TARIFFS, regionAt, type Tariff } from './region';
 export { pickAirportDestination, type Destination } from './destinations';
+export { CHARTER, charterBand, charterFareUsd, pickCharterDestination, type CharterOffer } from './charter';
 
 export interface TaxiContext {
   frame: GeoFrame;
@@ -64,6 +74,10 @@ export interface TaxiContext {
   examActive?: () => boolean;
   /** upgrades / car: comfort scales passenger discomfort (2 = half the upset), fare and tip multipliers. Defaults 1. */
   modifiers?: () => TaxiModifiers;
+  /** flying: the airport whose stand the player's aircraft waits at, if one is in range (null if none). Types in ./types: Airfield */
+  airfield?: () => Airfield | null;
+  /** true if the player could fly now (owns or can rent an aircraft) */
+  canFly?: () => boolean;
 }
 
 export interface TaxiModifiers {
@@ -93,6 +107,9 @@ const ARRIVE_RADIUS = 25;
 const ARRIVE_RADIUS_RAW = 45;
 /** finalise far destinations within this distance */
 const FINALISE_DIST = 300;
+/** off-street destinations (airports): finalise from this distance, snapping up to OFFSTREET_SNAP to any road */
+const OFFSTREET_FINALISE_DIST = 1500;
+const OFFSTREET_SNAP = 1500;
 const RECEIPT_TIME = 6;
 const SAVE_DEBOUNCE_MS = 1500;
 /** expected average speed (m/s) and detour factor by job, for the passenger's ETA */
@@ -174,6 +191,25 @@ export class TaxiGame {
 
   // arrived
   private receiptIn = 0;
+
+  // charter (passengers who fly)
+  /** the waving fare who is a charter passenger (at most one) and where they want to fly */
+  private charterFare: FareHandle | null = null;
+  private charterOffer: CharterOffer | null = null;
+  /** fare ids already rolled for being a charter passenger */
+  private readonly charterSeen = new Set<number>();
+  /** the trip in progress (live, JSON-serialisable) */
+  private trip: CharterTrip | null = null;
+  private standX = 0;
+  private standZ = 0;
+  private standName = '';
+  /** stage 'landed': the last leg (normal ride with the charter passenger) is running */
+  private lastLeg = false;
+  /** meter offset (local currency) carried over from earlier legs */
+  private fareBase = 0;
+  private wrongAirport = '';
+  /** stage 'flying': metres driven in the taxi (the flight was abandoned if this grows) */
+  private flyDrive = 0;
 
   constructor(ctx: TaxiContext) {
     this.ctx = ctx;
@@ -275,7 +311,8 @@ export class TaxiGame {
         this.updatePickup(dt, onFoot);
         break;
       case 'ride':
-        this.updateRide(tel, dt, onFoot, dOdo);
+        if (this.trip && !this.lastLeg && this.trip.stage !== 'to-aircraft') this.updateCharterWait(onFoot, dOdo);
+        else this.updateRide(tel, dt, onFoot, dOdo);
         break;
       case 'arrived':
         this.receiptIn -= dt;
@@ -286,10 +323,242 @@ export class TaxiGame {
 
   /** The player teleported / the world was reloaded: drop the current job without penalty. */
   reset(): void {
-    this.dropJob();
     this.lastOdo = NaN;
+    const t = this.trip;
+    if (t && (t.stage === 'flying' || t.stage === 'landed') && this.passenger) {
+      // a charter passenger in the air / at the destination airport stays with the driver across world reloads
+      if (this.target) {
+        this.target.release();
+        this.target = null;
+      }
+      this.releaseAll();
+      this.clearCharterOffer();
+      if (this.lastLeg) {
+        // the last leg restarts from where the taxi is now (meter so far kept in groundFareUsd)
+        this.ctx.navigate(null);
+        this.lastLeg = false;
+        this.dest = null;
+        this.fareBase = 0;
+      }
+      this.showCharterHud();
+      return;
+    }
+    this.dropJob();
     if (this.data.licensed && this.hud.phase !== 'off') this.toCruising();
   }
+
+  // ───────────────────────────── charter (passengers who fly) ─────────────────────────────
+
+  /** The charter trip in progress (live plain object, JSON-serialisable), null if none. */
+  get charter(): CharterTrip | null {
+    return this.trip;
+  }
+
+  /** What happened to the aircraft (called by the game). */
+  flightEvent(e: FlightEvent): void {
+    const t = this.trip;
+    if (!t) return;
+    if (e.type === 'boarded') {
+      // tolerate parking near (not quite at) the stand
+      if (t.stage === 'to-aircraft' && !this.lastLeg && Math.hypot(this.cx - this.standX, this.cz - this.standZ) <= CHARTER.abandonDist) {
+        this.enterBoarding();
+      }
+      if (t.stage !== 'boarding') return;
+      t.stage = 'flying';
+      t.passenger.say = '';
+      this.wrongAirport = '';
+      this.flyDrive = 0;
+      this.hud.distanceToGo = 0;
+      this.bannerIn = 0;
+      this.hud.banner = `Fly ${t.passenger.name} to ${charterDestLabel(t)}`;
+      return;
+    }
+    if (t.stage !== 'flying') return;
+    if (e.type === 'crashed') {
+      t.passenger.mood = 0;
+      t.passenger.say = '';
+      this.finishRide(false, {
+        alight: false,
+        comment: 'The flight ended in a crash.',
+        banner: `Crash — ${t.passenger.name}'s charter failed`,
+      });
+      return;
+    }
+    // landed
+    const iata = (e.iata || '').trim().toUpperCase();
+    if (iata !== t.toIata.toUpperCase()) {
+      if (iata !== this.wrongAirport || !this.wrongAirport) {
+        this.wrongAirport = iata || '?';
+        this.ctx.toast(`${t.passenger.name} wants to go to ${charterDestLabel(t)} — this is not the destination`, 4000, 'warn');
+      }
+      return;
+    }
+    t.stage = 'landed';
+    const p = this.passenger;
+    if (p) {
+      const delta = landingMoodDelta(p.spec, e.score);
+      p.info.mood = Math.min(1, Math.max(0, p.info.mood + delta));
+      p.info.say = delta > 0 ? 'What a smooth landing!' : delta < 0 ? (p.info.trait === 'nervous' ? 'I thought we were going to die!' : 'That was a rough landing…') : 'We made it.';
+    }
+    this.bannerIn = 0;
+    this.hud.banner = `Get into your taxi — ${t.passenger.name} still needs a ride into town`;
+  }
+
+  /**
+   * Continue a charter on a fresh TaxiGame (new world at the destination). `trip` is the object read from the old
+   * instance's `charter` (stage 'flying' or 'landed'; other stages are ignored).
+   */
+  resumeCharter(trip: CharterTrip): void {
+    if (!trip || (trip.stage !== 'flying' && trip.stage !== 'landed') || !trip.passenger) return;
+    this.dropJob();
+    const t: CharterTrip = { ...trip, passenger: { ...trip.passenger } };
+    t.toIata = String(t.toIata || '').toUpperCase();
+    if (!Number.isFinite(t.groundFareUsd)) t.groundFareUsd = 0;
+    if (!Number.isFinite(t.airFareUsd)) t.airFareUsd = 0;
+    const base = makePassenger(t.seed | 0, this.region.names, 0);
+    const trait = t.passenger.trait in TRAITS ? t.passenger.trait : base.info.trait;
+    t.passenger.trait = trait;
+    t.passenger.traitLabel = TRAITS[trait].label;
+    t.passenger.mood = Number.isFinite(t.passenger.mood) ? Math.min(1, Math.max(0, t.passenger.mood)) : TRAITS[trait].startMood;
+    const p: Passenger = { info: t.passenger, spec: TRAITS[trait], generosity: base.generosity, rng: base.rng };
+    this.trip = t;
+    this.passenger = p;
+    this.mood = new Mood(p);
+    this.seed = t.seed;
+    this.lastLeg = false;
+    this.fareBase = 0;
+    this.wrongAirport = '';
+    this.flyDrive = 0;
+    this.showCharterHud();
+  }
+
+  /** HUD while the charter passenger is with the driver but no ground leg runs (boarding / flying / landed). */
+  private showCharterHud(): void {
+    const t = this.trip;
+    if (!t) return;
+    const hud = this.hud;
+    hud.phase = 'ride';
+    hud.passenger = t.passenger;
+    hud.destination = this.charterText(t.toName, t.toIata, t.distanceKm);
+    hud.currency = this.tariff.sign;
+    hud.cash = this.localCash();
+    hud.fare = this.toLocal(t.groundFareUsd);
+    hud.distanceToGo = 0;
+    hud.receipt = null;
+    this.bannerIn = 0;
+  }
+
+  /** '✈ Nice (NCE) — 640 km by air' */
+  private charterText(toName: string, iata: string, km: number): string {
+    return `✈ ${toName} (${iata}) — ${formatDistance(km * 1000, this.units())} by air`;
+  }
+
+  /** Charter passengers may hail now: near the aircraft stand, able to fly, City driver or better, none in progress. */
+  private charterAirfield(): Airfield | null {
+    if (this.trip || !this.ctx.airfield) return null;
+    if (tierIndex(this.data.rating, this.data.ratedTrips) < CHARTER.minTier) return null;
+    if (this.ctx.canFly?.() === false) return null;
+    const af = this.ctx.airfield();
+    if (!af || !(Math.hypot(af.x - this.cx, af.z - this.cz) <= CHARTER.offerRadius)) return null;
+    return af;
+  }
+
+  private clearCharterOffer(): void {
+    this.charterFare = null;
+    this.charterOffer = null;
+  }
+
+  /** Mark (about one in three) newly hailing fares as a charter passenger, at most one at a time. */
+  private updateCharterOffer(list: readonly FareHandle[]): void {
+    const af = this.charterAirfield();
+    if (!af) {
+      if (this.charterFare) this.clearCharterOffer();
+      return;
+    }
+    if (this.charterFare && (this.charterFare.state === 'gone' || !list.includes(this.charterFare))) this.clearCharterOffer();
+    if (this.charterFare) return;
+    if (this.charterSeen.size > 500) this.charterSeen.clear();
+    for (const h of list) {
+      if (h.state !== 'waiting' || this.charterSeen.has(h.id)) continue;
+      this.charterSeen.add(h.id);
+      if (this.rng() >= CHARTER.chance) continue;
+      const offer = pickCharterDestination(af, tierIndex(this.data.rating, this.data.ratedTrips), this.rng);
+      if (!offer) return;
+      this.charterFare = h;
+      this.charterOffer = offer;
+      return;
+    }
+  }
+
+  /** At the stand: the meter stops, the passenger waits for the driver to walk over and board. */
+  private enterBoarding(): void {
+    const t = this.trip;
+    if (!t) return;
+    t.stage = 'boarding';
+    t.groundFareUsd = Math.round((this.hud.fare / this.tariff.perUsd) * 100) / 100;
+    if (this.dest) this.ctx.navigate(null);
+    this.dest = null;
+    this.hud.distanceToGo = 0;
+    this.hud.destination = this.charterText(t.toName, t.toIata, t.distanceKm);
+    this.bannerIn = 0;
+    this.hud.banner = `Get out (F), walk to the aircraft and board — ${t.passenger.name} comes along`;
+  }
+
+  /** Stages 'boarding' / 'flying' / 'landed' (before the last leg): nothing runs on the meter. */
+  private updateCharterWait(onFoot: boolean, dOdo: number): void {
+    const t = this.trip!;
+    const hud = this.hud;
+    const name = t.passenger.name;
+    hud.distanceToGo = 0;
+    if (t.stage === 'boarding') {
+      if (!onFoot && Math.hypot(this.cx - this.standX, this.cz - this.standZ) > CHARTER.abandonDist) {
+        t.passenger.mood = Math.min(t.passenger.mood, 0.1);
+        t.passenger.say = 'You’re leaving without me?';
+        this.ctx.toast('You drove off — your charter passenger is not flying with you', 3000, 'warn');
+        this.finishRide(false);
+        return;
+      }
+      if (this.bannerIn <= 0) {
+        this.bannerIn = 0.25;
+        hud.banner = `Get out (F), walk to the aircraft and board — ${name} comes along`;
+      }
+      return;
+    }
+    if (t.stage === 'flying' && !onFoot) {
+      // the driver left the aircraft somewhere else (wrong airport / aborted flight) and drives off in the taxi
+      this.flyDrive += dOdo;
+      if (this.flyDrive > CHARTER.flyingDriveOff) {
+        t.passenger.mood = Math.min(t.passenger.mood, 0.1);
+        this.ctx.toast(`${name} gave up on the charter to ${charterDestLabel(t)}`, 3500, 'warn');
+        this.finishRide(false, { alight: false, comment: 'Never got to fly where I wanted.' });
+        return;
+      }
+    }
+    if (t.stage === 'landed' && !onFoot && this.speed < CHARTER.lastLegSpeed) {
+      this.startLastLeg();
+      return;
+    }
+    if (this.bannerIn <= 0) {
+      this.bannerIn = 0.25;
+      hud.banner = t.stage === 'flying' ? `Fly ${name} to ${charterDestLabel(t)}` : `Get into your taxi — ${name} still needs a ride into town`;
+    }
+  }
+
+  /** Stage 'landed', driver in the taxi: a normal ride into town with the charter passenger already on board. */
+  private startLastLeg(): void {
+    const t = this.trip;
+    const p = this.passenger;
+    if (!t || !p) return;
+    const ll = this.ctx.frame.toLatLon(this.cx, this.cz);
+    this.region = regionAt(ll.lat, ll.lon);
+    this.tariff = this.region.tariff;
+    const dest = pickDestination(this.destEnv(), 'crosstown', this.cx, this.cz, this.rng, this.data.visited);
+    this.lastLeg = true;
+    this.fareBase = this.toLocal(t.groundFareUsd);
+    this.beginRide(p, dest, p.spec.payMul * JOB_PAY.crosstown, 'crosstown', this.seed);
+    p.info.say = 'Thanks for the flight! Now into town, please.';
+  }
+
 
   dispose(): void {
     this.releaseAll();
@@ -332,6 +601,7 @@ export class TaxiGame {
       for (const h of got) if (h.state !== 'gone' && list.length < maxFares) list.push(h);
       this.requestIn = list.length > 0 ? FARE_REQUEST_EVERY : FARE_REQUEST_EMPTY;
     }
+    if (this.ctx.airfield || this.charterFare) this.updateCharterOffer(list);
     // nearest waving fare
     let best: FareHandle | null = null;
     let bestD = Infinity;
@@ -350,12 +620,20 @@ export class TaxiGame {
     }
     if (this.bannerIn <= 0) {
       this.bannerIn = 0.25;
-      if (!best || onFoot) this.hud.banner = '';
-      else if (bestD <= PICKUP_RADIUS + 3) this.hud.banner = 'Passenger right here — stop next to them';
+      const cf = this.charterFare && this.charterOffer && this.charterFare.state === 'waiting' ? this.charterFare : null;
+      const offer = this.charterOffer;
+      this.hud.destination = cf && offer ? this.charterText(offer.toName, offer.iata, offer.km) : '';
+      // a waving charter passenger takes the banner unless another fare is right here
+      const show = cf && !(best && best !== cf && bestD <= PICKUP_RADIUS + 3) ? cf : best;
+      const showD = show ? Math.hypot(show.position.x - this.cx, show.position.z - this.cz) : 0;
+      const who = show && show === cf ? 'Charter passenger' : 'Passenger';
+      const fly = show && show === cf && offer ? ` (charter fare: wants to fly to ${offer.toName} (${offer.iata}))` : '';
+      if (!show || onFoot) this.hud.banner = '';
+      else if (showD <= PICKUP_RADIUS + 3) this.hud.banner = `${who} right here — stop next to them${fly}`;
       else {
-        const along = (best.position.x - this.cx) * this.fx + (best.position.z - this.cz) * this.fz;
-        const where = along > 0.5 * bestD ? 'ahead' : along < -0.5 * bestD ? 'behind' : 'nearby';
-        this.hud.banner = `Passenger waving ${formatDistance(bestD, this.units())} ${where} — stop next to them`;
+        const along = (show.position.x - this.cx) * this.fx + (show.position.z - this.cz) * this.fz;
+        const where = along > 0.5 * showD ? 'ahead' : along < -0.5 * showD ? 'behind' : 'nearby';
+        this.hud.banner = `${who} waving ${formatDistance(showD, this.units())} ${where} — stop next to them${fly}`;
       }
     }
   }
@@ -379,7 +657,7 @@ export class TaxiGame {
     this.approachIn = 0;
     this.sendApproach();
     this.hud.phase = 'pickup';
-    this.hud.banner = 'Passenger getting in…';
+    this.hud.banner = h === this.charterFare ? 'Charter passenger getting in…' : 'Passenger getting in…';
   }
 
   private sendApproach(): void {
@@ -424,7 +702,24 @@ export class TaxiGame {
       this.startRide(h);
       return;
     }
-    this.hud.banner = this.speed < STOP_SPEED ? 'Passenger getting in…' : 'Wait for your passenger to get in';
+    const who = h === this.charterFare ? 'Charter passenger' : 'Passenger';
+    this.hud.banner = this.speed < STOP_SPEED ? `${who} getting in…` : 'Wait for your passenger to get in';
+  }
+
+  private destEnv(): DestEnv {
+    let airfield: Airfield | null = null;
+    try {
+      airfield = this.ctx.airfield?.() ?? null;
+    } catch {
+      airfield = null;
+    }
+    return {
+      frame: this.ctx.frame,
+      nearestRoad: (x, z, m, s) => this.ctx.nearestRoad(x, z, m, s),
+      placeNameAt: (x, z) => this.ctx.placeNameAt(x, z),
+      units: this.units(),
+      airfield,
+    };
   }
 
   private startRide(h: FareHandle): void {
@@ -435,20 +730,67 @@ export class TaxiGame {
     this.region = regionAt(ll.lat, ll.lon);
     this.tariff = this.region.tariff;
     const tier = this.tier;
+    const offer = h === this.charterFare ? this.charterOffer : null;
+    this.clearCharterOffer();
+    const af = offer ? this.charterAirfield() : null;
+    this.fareBase = 0;
+    this.lastLeg = false;
+    if (offer && af) {
+      this.startCharterRide(h, offer, af);
+      return;
+    }
     const job = pickWeighted(this.rng, tier.jobs);
     const p = makePassenger(h.seed, this.region.names, tier.vipChance, job === 'airport' && this.rng() < 0.8);
-    const env: DestEnv = {
-      frame: this.ctx.frame,
-      nearestRoad: (x, z, m, s) => this.ctx.nearestRoad(x, z, m, s),
-      placeNameAt: (x, z) => this.ctx.placeNameAt(x, z),
-      units: this.units(),
+    const dest = pickDestination(this.destEnv(), job, this.cx, this.cz, this.rng, this.data.visited);
+    this.beginRide(p, dest, p.spec.payMul * JOB_PAY[dest.job] * (dest.airport ? AIRPORT_MUL : 1), job, h.seed);
+  }
+
+  /** A charter passenger got in: drive them to the aircraft stand. */
+  private startCharterRide(h: FareHandle, offer: CharterOffer, af: Airfield): void {
+    const p = makePassenger(h.seed, this.region.names, this.tier.vipChance);
+    this.trip = {
+      passenger: p.info,
+      seed: h.seed,
+      fromIata: af.iata.toUpperCase(),
+      toIata: offer.iata,
+      toName: offer.toName,
+      distanceKm: offer.km,
+      airFareUsd: charterFareUsd(offer.km, p.spec.payMul),
+      groundFareUsd: 0,
+      stage: 'to-aircraft',
     };
-    const dest = pickDestination(env, job, this.cx, this.cz, this.rng, this.data.visited);
+    this.wrongAirport = '';
+    this.standX = af.x;
+    this.standZ = af.z;
+    this.standName = af.name || airportLabel(af);
+    const ll = this.ctx.frame.toLatLon(af.x, af.z);
+    const dest: Destination = {
+      job: 'crosstown',
+      x: af.x,
+      z: af.z,
+      lat: ll.lat,
+      lon: ll.lon,
+      name: `Aircraft stand, ${this.standName}`,
+      finalised: true,
+      generic: false,
+      airport: true,
+      distance: Math.hypot(af.x - this.cx, af.z - this.cz),
+      arriveRadius: CHARTER.standRadius,
+      iata: af.iata,
+    };
+    this.beginRide(p, dest, p.spec.payMul * JOB_PAY.crosstown, 'crosstown', h.seed);
+    this.hud.destination = this.charterText(offer.toName, offer.iata, offer.km);
+    this.hud.banner = `Charter passenger: drive to your aircraft at ${this.standName}`;
+  }
+
+  /** Common start of a ground leg (passenger on board, meter from `fareBase`). */
+  private beginRide(p: Passenger, dest: Destination, rateMul: number, job: JobType, seed: number): void {
+    const greet = this.passenger !== p || !this.mood;
     this.passenger = p;
-    this.mood = new Mood(p);
+    if (!this.mood || this.mood.p !== p) this.mood = new Mood(p);
     this.dest = dest;
-    this.seed = h.seed;
-    this.rateMul = p.spec.payMul * JOB_PAY[dest.job] * (dest.airport ? AIRPORT_MUL : 1);
+    this.seed = seed;
+    this.rateMul = rateMul;
     this.waitTime = 0;
     this.expected = 30 + (dest.distance * DETOUR) / JOB_SPEED[job];
     this.bestDist = dest.distance;
@@ -458,6 +800,7 @@ export class TaxiGame {
     this.giveUp = false;
     this.giveUpTime = 0;
     this.lastInfr = this.ctx.rules.infringements;
+    const ll = this.ctx.frame.toLatLon(this.cx, this.cz);
     const place = this.ctx.placeNameAt(this.cx, this.cz);
     if (recordVisit(this.data.visited, place, ll.lat, ll.lon, false)) this.markDirty();
 
@@ -469,11 +812,11 @@ export class TaxiGame {
     hud.destination = dest.name;
     hud.tripDistance = 0;
     hud.tripTime = 0;
-    hud.fare = this.meter(0, 0);
+    hud.fare = this.fareBase + this.meter(0, 0);
     hud.distanceToGo = dest.distance;
     hud.receipt = null;
     this.bannerIn = 0;
-    this.mood.say('greet');
+    if (greet) this.mood.say('greet');
     this.ctx.navigate({ lat: dest.lat, lon: dest.lon, name: dest.name });
   }
 
@@ -496,13 +839,15 @@ export class TaxiGame {
     hud.tripTime += dt;
     if (!onFoot) hud.tripDistance += dOdo;
     if (onFoot || this.speed < WAIT_SPEED) this.waitTime += dt;
-    hud.fare = this.meter(hud.tripDistance, this.waitTime);
+    hud.fare = this.fareBase + this.meter(hud.tripDistance, this.waitTime);
+    const trip = this.trip;
+    if (trip) trip.groundFareUsd = Math.round((hud.fare / this.tariff.perUsd) * 100) / 100;
 
     // destination
     let dx = dest.x - this.cx;
     let dz = dest.z - this.cz;
     let d = Math.sqrt(dx * dx + dz * dz);
-    if (!dest.finalised && d < FINALISE_DIST) {
+    if (!dest.finalised && d < (dest.offStreet ? OFFSTREET_FINALISE_DIST : FINALISE_DIST)) {
       this.finaliseIn -= dt;
       if (this.finaliseIn <= 0) {
         this.finaliseIn = 2;
@@ -553,24 +898,31 @@ export class TaxiGame {
       if (this.speed < STOP_SPEED || onFoot || this.giveUpTime > 30) this.finishRide(false);
       return;
     }
-    if (!onFoot && this.speed < STOP_SPEED && d <= (dest.finalised ? ARRIVE_RADIUS : ARRIVE_RADIUS_RAW)) {
-      this.finishRide(true);
+    if (!onFoot && this.speed < STOP_SPEED && d <= (dest.arriveRadius ?? (dest.finalised ? ARRIVE_RADIUS : ARRIVE_RADIUS_RAW))) {
+      if (trip && !this.lastLeg && trip.stage === 'to-aircraft') this.enterBoarding();
+      else this.finishRide(true);
       return;
     }
     if (this.bannerIn <= 0) {
       this.bannerIn = 0.25;
       const dist = formatDistance(d, this.units());
+      const toAircraft = trip && !this.lastLeg && trip.stage === 'to-aircraft';
       hud.banner = onFoot
         ? 'Meter running — get back in the taxi'
-        : d < 60
-          ? `Stop here to drop off ${p.info.name}`
-          : `To ${dest.name} — ${dist}`;
+        : toAircraft
+          ? d < 60
+            ? `Stop at your aircraft — ${p.info.name} is flying with you`
+            : `Charter passenger: drive to your aircraft at ${this.standName}`
+          : d < 60
+            ? `Stop here to drop off ${p.info.name}`
+            : `To ${dest.name} — ${dist}`;
     }
   }
 
   /** Snap a far destination to a kerb-side stopping place once the streamed map knows the area. */
   private finalise(dest: Destination): void {
-    const road = this.ctx.nearestRoad(dest.x, dest.z, 250, true);
+    // off-street points (airport reference point): the nearest drivable road of any kind (service road, car park)
+    const road = dest.offStreet ? this.ctx.nearestRoad(dest.x, dest.z, OFFSTREET_SNAP, false) : this.ctx.nearestRoad(dest.x, dest.z, 250, true);
     if (!road) return;
     const moved = Math.hypot(road.x - dest.x, road.z - dest.z);
     dest.x = road.x;
@@ -591,26 +943,42 @@ export class TaxiGame {
     if (moved > 40) this.ctx.navigate({ lat: dest.lat, lon: dest.lon, name: dest.name });
   }
 
-  private finishRide(ok: boolean): void {
+  /**
+   * End of a ride (or of a charter trip): pay (ok) or not, stars, rating, receipt. A charter's agreed air fare is added
+   * to the meter so the receipt shows the whole trip.
+   */
+  private finishRide(ok: boolean, opts: { alight?: boolean; comment?: string; banner?: string } = {}): void {
     const p = this.passenger;
     const mood = this.mood;
     const dest = this.dest;
-    if (!p || !mood || !dest) {
+    const trip = this.trip;
+    if (!p || !mood || (!dest && !trip)) {
+      this.trip = null;
+      this.lastLeg = false;
+      this.fareBase = 0;
       this.toCruising();
       return;
     }
     const hud = this.hud;
-    this.doorSide = 1;
-    this.doorPoint();
-    this.ctx.fares.alight(this.doorX, this.doorZ, Math.atan2(this.fx, -this.fz), this.seed);
+    if (opts.alight !== false) {
+      this.doorSide = 1;
+      this.doorPoint();
+      this.ctx.fares.alight(this.doorX, this.doorZ, Math.atan2(this.fx, -this.fz), this.seed);
+    }
     this.ctx.navigate(null);
+    const destName = trip
+      ? dest && this.lastLeg
+        ? `${dest.name} (✈ ${trip.fromIata} → ${trip.toIata})`
+        : `✈ ${charterDestLabel(trip)}`
+      : dest!.name;
 
     const onTime = hud.tripTime <= this.expected * p.spec.patience;
     if (ok) p.info.mood = Math.min(1, p.info.mood + arrivalBonus(p.info.trait, onTime));
     const stars = ok ? starsFromMood(p.info.mood) : 1;
-    const fare = ok ? roundCash(hud.fare, this.tariff) : 0;
+    const air = ok && trip ? this.toLocal(trip.airFareUsd) : 0;
+    const fare = ok ? roundCash(hud.fare + air, this.tariff) : 0;
     const tm = this.mods().tipMultiplier;
-    const tip = ok ? roundCash(tipFor(hud.fare, p.info.mood, p) * (tm > 0 ? tm : 1), this.tariff) : 0;
+    const tip = ok ? roundCash(tipFor(hud.fare + air, p.info.mood, p) * (tm > 0 ? tm : 1), this.tariff) : 0;
     const d = this.data;
     const oldRating = d.rating;
     const oldTier = tierIndex(d.rating, d.ratedTrips);
@@ -621,7 +989,7 @@ export class TaxiGame {
     const ll = this.ctx.frame.toLatLon(this.cx, this.cz);
     recordVisit(d.visited, this.ctx.placeNameAt(this.cx, this.cz), ll.lat, ll.lon, ok);
     this.markDirty();
-    if (fare + tip > 0) this.ledger.earn(this.toUsd(fare + tip), `Ride to ${dest.name}`);
+    if (fare + tip > 0) this.ledger.earn(this.toUsd(fare + tip), trip ? `Charter ${trip.fromIata} → ${trip.toIata}, ride to ${dest?.name ?? trip.toName}` : `Ride to ${destName}`);
 
     const receipt: TripReceipt = {
       fare,
@@ -629,14 +997,14 @@ export class TaxiGame {
       total: Math.round((fare + tip) * 100) / 100,
       stars,
       ratingDelta: d.rating - oldRating,
-      comment: ok ? receiptComment(mood, stars) : 'Walked off without paying.',
+      comment: ok ? receiptComment(mood, stars) : (opts.comment ?? 'Walked off without paying.'),
       distance: hud.tripDistance,
       time: hud.tripTime,
-      destination: dest.name,
+      destination: destName,
     };
     hud.receipt = receipt;
     hud.phase = 'arrived';
-    hud.banner = ok ? `${p.info.name} paid ${receipt.total} ${this.tariff.sign}` : `${p.info.name} left without paying`;
+    hud.banner = ok ? `${p.info.name} paid ${receipt.total} ${this.tariff.sign}` : (opts.banner ?? `${p.info.name} left without paying`);
     hud.distanceToGo = 0;
     p.info.say = ok ? (stars >= 4 ? 'Thanks, have a nice day!' : stars <= 2 ? 'Finally.' : 'Thanks.') : p.info.say;
     this.receiptIn = RECEIPT_TIME;
@@ -647,6 +1015,9 @@ export class TaxiGame {
     this.passenger = null;
     this.mood = null;
     this.dest = null;
+    this.trip = null;
+    this.lastLeg = false;
+    this.fareBase = 0;
   }
 
   // ───────────────────────────── helpers ─────────────────────────────
@@ -676,6 +1047,10 @@ export class TaxiGame {
     this.passenger = null;
     this.mood = null;
     this.dest = null;
+    this.trip = null;
+    this.lastLeg = false;
+    this.fareBase = 0;
+    this.clearCharterOffer();
     this.releaseAll();
     const hud = this.hud;
     hud.fare = 0;

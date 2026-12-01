@@ -95,6 +95,7 @@ export class InputManager {
   // touch
   private touchUi: TouchControls | null = null;
   private mode: InputMode = 'drive';
+  private touchHidden = false;
   /** device that steered in the last poll */
   get steerDevice(): SteerDevice {
     return this.out.steerDevice;
@@ -181,6 +182,16 @@ export class InputManager {
     return this.mode;
   }
 
+  /**
+   * Hide the touch overlay while another control scheme has the screen (flying), without
+   * switching off keyboard / gamepad actions such as pause or get-out.
+   */
+  setTouchHidden(hidden: boolean): void {
+    if (hidden === this.touchHidden) return;
+    this.touchHidden = hidden;
+    this.touchUi?.setVisible(this.enabled && !hidden);
+  }
+
   setEnabled(on: boolean): void {
     this.enabled = on;
     if (!on) {
@@ -188,7 +199,7 @@ export class InputManager {
       this.edges.clear();
       this.lookDragging = false;
     }
-    this.touchUi?.setVisible(on);
+    this.touchUi?.setVisible(on && !this.touchHidden);
   }
 
   dispose(): void {
@@ -416,7 +427,7 @@ export class InputManager {
     const host = (this.target as HTMLElement).ownerDocument ? (this.target as HTMLElement) : document.body;
     this.touchUi = new TouchControls(host.parentElement ?? document.body);
     this.touchUi.setMode(this.mode);
-    this.touchUi.setVisible(this.enabled);
+    this.touchUi.setVisible(this.enabled && !this.touchHidden);
   }
 }
 

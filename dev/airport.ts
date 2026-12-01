@@ -64,7 +64,7 @@ async function main() {
   scene.add(sun);
 
   const chunks: { vc: VectorChunk; ac: AirportChunk | null }[] = [];
-  const terrMat = new THREE.MeshStandardMaterial({ color: 0x5f7d3a, roughness: 1 });
+  const terrMat = new THREE.MeshStandardMaterial({ color: P.get('red') ? 0xff0000 : 0x5f7d3a, roughness: 1 });
   for (const vc of vcs) {
     const times: number[] = [];
     let ac: AirportChunk | null = null;
@@ -97,9 +97,22 @@ async function main() {
       for (let i = 0; i < V; i++) {
         const x = b.minX + i * cell, z = b.minZ + j * cell;
         let h = elev.sampleRaw(x, z);
-        if (ac) h = ac.deform(x, z, h);
+        if (ac) h = ac.deform(x, z, h) - Number(P.get('extra') ?? 0);
         pos.set([x, h, z], (j * V + i) * 3);
       }
+    if (ac) {
+      const hh = makeGroundHit();
+      let bad = 0, worst = 0, wx = 0, wz = 0, under = 0;
+      for (let j = 0; j < V; j++)
+        for (let i = 0; i < V; i++) {
+          const x = pos[(j * V + i) * 3], y = pos[(j * V + i) * 3 + 1], z = pos[(j * V + i) * 3 + 2];
+          if (!ac.sample(x, z, hh)) continue;
+          under++;
+          const d = y - hh.height;
+          if (d > -0.025) { bad++; if (d > worst) { worst = d; wx = x; wz = z; } }
+        }
+      log(`  lattice: ${under} vertices under pavement, ${bad} not ≥2.5 cm below (worst ${(worst * 100).toFixed(1)} cm at ${wx.toFixed(1)},${wz.toFixed(1)})`);
+    }
     const idx: number[] = [];
     for (let j = 0; j < N; j++)
       for (let i = 0; i < N; i++) {
@@ -112,9 +125,60 @@ async function main() {
     g.computeVertexNormals();
     const m = new THREE.Mesh(g, terrMat);
     m.receiveShadow = true;
-    scene.add(m);
+    if (!P.get('noterrain')) scene.add(m);
   }
 
+  // ── checks: random points inside OSM aprons are pavement, and the terrain there is flush ──
+  {
+    const { pointInRings } = await import('../src/world/airport/geom');
+    let n = 0, miss = 0, bad = 0, seed = 7;
+    const rnd = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296);
+    const h2 = makeGroundHit();
+    const ex: string[] = [];
+    for (const { vc, ac } of chunks) {
+      if (!ac) continue;
+      const b = vc.bounds;
+      for (const a of vc.aeroways ?? []) {
+        if (a.cls !== 'apron') continue;
+        for (const rings of a.polygons) {
+          for (let k = 0; k < 400; k++) {
+            const x = b.minX + rnd() * (b.maxX - b.minX), z = b.minZ + rnd() * (b.maxZ - b.minZ);
+            if (!pointInRings(rings, x, z)) continue;
+            n++;
+            if (!ac.sample(x, z, h2)) { miss++; if (ex.length < 5) ex.push(`${x.toFixed(1)},${z.toFixed(1)}`); continue; }
+            const d = ac.deform(x, z, elev.sampleRaw(x, z));
+            if (Math.abs(d - (h2.height - 0.03)) > 0.002) bad++;
+          }
+        }
+      }
+    }
+    // ray-cast the rendered meshes: does the stand-in terrain rise above the pavement mesh?
+    const rc = new THREE.Raycaster();
+    const paveMeshes: THREE.Object3D[] = [], terrMeshes: THREE.Object3D[] = [];
+    for (const o of scene.children) { if ((o as any).isMesh && (o as any).material === terrMat) terrMeshes.push(o); else if ((o as any).isGroup) o.traverse((q) => { if (q.name === 'airport-pavement') paveMeshes.push(q); }); }
+    let pokes = 0, rays = 0, worstPoke = 0, wx = 0, wz = 0;
+    if (P.get('ray')) for (const { vc, ac } of chunks) {
+      if (!ac) continue;
+      const b = vc.bounds;
+      for (let k = 0; k < 6000; k++) {
+        const x = b.minX + rnd() * (b.maxX - b.minX), z = b.minZ + rnd() * (b.maxZ - b.minZ);
+        if (!ac.sample(x, z, h2)) continue;
+        rc.set(new THREE.Vector3(x, h2.height + 50, z), new THREE.Vector3(0, -1, 0));
+        const hp = rc.intersectObjects(paveMeshes, false)[0], ht = rc.intersectObjects(terrMeshes, false)[0];
+        if (!hp || !ht) continue;
+        rays++;
+        const d = hp.distance - ht.distance; // > 0: terrain above pavement
+        if (d > 0) { pokes++; if (d > worstPoke) { worstPoke = d; wx = x; wz = z; } }
+      }
+    }
+    if (P.get('ray')) log(`raycast: ${rays} rays, terrain above pavement mesh at ${pokes}, worst ${(worstPoke * 100).toFixed(1)} cm at ${wx.toFixed(1)},${wz.toFixed(1)}`);
+    {
+      let holes = 0, small = 0;
+      for (const { vc } of chunks) for (const a of vc.aeroways ?? []) if (a.cls === 'apron') for (const rings of a.polygons) { holes += rings.length - 1; for (let r = 1; r < rings.length; r++) { let ar = 0; const q = rings[r]; for (let i = 0, j = q.length - 2; i < q.length; j = i, i += 2) ar += q[j] * q[i + 1] - q[i] * q[j + 1]; if (Math.abs(ar / 2) < 400) small++; } }
+      log(`apron holes: ${holes} (${small} < 400 m²)`);
+    }
+    log(`apron check: ${n} points, not pavement ${miss} ${ex.join(' ')}, terrain not flush ${bad}`);
+  }
   // ── checks: walk every runway centreline in 0.5 m steps through the chunks ──
   const hit = makeGroundHit();
   const sampleWorld = (x: number, z: number): number => {
@@ -197,6 +261,17 @@ async function main() {
   sun.position.set(look[0] - 300, look[1] + 500, look[2] + 250);
   scene.add(sun.target);
   renderer.render(scene, camera);
+  if (P.get('pick')) {
+    const [px, py] = P.get('pick')!.split(',').map(Number);
+    const rc = new THREE.Raycaster();
+    camera.updateMatrixWorld();
+    rc.setFromCamera(new THREE.Vector2((px / innerWidth) * 2 - 1, -(py / innerHeight) * 2 + 1), camera);
+    for (const hitp of rc.intersectObjects(scene.children, true).slice(0, 4)) {
+      const pt = hitp.point;
+      const okp = sampleWorld(pt.x, pt.z);
+      log(`pick: ${hitp.object.name || (hitp.object as any).material?.name || 'terrain'} at ${pt.x.toFixed(2)},${pt.y.toFixed(3)},${pt.z.toFixed(2)} dist ${hitp.distance.toFixed(2)} sample ${okp.toFixed(3)}`);
+    }
+  }
   if (P.get('nolog')) logEl.style.display = 'none';
   log(`view ${view} cam ${cam.map((v) => v.toFixed(0)).join(',')}`);
   (window as any).__ready = true;

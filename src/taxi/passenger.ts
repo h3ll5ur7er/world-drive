@@ -35,15 +35,17 @@ export interface TraitSpec {
   onFoot: number;
   /** meter multiplier (premium service) */
   payMul: number;
+  /** charter flights: how strongly the landing (good or rough) moves the mood (1 = average) */
+  flightSens: number;
 }
 
 export const TRAITS: Readonly<Record<FareTrait, TraitSpec>> = {
-  hurry: { label: 'In a hurry', startMood: 0.65, generosity: 0.15, gThreshold: 0.5, gSens: 0.1, speeding: 0.004, infringement: 0.06, impact: 0.04, horn: 0, late: 0.012, smooth: 0, brisk: 0.006, patience: 1.0, onFoot: 0.02, payMul: 1 },
-  nervous: { label: 'Easily scared', startMood: 0.7, generosity: 0.1, gThreshold: 0.25, gSens: 0.5, speeding: 0.03, infringement: 0.1, impact: 0.09, horn: 0.03, late: 0.002, smooth: 0.003, brisk: 0, patience: 1.6, onFoot: 0.006, payMul: 1 },
-  strict: { label: 'Stickler for rules', startMood: 0.7, generosity: 0.08, gThreshold: 0.45, gSens: 0.15, speeding: 0.01, infringement: 0.25, impact: 0.05, horn: 0.004, late: 0.003, smooth: 0.001, brisk: 0, patience: 1.5, onFoot: 0.008, payMul: 1 },
-  relaxed: { label: 'Relaxed', startMood: 0.8, generosity: 0.12, gThreshold: 0.55, gSens: 0.08, speeding: 0.002, infringement: 0.03, impact: 0.025, horn: 0.001, late: 0.0015, smooth: 0.002, brisk: 0, patience: 1.8, onFoot: 0.003, payMul: 1 },
-  tourist: { label: 'Tourist', startMood: 0.75, generosity: 0.25, gThreshold: 0.35, gSens: 0.3, speeding: 0.006, infringement: 0.05, impact: 0.04, horn: 0.003, late: 0.001, smooth: 0.004, brisk: 0, patience: 2.2, onFoot: 0.004, payMul: 1 },
-  vip: { label: 'VIP', startMood: 0.7, generosity: 0.3, gThreshold: 0.3, gSens: 0.4, speeding: 0.015, infringement: 0.12, impact: 0.08, horn: 0.01, late: 0.006, smooth: 0.002, brisk: 0, patience: 1.25, onFoot: 0.015, payMul: 2 },
+  hurry: { label: 'In a hurry', startMood: 0.65, generosity: 0.15, gThreshold: 0.5, gSens: 0.1, speeding: 0.004, infringement: 0.06, impact: 0.04, horn: 0, late: 0.012, smooth: 0, brisk: 0.006, patience: 1.0, onFoot: 0.02, payMul: 1, flightSens: 0.8 },
+  nervous: { label: 'Easily scared', startMood: 0.7, generosity: 0.1, gThreshold: 0.25, gSens: 0.5, speeding: 0.03, infringement: 0.1, impact: 0.09, horn: 0.03, late: 0.002, smooth: 0.003, brisk: 0, patience: 1.6, onFoot: 0.006, payMul: 1, flightSens: 2.5 },
+  strict: { label: 'Stickler for rules', startMood: 0.7, generosity: 0.08, gThreshold: 0.45, gSens: 0.15, speeding: 0.01, infringement: 0.25, impact: 0.05, horn: 0.004, late: 0.003, smooth: 0.001, brisk: 0, patience: 1.5, onFoot: 0.008, payMul: 1, flightSens: 1 },
+  relaxed: { label: 'Relaxed', startMood: 0.8, generosity: 0.12, gThreshold: 0.55, gSens: 0.08, speeding: 0.002, infringement: 0.03, impact: 0.025, horn: 0.001, late: 0.0015, smooth: 0.002, brisk: 0, patience: 1.8, onFoot: 0.003, payMul: 1, flightSens: 0.5 },
+  tourist: { label: 'Tourist', startMood: 0.75, generosity: 0.25, gThreshold: 0.35, gSens: 0.3, speeding: 0.006, infringement: 0.05, impact: 0.04, horn: 0.003, late: 0.001, smooth: 0.004, brisk: 0, patience: 2.2, onFoot: 0.004, payMul: 1, flightSens: 1.2 },
+  vip: { label: 'VIP', startMood: 0.7, generosity: 0.3, gThreshold: 0.3, gSens: 0.4, speeding: 0.015, infringement: 0.12, impact: 0.08, horn: 0.01, late: 0.006, smooth: 0.002, brisk: 0, patience: 1.25, onFoot: 0.015, payMul: 2, flightSens: 1.5 },
 };
 
 /** Ordinary (non-VIP) trait mix. */

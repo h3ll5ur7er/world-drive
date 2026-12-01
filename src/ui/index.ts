@@ -41,6 +41,8 @@ export interface UICallbacks {
   onResetCar(): void;
   /** "Navigate here" from the map / location picker; null = cancel navigation */
   onNavigate?(place: Place | null): void;
+  /** G while the flight instruments are shown */
+  onFlightPlan?(): void;
   /** touch devices: the contextual prompt ("F — get in") was tapped; should do what the key does */
   onPromptAction?(): void;
 }
@@ -1078,6 +1080,14 @@ export class UI implements TaxiUi, GarageUi, FlightUi {
       return;
     }
     if (e.code === 'KeyG' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditable(e.target)) {
+      // in the air G is the flight plan, not the sat-nav
+      if (this.flightOn && this.cb.onFlightPlan) {
+        if (this.hudOn && !this.startOn && !this.loadingOn && !this.menuOpen) {
+          e.preventDefault();
+          this.cb.onFlightPlan();
+        }
+        return;
+      }
       if (this.hudOn && !this.startOn && !this.loadingOn && !(this.menuOpen && this.pauseView === 'navigate')) {
         e.preventDefault();
         this.openNavigate();

@@ -17,6 +17,11 @@ import * as THREE from 'three';
 
 export const DETAIL_N = 8; // detail patch is DETAIL_N × DETAIL_N imagery tiles
 export const MASK_N = 64; // near-chunk coverage mask, MASK_N² chunks
+/** near-chunk LOD blocks: max blocks per chunk side 12 (N = 384 / 32) → 144 strides in 36 vec4 */
+const MAX_BLOCK_VEC4 = 36;
+const LOD_BLOCK_GLSL = 32; // = nearChunk LOD_BLOCK
+/** depth (m) of the curtains far terrain forms at the edge of loaded near chunks */
+const FAR_SINK = 80;
 
 export interface TerrainUniforms {
   uFlatten: THREE.IUniform<number>;
@@ -121,18 +126,24 @@ function patchCommon(shader: THREE.WebGLProgramParametersWithUniforms, u: Terrai
 }
 
 /**
- * Near-chunk material. Per material (= per chunk) uniform `userData.lodSel` (vec2) selects the conservative
- * sink of the coarse LOD index buffers: (0,0) full grid, (1,0) stride 2, (0,1) stride 4. The `lodSink`
- * attribute (normalized uint16 ×65.535 m) holds, per vertex and stride, how far to lower the vertex so the
- * coarse surface never rises above the full-resolution one (roads / tunnel lids lie just above it).
+ * Near-chunk material. Per material (= per chunk) uniforms `userData.blocks` (block strides, 4 per vec4),
+ * `userData.nb` (blocks per side) and `userData.gridN` (cells per side) drive the per-block LOD sink: the
+ * `lodSink` attribute (normalized uint16 ×65.535 m; x = stride 2, y = stride 4) holds how far to lower a
+ * vertex so a coarse block never rises above the full-resolution surface (roads / tunnel lids lie just above).
  */
 export function makeNearMaterial(u: TerrainUniforms): THREE.MeshStandardMaterial {
   const m = new THREE.MeshStandardMaterial({ roughness: 1, metalness: 0, color: 0xffffff });
-  const lodSel: THREE.IUniform<THREE.Vector2> = { value: new THREE.Vector2(0, 0) };
-  m.userData.lodSel = lodSel;
+  const blocks: THREE.IUniform<THREE.Vector4[]> = { value: Array.from({ length: MAX_BLOCK_VEC4 }, () => new THREE.Vector4(1, 1, 1, 1)) };
+  const nb: THREE.IUniform<number> = { value: 1 };
+  const gridN: THREE.IUniform<number> = { value: 1 };
+  m.userData.blocks = blocks;
+  m.userData.nb = nb;
+  m.userData.gridN = gridN;
   m.onBeforeCompile = (shader) => {
     patchCommon(shader, u);
-    shader.uniforms.uLodSel = lodSel;
+    shader.uniforms.uBlocks = blocks;
+    shader.uniforms.uNB = nb;
+    shader.uniforms.uGridN = gridN;
     shader.uniforms.uDetailOn = u.uDetailOn;
     shader.uniforms.uDetailMap = u.uDetailMap;
     shader.uniforms.uDetailValid = u.uDetailValid;
@@ -142,8 +153,36 @@ export function makeNearMaterial(u: TerrainUniforms): THREE.MeshStandardMaterial
     shader.uniforms.uNoise = u.uNoise;
     shader.uniforms.uGrain = u.uGrain;
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec2 vTerrXZ;\nattribute vec2 lodSink;\nuniform vec2 uLodSel;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\ntransformed.y -= dot(lodSink, uLodSel) * 65.535;')
+      .replace(
+        '#include <common>',
+        `#include <common>
+varying vec2 vTerrXZ;
+attribute vec2 lodSink;
+uniform vec4 uBlocks[${MAX_BLOCK_VEC4}];
+uniform float uNB;
+uniform float uGridN;
+float terrBlockStride(int bi, int bj) {
+  int k = bj * int(uNB) + bi;
+  vec4 v = uBlocks[k >> 2];
+  int c = k & 3;
+  return c == 0 ? v.x : (c == 1 ? v.y : (c == 2 ? v.z : v.w));
+}
+float terrSinkFor(float st) { return st > 3.0 ? lodSink.y : (st > 1.5 ? lodSink.x : 0.0); }`,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+{
+  // LOD sink of the coarsest block touching this vertex (keeps coarse blocks below the full-res surface)
+  ivec2 ij = ivec2(floor(uv * uGridN + 0.5));
+  int nbm = int(uNB) - 1;
+  int x0 = clamp((ij.x - 1) / ${LOD_BLOCK_GLSL}, 0, nbm), x1 = clamp(ij.x / ${LOD_BLOCK_GLSL}, 0, nbm);
+  int y0 = clamp((ij.y - 1) / ${LOD_BLOCK_GLSL}, 0, nbm), y1 = clamp(ij.y / ${LOD_BLOCK_GLSL}, 0, nbm);
+  float sk = max(max(terrSinkFor(terrBlockStride(x0, y0)), terrSinkFor(terrBlockStride(x1, y0))),
+                 max(terrSinkFor(terrBlockStride(x0, y1)), terrSinkFor(terrBlockStride(x1, y1))));
+  transformed.y -= sk * 65.535;
+}`,
+      )
       .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\nvTerrXZ = (modelMatrix * vec4(transformed, 1.0)).xz;');
     shader.fragmentShader = shader.fragmentShader
       .replace(
@@ -188,12 +227,13 @@ uniform float uGrain;
 #endif`,
       );
   };
-  m.customProgramCacheKey = () => 'wd-terrain-near-v3';
+  m.customProgramCacheKey = () => 'wd-terrain-near-v4';
   return m;
 }
 
 /** Far vertex shader: earth curvature + sink under loaded near chunks (shared by the far material and its overdraw probe). */
-function patchFarVertex(shader: THREE.WebGLProgramParametersWithUniforms, u: TerrainUniforms): void {
+function patchFarVertex(shader: THREE.WebGLProgramParametersWithUniforms, u: TerrainUniforms, cell: THREE.IUniform<number>): void {
+  shader.uniforms.uCell = cell;
   shader.uniforms.uMask = u.uMask;
   shader.uniforms.uMaskOrigin = u.uMaskOrigin;
   shader.uniforms.uChunkSize = u.uChunkSize;
@@ -206,42 +246,66 @@ uniform sampler2D uMask;
 uniform vec2 uMaskOrigin;
 uniform float uChunkSize;
 uniform float uCurv;
+uniform float uCell;
 float terrMask(vec2 p) {
   ivec2 ip = ivec2(floor(p));
   if (ip.x < 0 || ip.y < 0 || ip.x >= ${MASK_N} || ip.y >= ${MASK_N}) return 0.0;
   return texelFetch(uMask, ip, 0).r;
+}
+// same rule as Terrain.sunkAt (CPU): all 4 chunks around the point (±0.01 chunk) are loaded
+bool terrSunk(vec2 w) {
+  vec2 mc = (w - uMaskOrigin) / uChunkSize;
+  const float E = 0.01;
+  return terrMask(mc + vec2(-E, -E)) * terrMask(mc + vec2(E, -E)) * terrMask(mc + vec2(-E, E)) * terrMask(mc + vec2(E, E)) > 0.5;
 }`,
     )
     .replace(
       '#include <project_vertex>',
       `{
+  // Under loaded near chunks: triangles with all three vertices sunk are removed from the index on the CPU.
+  // Vertices sunk but still used by boundary triangles are moved (almost) onto the boundary and lowered by
+  // FAR_SINK, turning those triangles into short vertical curtains that close any slit between near and far.
   vec4 tw = modelMatrix * vec4(transformed, 1.0);
-  vec2 mc = (tw.xz - uMaskOrigin) / uChunkSize;
-  const float E = 0.01;
-  float inside = terrMask(mc + vec2(-E, -E)) * terrMask(mc + vec2(E, -E)) * terrMask(mc + vec2(-E, E)) * terrMask(mc + vec2(E, E));
+  if (terrSunk(tw.xz)) {
+    float c = uCell;
+    float px = terrSunk(tw.xz + vec2(c, 0.0)) ? 0.0 : 1.0;
+    float mx = terrSunk(tw.xz - vec2(c, 0.0)) ? 0.0 : 1.0;
+    float pz = terrSunk(tw.xz + vec2(0.0, c)) ? 0.0 : 1.0;
+    float mz = terrSunk(tw.xz - vec2(0.0, c)) ? 0.0 : 1.0;
+    float pp = terrSunk(tw.xz + vec2(c, c)) ? 0.0 : 1.0;
+    float mm = terrSunk(tw.xz - vec2(c, c)) ? 0.0 : 1.0;
+    vec2 dir = vec2(step(0.5, px + pp) - step(0.5, mx + mm), step(0.5, pz + pp) - step(0.5, mz + mm));
+    transformed.xz += dir * c * 0.98;
+    transformed.y -= ${FAR_SINK.toFixed(1)};
+    tw.xz += dir * c * 0.98;
+  }
   vec2 d = tw.xz - cameraPosition.xz;
-  transformed.y -= dot(d, d) * uCurv + inside * 400.0;
+  transformed.y -= dot(d, d) * uCurv;
 }
 #include <project_vertex>`,
     );
 }
 
 /** Diagnostics: flat additive material with the real far vertex shader, to count rasterised far fragments. */
-export function makeFarOverdrawMaterial(u: TerrainUniforms): THREE.MeshBasicMaterial {
+export function makeFarOverdrawMaterial(u: TerrainUniforms, cell: number): THREE.MeshBasicMaterial {
   const m = new THREE.MeshBasicMaterial({
     color: new THREE.Color().setRGB(1 / 255, 1 / 255, 1 / 255, THREE.LinearSRGBColorSpace),
     blending: THREE.AdditiveBlending, depthTest: false, depthWrite: false, transparent: true, fog: false, toneMapped: false,
   });
-  m.onBeforeCompile = (shader) => patchFarVertex(shader, u);
-  m.customProgramCacheKey = () => 'wd-terrain-far-od';
+  const cellU = { value: cell };
+  m.onBeforeCompile = (shader) => patchFarVertex(shader, u, cellU);
+  m.customProgramCacheKey = () => 'wd-terrain-far-od2';
   return m;
 }
 
-export function makeFarMaterial(u: TerrainUniforms): THREE.MeshStandardMaterial {
+/** Far tile material; `cell` = the tile's grid cell size in metres (per material uniform, `userData.cell`). */
+export function makeFarMaterial(u: TerrainUniforms, cell: number): THREE.MeshStandardMaterial {
   const m = new THREE.MeshStandardMaterial({ roughness: 1, metalness: 0, color: 0xffffff });
+  const cellU = { value: cell };
+  m.userData.cell = cellU;
   m.onBeforeCompile = (shader) => {
     patchCommon(shader, u);
-    patchFarVertex(shader, u);
+    patchFarVertex(shader, u, cellU);
     shader.fragmentShader = shader.fragmentShader.replace(
       '#include <map_fragment>',
       `#ifdef USE_MAP
@@ -251,6 +315,6 @@ export function makeFarMaterial(u: TerrainUniforms): THREE.MeshStandardMaterial 
 #endif`,
     );
   };
-  m.customProgramCacheKey = () => 'wd-terrain-far-v1';
+  m.customProgramCacheKey = () => 'wd-terrain-far-v2';
   return m;
 }

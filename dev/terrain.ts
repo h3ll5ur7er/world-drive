@@ -129,9 +129,11 @@ async function main() {
   const deform = (x: number, z: number, h: number) => (trench && trenchT(x, z).d < 5 ? h - 8 : h);
   trenchRef = trench;
   trenchHeight = (x, z) => elevation.sampleRaw(x, z);
-  if (trench) {
+  if (trench && !P.has('fx')) {
     focus.set((trench.x0 + trench.x1) / 2, 0, (trench.z0 + trench.z1) / 2);
     focus.y = elevation.sampleRaw(focus.x, focus.z);
+  }
+  if (trench) {
     log(`trench ${trench.x0.toFixed(0)},${trench.z0.toFixed(0)} → ${trench.x1.toFixed(0)},${trench.z1.toFixed(0)}`);
   }
   terrain.update(focus, 0);
@@ -270,6 +272,8 @@ async function main() {
   c.x = fcc.x;
   c.y = fcc.y;
   const centre2 = terrain.getChunk(c.x, c.y)!;
+  // the raycast check compares heightAt with the full-resolution triangles (render LOD is visual only)
+  (centre2 as unknown as NearChunk).setUniformLod(1);
   const ray = new THREE.Raycaster();
   const down = new THREE.Vector3(0, -1, 0);
   const mesh = terrain.group.getObjectByName(`terrain-chunk-${c.x}-${c.y}`) as THREE.Mesh;
@@ -303,6 +307,7 @@ async function main() {
     const x = b.minX + ((b.maxX - b.minX) * k) / 200;
     if (south) seam = Math.max(seam, Math.abs(centre2.heightAt(x, b.maxZ) - south.heightAt(x, b.maxZ)));
   }
+  (centre2 as unknown as NearChunk).updateLod(focus.x, focus.z, 150, 600, 40);
   log(`seam check: max height mismatch on shared edges ${(seam * 1000).toFixed(3)} mm`);
   // heightAt cost
   const tq = performance.now();
@@ -381,7 +386,6 @@ async function main() {
       color: new THREE.Color().setRGB(1 / 255, 1 / 255, 1 / 255, THREE.LinearSRGBColorSpace),
       blending: THREE.AdditiveBlending, depthTest: false, depthWrite: false, transparent: true, fog: false, toneMapped: false,
     });
-    const farProbe = terrain.debugFarOverdrawMaterial();
     const od = (show: THREE.Object3D, mat: (m: THREE.Mesh) => THREE.Material) => {
       const swapped: [THREE.Mesh, THREE.Material][] = [];
       show.traverse((o) => {
@@ -406,7 +410,7 @@ async function main() {
       for (let i = 0; i < px.length; i += 4) (sum += px[i]), (cov += px[i] ? 1 : 0);
       return `${(sum / (W * Hh)).toFixed(2)} layers (cover ${((100 * cov) / (W * Hh)).toFixed(0)}%)`;
     };
-    log(`overdraw: near ${od(nearG, () => flat)}, far (real vertex shader) ${od(farG, () => farProbe)}, far (flat, like the game audit) ${od(farG, () => flat)}`);
+    log(`overdraw: near ${od(nearG, () => flat)}, far (real vertex shader) ${od(farG, (m) => terrain.debugFarOverdrawMaterial(m))}, far (flat, like the game audit) ${od(farG, () => flat)}`);
     rt.dispose();
   }
   // conservative LOD sink statistics (how much coarse chunks are lowered)
@@ -437,8 +441,20 @@ async function main() {
       const m = o as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
       if (!m.isMesh || !o.name.startsWith('terrain-chunk')) return;
       const [, , tx, ty] = o.name.split('-').map(Number);
-      const lod = (terrain.getChunk(tx, ty) as unknown as NearChunk).lod;
-      m.material.color.set(lod === 1 ? 0xffffff : lod === 2 ? 0xff9090 : 0x9090ff);
+      // vertex colours per block stride: white 1, red 2, blue 4
+      const nc = terrain.getChunk(tx, ty) as unknown as NearChunk;
+      const nb = nc.N / 32, V = nc.N + 1;
+      const uv = m.geometry.getAttribute('uv');
+      const col = new Float32Array(uv.count * 3);
+      for (let v = 0; v < uv.count; v++) {
+        const i = Math.min(nb - 1, Math.floor((uv.getX(v) * nc.N) / 32)), j = Math.min(nb - 1, Math.floor((uv.getY(v) * nc.N) / 32));
+        const st = nc.blockStride[j * nb + i];
+        col.set(st === 1 ? [1, 1, 1] : st === 2 ? [1, 0.55, 0.55] : [0.55, 0.55, 1], v * 3);
+      }
+      void V;
+      m.geometry.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      m.material.vertexColors = true;
+      m.material.needsUpdate = true;
     });
   }
   const st = terrain.stats();

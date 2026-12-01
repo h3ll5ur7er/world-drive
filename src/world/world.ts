@@ -55,6 +55,10 @@ const KEEP_RADIUS = 2;
 
 const ckey = (tx: number, ty: number) => tx * 65536 + ty;
 
+/** low-resolution elevation used under an aircraft where no chunk is loaded: zoom and loaded reach (m) */
+const COARSE_ZOOM = 10;
+const COARSE_REACH = 9000;
+
 export interface WorldOptions {
   frame: GeoFrame;
   scene: THREE.Scene;
@@ -95,6 +99,15 @@ export class World implements GroundSampler {
   private lastChunk: Chunk | null = null;
   private tmpHit = makeGroundHit();
   private staticBody: RAPIER.RigidBody;
+  /** flying: detailed chunks around the focus are only streamed when this is on (low and slow) */
+  private nearStreaming = true;
+  private night = false;
+  /** chunks kept loaded wherever the focus is (the destination airport) */
+  private pinned = new Set<number>();
+  private pinnedTiles: { tx: number; ty: number }[] = [];
+  /** flying: low-resolution elevation for the ground far below, where no chunk is loaded */
+  private coarse: ElevationSource | null = null;
+  private coarseAt = { x: NaN, z: NaN };
 
   constructor(o: WorldOptions) {
     this.frame = o.frame;
@@ -143,6 +156,98 @@ export class World implements GroundSampler {
     const c = this.chunks.get(ckey(tx, ty)) ?? null;
     if (c) this.lastChunk = c;
     return c;
+  }
+
+  // ───────────── flying ─────────────
+
+  /**
+   * Detailed chunks around the focus on / off. Off while flying high: only the far terrain (and pinned
+   * chunks) are shown, nothing is built under the aircraft.
+   */
+  setNearStreaming(on: boolean): void {
+    if (on === this.nearStreaming) return;
+    this.nearStreaming = on;
+    if (this.centerTx === this.centerTx) this.refreshQueue();
+  }
+
+  /** Keep the chunks under these points loaded wherever the player is (runways of the airport to land on). */
+  setPinned(points: readonly { x: number; z: number }[]): void {
+    this.pinned.clear();
+    this.pinnedTiles = [];
+    for (const p of points) {
+      const tx = this.tileX(p.x);
+      const ty = this.tileY(p.z);
+      const k = ckey(tx, ty);
+      if (this.pinned.has(k)) continue;
+      this.pinned.add(k);
+      this.pinnedTiles.push({ tx, ty });
+    }
+    if (this.centerTx === this.centerTx) {
+      this.refreshQueue();
+      this.unloadFar();
+    }
+  }
+
+  /** Map data of the chunk at (x,z), if loaded. */
+  vectorChunkAt(x: number, z: number): VectorChunk | null {
+    const c = this.chunkAt(x, z);
+    return c ? c.vc : null;
+  }
+
+  /** Night: runway lights on. */
+  setNight(on: boolean): void {
+    this.night = on;
+    for (const c of this.chunks.values()) c.airport?.setNight?.(on);
+  }
+
+  /** Start streaming around (x,z) without waiting for anything to be built (arriving in the air). */
+  beginAt(x: number, z: number): void {
+    this.centerTx = this.tileX(x);
+    this.centerTy = this.tileY(z);
+    this.refreshQueue();
+  }
+
+  /** Flying: make sure low-resolution elevation is (being) loaded around (x,z). Cheap to call every frame. */
+  ensureCoarse(x: number, z: number): void {
+    const c = (this.coarse ??= new ElevationSource(this.frame, COARSE_ZOOM));
+    if (Math.hypot(x - this.coarseAt.x, z - this.coarseAt.z) < 1500) return;
+    this.coarseAt.x = x;
+    this.coarseAt.z = z;
+    void c.ensureArea(x - COARSE_REACH, z - COARSE_REACH, x + COARSE_REACH, z + COARSE_REACH);
+    const t = this.frame.tileAt(x, z, COARSE_ZOOM);
+    c.prune(t.x, t.y, 2);
+  }
+
+  /** Wait for the low-resolution elevation around (x,z). */
+  async loadCoarse(x: number, z: number): Promise<void> {
+    const c = (this.coarse ??= new ElevationSource(this.frame, COARSE_ZOOM));
+    await c.ensureArea(x - 2000, z - 2000, x + 2000, z + 2000);
+  }
+
+  /** Ground height from the low-resolution elevation (NaN where it is not loaded). */
+  coarseHeight(x: number, z: number): number {
+    return this.coarse ? this.coarse.sampleRaw(x, z) : NaN;
+  }
+
+  /**
+   * Ground for an aircraft: the real surface where a chunk is loaded, otherwise the low-resolution
+   * terrain (so a mountain is solid before its chunk exists). False where nothing is known yet.
+   */
+  sampleForFlight(x: number, z: number, out: GroundHit, yHint?: number): boolean {
+    if (this.chunkAt(x, z)) return this.sample(x, z, out, yHint);
+    let h = this.elevation.sampleRaw(x, z);
+    if (h !== h) h = this.coarseHeight(x, z);
+    out.nx = 0;
+    out.ny = 1;
+    out.nz = 0;
+    out.surface = Surface.Grass;
+    out.onRoad = false;
+    if (h !== h) {
+      out.height = 0;
+      return false;
+    }
+    out.height = h;
+    return true;
   }
 
   /** true if the chunk containing (x,z) is fully built */
@@ -299,16 +404,21 @@ export class World implements GroundSampler {
   private refreshQueue(): void {
     const q: { tx: number; ty: number; d: number }[] = [];
     const now = performance.now();
-    for (let dy = -LOAD_RADIUS; dy <= LOAD_RADIUS; dy++)
-      for (let dx = -LOAD_RADIUS; dx <= LOAD_RADIUS; dx++) {
-        const tx = this.centerTx + dx;
-        const ty = this.centerTy + dy;
-        const k = ckey(tx, ty);
-        if (this.chunks.has(k) || this.building.has(k)) continue;
-        const failed = this.failedAt.get(k);
-        if (failed !== undefined && now - failed < 15000) continue;
-        q.push({ tx, ty, d: Math.abs(dx) + Math.abs(dy) });
-      }
+    const want = (tx: number, ty: number, d: number) => {
+      const k = ckey(tx, ty);
+      if (this.chunks.has(k) || this.building.has(k)) return;
+      const failed = this.failedAt.get(k);
+      if (failed !== undefined && now - failed < 15000) return;
+      q.push({ tx, ty, d });
+    };
+    if (this.nearStreaming)
+      for (let dy = -LOAD_RADIUS; dy <= LOAD_RADIUS; dy++)
+        for (let dx = -LOAD_RADIUS; dx <= LOAD_RADIUS; dx++) want(this.centerTx + dx, this.centerTy + dy, Math.abs(dx) + Math.abs(dy));
+    // pinned chunks: after the ones under the player, nearest first
+    for (const p of this.pinnedTiles) {
+      if (this.nearStreaming && Math.abs(p.tx - this.centerTx) <= LOAD_RADIUS && Math.abs(p.ty - this.centerTy) <= LOAD_RADIUS) continue;
+      want(p.tx, p.ty, 3 + Math.abs(p.tx - this.centerTx) + Math.abs(p.ty - this.centerTy));
+    }
     q.sort((a, b) => a.d - b.d);
     this.queue = q;
   }
@@ -318,7 +428,8 @@ export class World implements GroundSampler {
     try {
       while (this.queue.length && !this.disposed) {
         const next = this.queue.shift()!;
-        if (Math.abs(next.tx - this.centerTx) > LOAD_RADIUS || Math.abs(next.ty - this.centerTy) > LOAD_RADIUS) continue;
+        const near = Math.abs(next.tx - this.centerTx) <= LOAD_RADIUS && Math.abs(next.ty - this.centerTy) <= LOAD_RADIUS;
+        if (!(near && this.nearStreaming) && !this.pinned.has(ckey(next.tx, next.ty))) continue;
         await this.buildChunk(next.tx, next.ty);
       }
     } finally {
@@ -328,10 +439,13 @@ export class World implements GroundSampler {
 
   private unloadFar(): void {
     for (const c of [...this.chunks.values()]) {
+      if (this.pinned.has(c.key)) continue;
       if (Math.abs(c.tx - this.centerTx) > KEEP_RADIUS || Math.abs(c.ty - this.centerTy) > KEEP_RADIUS) {
         this.disposeChunk(c);
       }
     }
+    // a chunk being built far from the player (pinned) still needs its tiles
+    if (this.building.size) return;
     this.elevation.prune(this.centerTx, this.centerTy, KEEP_RADIUS + 1);
     this.vector.prune(this.centerTx, this.centerTy, KEEP_RADIUS + 1);
   }
@@ -371,6 +485,7 @@ export class World implements GroundSampler {
       const water = buildWater(vc, this.elevation, { quality });
       await nextFrame();
       const airport = buildAirportChunk(vc, this.elevation, this.frame, { terrainCellSize: cell, quality });
+      airport?.setNight?.(this.night);
       const terrain = await this.terrain.addChunk(
         tx,
         ty,

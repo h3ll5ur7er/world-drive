@@ -3,15 +3,19 @@
  * streamed map, ~2 km) are a lat/lon the sat-nav routes to, finalised to a stopping place when the taxi gets close.
  */
 import type { GeoFrame } from '../core/geo';
+import { airportsNear } from '../flight/airports';
 import type { RoadSpawn } from '../world/roads';
 import { geoDistance, JOB_RANGE, type JobType } from './career';
-import type { VisitedPlace } from './types';
+import { airportLabel } from './charter';
+import type { Airfield, VisitedPlace } from './types';
 
 export interface DestEnv {
   frame: GeoFrame;
   nearestRoad(x: number, z: number, maxDist: number, streetsOnly?: boolean): RoadSpawn | null;
   placeNameAt(x: number, z: number): string;
   units: 'kmh' | 'mph';
+  /** the airport whose aircraft stand the game knows (the nearest one), if any */
+  airfield?: Airfield | null;
 }
 
 export interface Destination {
@@ -31,6 +35,15 @@ export interface Destination {
   airport: boolean;
   /** straight-line distance from the pickup, metres */
   distance: number;
+  /** arrival radius (m) overriding the default (kerb / raw point) radii: off-street stopping points (apron) */
+  arriveRadius?: number;
+  /** IATA code when the destination is an airport */
+  iata?: string;
+  /**
+   * off-street point (airport reference point): when finalised it is snapped to the nearest drivable road of any
+   * kind (service roads, car parks) instead of a street kerb, and keeps its name
+   */
+  offStreet?: boolean;
 }
 
 /** Within this straight-line distance a destination is searched on the streamed roads first. */
@@ -62,12 +75,49 @@ export function roadPlaceName(road: RoadSpawn | null, place: string): string {
   return street || place;
 }
 
+/** Airport runs: airports from this distance (m) on count (the job band's upper bound applies). */
+export const AIRPORT_MIN_DIST = 6000;
+/** Stop within this distance (m) of the aircraft stand / airport point to arrive. */
+export const AIRPORT_ARRIVE_RADIUS = 60;
+
 /**
- * Airport hook: the airports round will return a real terminal kerb here. Until then null, and airport jobs are
- * long premium rides to a far destination.
+ * Airport run to a real airport within the airport job's band (lower bound widened to AIRPORT_MIN_DIST), or null if
+ * none lies in range. The stopping point is the player's aircraft stand when the game knows it for that airport
+ * (fixed, off-street: never snapped to a kerb), otherwise the airport reference point (finalised to the nearest
+ * drivable road of any kind when the taxi gets close).
  */
-export function pickAirportDestination(_env: DestEnv, _fromX: number, _fromZ: number, _rng: () => number): Destination | null {
-  return null;
+export function pickAirportDestination(env: DestEnv, fromX: number, fromZ: number, rng: () => number): Destination | null {
+  const b = JOB_RANGE.airport[1];
+  const a = Math.min(AIRPORT_MIN_DIST, JOB_RANGE.airport[0]);
+  const from = env.frame.toLatLon(fromX, fromZ);
+  const near = airportsNear(from.lat, from.lon, b / 1000).filter((n) => n.km * 1000 >= a);
+  if (!near.length) return null;
+  // big airports are busier: weight them up
+  let total = 0;
+  for (const n of near) total += n.airport.large ? 3 : 1;
+  let r = rng() * total;
+  let pick = near[near.length - 1].airport;
+  for (const n of near) {
+    r -= n.airport.large ? 3 : 1;
+    if (r < 0) {
+      pick = n.airport;
+      break;
+    }
+  }
+  const name = airportLabel(pick);
+  const af = env.airfield;
+  if (af && af.iata.toUpperCase() === pick.iata) {
+    const ll = env.frame.toLatLon(af.x, af.z);
+    return {
+      job: 'airport', x: af.x, z: af.z, lat: ll.lat, lon: ll.lon, name, finalised: true, generic: false, airport: true,
+      distance: Math.hypot(af.x - fromX, af.z - fromZ), arriveRadius: AIRPORT_ARRIVE_RADIUS, iata: pick.iata,
+    };
+  }
+  const p = env.frame.toLocal(pick.lat, pick.lon);
+  return {
+    job: 'airport', x: p.x, z: p.z, lat: pick.lat, lon: pick.lon, name, finalised: false, generic: false, airport: true,
+    distance: Math.hypot(p.x - fromX, p.z - fromZ), arriveRadius: AIRPORT_ARRIVE_RADIUS, iata: pick.iata, offStreet: true,
+  };
 }
 
 export function pickDestination(

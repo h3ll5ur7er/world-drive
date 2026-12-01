@@ -116,8 +116,13 @@ class FarTile {
   failed: number[] = [];
   jobs: QueuedJob[] = [];
   generation = 0;
-  /** private index buffer with the triangles hidden under loaded near chunks removed (null = shared full index) */
+  /** private index: grid triangles minus those fully sunk under loaded near chunks, plus skirts only on
+   *  edges that do not border a drawn tile of the same level (same-level edges match exactly) */
   culledIndex: THREE.BufferAttribute | null = null;
+  /** skirt edges in the current index (bits N,S,W,E), -1 = index not built yet */
+  edgeMask = -1;
+  /** wanted skirt edges, set by resolve() */
+  wantEdges = 15;
   constructor(readonly level: number, readonly z: number, readonly x: number, readonly y: number, frame: GeoFrame) {
     this.key = tileKey(z, x, y);
     this.bounds = frame.tileBounds(z, x, y);
@@ -162,46 +167,51 @@ export class FarTerrain {
   nearChanged(rect: { minX: number; minZ: number; maxX: number; maxZ: number } | null, sunkAt: (x: number, z: number) => boolean): void {
     this.nearRect = rect;
     this.sunkAt = sunkAt;
-    for (const t of this.tiles.values()) this.applyCull(t);
+    for (const t of this.tiles.values()) this.applyIndex(t, true);
     this.dirty = true;
   }
 
-  private applyCull(t: FarTile): void {
+  private sunkScratch = new Uint8Array(0);
+
+  /** (Re)build the tile's private index from the cull state and wanted skirt edges. */
+  private applyIndex(t: FarTile, cullChanged = false): void {
     const mesh = t.mesh;
     if (!mesh) return;
+    if (!cullChanged && t.edgeMask === t.wantEdges) return;
     const geo = mesh.geometry;
     const C = this.cfg.cells[t.level];
-    const full = gridIndex(C);
+    const src = gridIndex(C).array as Uint32Array;
+    const nGridIdx = C * C * 6, perEdge = C * 6;
     const r = this.nearRect, b = t.bounds;
     const overlaps = r !== null && this.sunkAt !== null && b.minX < r.maxX && b.maxX > r.minX && b.minZ < r.maxZ && b.maxZ > r.minZ;
-    if (!overlaps) {
-      if (t.culledIndex) {
-        (t.culledIndex.array as Uint32Array).set(full.array as Uint32Array);
-        t.culledIndex.needsUpdate = true;
-        geo.setDrawRange(0, full.count);
-      }
-      return;
-    }
     const pos = geo.getAttribute('position') as THREE.BufferAttribute;
-    const n = pos.count, ox = mesh.position.x, oz = mesh.position.z;
-    const sunk = new Uint8Array(n);
-    for (let v = 0; v < n; v++) sunk[v] = this.sunkAt!(pos.getX(v) + ox, pos.getZ(v) + oz) ? 1 : 0;
-    const src = full.array as Uint32Array;
+    const n = pos.count;
+    if (this.sunkScratch.length < n) this.sunkScratch = new Uint8Array(n);
+    const sunk = this.sunkScratch;
+    if (overlaps) {
+      const ox = mesh.position.x, oz = mesh.position.z;
+      for (let v = 0; v < n; v++) sunk[v] = this.sunkAt!(pos.getX(v) + ox, pos.getZ(v) + oz) ? 1 : 0;
+    } else sunk.fill(0, 0, n);
     if (!t.culledIndex) {
-      t.culledIndex = new THREE.BufferAttribute(new Uint32Array(src.length), 1);
+      t.culledIndex = new THREE.BufferAttribute(new Uint16Array(src.length), 1);
       geo.setIndex(t.culledIndex);
     }
-    const dst = t.culledIndex.array as Uint32Array;
+    const dst = t.culledIndex.array as Uint16Array;
     let k = 0;
-    for (let i = 0; i < src.length; i += 3) {
-      const a = src[i], bb = src[i + 1], c = src[i + 2];
-      if (sunk[a] && sunk[bb] && sunk[c]) continue;
-      dst[k++] = a;
-      dst[k++] = bb;
-      dst[k++] = c;
-    }
+    const emit = (from: number, to: number) => {
+      for (let i = from; i < to; i += 3) {
+        const a = src[i], bb = src[i + 1], c = src[i + 2];
+        if (sunk[a] && sunk[bb] && sunk[c]) continue;
+        dst[k++] = a;
+        dst[k++] = bb;
+        dst[k++] = c;
+      }
+    };
+    emit(0, nGridIdx);
+    for (let e = 0; e < 4; e++) if (t.wantEdges & (1 << e)) emit(nGridIdx + e * perEdge, nGridIdx + (e + 1) * perEdge);
     t.culledIndex.needsUpdate = true;
     geo.setDrawRange(0, k);
+    t.edgeMask = t.wantEdges;
   }
 
   constructor(
@@ -210,7 +220,7 @@ export class FarTerrain {
     private imagery: ImageryService,
     private queue: TileQueue,
     private uploader: Uploader,
-    private makeMaterial: () => THREE.MeshStandardMaterial,
+    private makeMaterial: (cell: number) => THREE.MeshStandardMaterial,
     private anisotropy: number,
   ) {
     this.group.name = 'terrain-far';
@@ -319,8 +329,23 @@ export class FarTerrain {
         hb[(j + 1) * B + i + 1] = dem.sample(x, z);
       }
     }
-    const geo = buildGridGeometry(C, size, hb, size * 0.0);
-    const mat = this.makeMaterial();
+    // skirts only need to reach the neighbouring levels' surfaces (they are only drawn on level borders):
+    // per edge vertex, down to the lower of the next coarser / finer level's DEM surface + margin
+    const coarser = this.dems.get(this.cfg.zooms[Math.min(t.level + 1, this.cfg.zooms.length - 1)] - 2)!;
+    const finer = this.dems.get(this.cfg.zooms[Math.max(t.level - 1, 0)] - 2)!;
+    const skirt = new Float32Array(4 * (C + 1));
+    const maxSk = size * 0.03, minSk = Math.max(4, cell * 0.05);
+    for (let e = 0; e < 4; e++)
+      for (let k = 0; k <= C; k++) {
+        const i = e === 0 || e === 1 ? k : e === 2 ? 0 : C;
+        const j = e === 2 || e === 3 ? k : e === 0 ? 0 : C;
+        const x = i === C ? maxX : minX + i * cell, z = j === C ? maxZ : minZ + j * cell;
+        const h = hb[(j + 1) * B + i + 1];
+        const lo = Math.min(coarser.sample(x, z), finer.sample(x, z));
+        skirt[e * (C + 1) + k] = Math.min(maxSk, Math.max(minSk, h - lo + minSk));
+      }
+    const geo = buildGridGeometry(C, size, hb, skirt);
+    const mat = this.makeMaterial(cell);
     const shown = t.oldTex ?? t.tex;
     if (shown) mat.map = shown.texture;
     const mesh = new THREE.Mesh(geo, mat);
@@ -333,7 +358,7 @@ export class FarTerrain {
     mesh.name = `terrain-far-${t.key}`;
     t.mesh = mesh;
     this.group.add(mesh);
-    this.applyCull(t);
+    this.applyIndex(t, true);
   }
 
   private startImagery(t: FarTile): void {
@@ -407,7 +432,6 @@ export class FarTerrain {
       if (!t.mesh || !t.ready) return;
       t.mesh.visible = true;
       vis++;
-      tris += (Math.min(t.mesh.geometry.index!.count, t.mesh.geometry.drawRange.count) / 3) | 0;
     };
     const visit = (t: FarTile) => {
       const l = t.level;
@@ -427,6 +451,24 @@ export class FarTerrain {
       show(t);
     };
     for (const t of this.tiles.values()) if (t.level === coarse) visit(t);
+    // skirts only where the neighbour across an edge is not a drawn tile of the same level
+    for (const t of this.tiles.values()) {
+      if (!t.mesh || !t.mesh.visible) continue;
+      let m = 0;
+      const nb = [
+        [0, -1],
+        [0, 1],
+        [-1, 0],
+        [1, 0],
+      ];
+      for (let e = 0; e < 4; e++) {
+        const o = this.tiles.get(tileKey(t.z, t.x + nb[e][0], t.y + nb[e][1]));
+        if (!o || !o.mesh || !o.mesh.visible) m |= 1 << e;
+      }
+      t.wantEdges = m;
+      this.applyIndex(t);
+      tris += (t.mesh.geometry.drawRange.count / 3) | 0;
+    }
     let ready = 0, bytes = 0;
     for (const t of this.tiles.values()) {
       if (t.ready) ready++;

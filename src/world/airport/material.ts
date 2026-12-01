@@ -63,7 +63,13 @@ function makeGrain(): THREE.Texture {
   return tex;
 }
 
-/** depth layers (pavement): taxiway < apron < runways (taxiways / aprons / shorter runways are cut out of runway rectangles at build) */
+/**
+ * Relative depth bias (fraction of the view distance; log depth buffer → polygonOffset is useless).
+ * Pavement layers: taxiway 2.5e-4 < apron 3.1e-4 < runways 3.7e-4 (taxiways / aprons / shorter
+ * runways are also cut out of runway rectangles at build, so those never overlap); taxiway lines
+ * 4.5e-4. Smaller values let the terrain (3 cm below) speckle through at a few hundred metres in
+ * the software-rendered harness.
+ */
 const DEPTH_BIAS = (expr: string) => /* glsl */ `
 #include <logdepthbuf_fragment>
 #if defined( USE_LOGARITHMIC_DEPTH_BUFFER )
@@ -134,8 +140,10 @@ const PAVE_FRAG_BODY = /* glsl */ `
       base = vec3(0.30, 0.30, 0.285);
       vec2 j = abs(fract(wp / 5.0 + 0.5) - 0.5) * 5.0;
       float joint = max(apBox(j.x, -0.06, 0.06, wa.x), apBox(j.y, -0.06, 0.06, wa.y));
-      base *= 1.0 - 0.28 * joint;
-      base *= 1.0 + (texture2D(uApGrain, floor(wp / 5.0) * 0.137).r - 0.5) * 0.12;
+      float near_ = 1.0 - smoothstep(0.25, 0.9, max(wa.x, wa.y));
+      base *= 1.0 - 0.28 * joint * near_;
+      vec2 slab = floor(wp / 5.0);
+      base *= 1.0 + (fract(sin(dot(slab, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * 0.10 * near_;
     } else if (kind < 1.5) {
       base = vec3(0.105, 0.105, 0.10);
     } else if (kind < 2.5) {
@@ -230,7 +238,7 @@ export function pavementMaterial(): THREE.MeshStandardMaterial {
     );
     sh.fragmentShader = PAVE_FRAG_HEAD + sh.fragmentShader
       .replace('#include <color_fragment>', '#include <color_fragment>\n' + PAVE_FRAG_BODY)
-      .replace('#include <logdepthbuf_fragment>', DEPTH_BIAS('3.0e-5 + 6.0e-5 * (vPave.x < 0.5 ? 1.0 : vPave.x < 1.5 ? 0.0 : 2.0)'))
+      .replace('#include <logdepthbuf_fragment>', DEPTH_BIAS('2.5e-4 + 6.0e-5 * (vPave.x < 0.5 ? 1.0 : vPave.x < 1.5 ? 0.0 : 2.0)'))
       .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n roughnessFactor = mix(roughnessFactor, 0.6, apPaint);');
   };
   m.customProgramCacheKey = () => 'world-drive-airport-pave-v1';
@@ -261,7 +269,7 @@ export function taxiLineMaterial(): THREE.MeshStandardMaterial {
         '#include <color_fragment>',
         '#include <color_fragment>\n { float aw = max(fwidth(vLine), 1e-3); float hwl = 0.18; diffuseColor.a *= clamp((hwl - abs(vLine)) / aw + 0.5, 0.0, 1.0) * clamp(2.0 * hwl / aw, 0.0, 1.0); }',
       )
-      .replace('#include <logdepthbuf_fragment>', DEPTH_BIAS('2.2e-4'));
+      .replace('#include <logdepthbuf_fragment>', DEPTH_BIAS('4.5e-4'));
   };
   m.customProgramCacheKey = () => 'world-drive-airport-line-v1';
   lineMat = m;

@@ -6,7 +6,7 @@ import * as THREE from 'three';
 import { CHUNK_ZOOM, type Bounds2, type GeoFrame } from '../../core/geo';
 import { Surface, type GroundHit } from '../../core/types';
 import type { ElevationSource } from '../../data/elevation';
-import { buildGridGeometry, disposeGridGeometry, lodIndex } from './grid';
+import { buildGridGeometry, disposeGridGeometry, innerLineBase } from './grid';
 import { TIER, TILE_PX, type ImageryService, type QueuedJob, type TileQueue } from './imagery';
 import { StorageTexture, type Uploader } from './texture';
 
@@ -65,6 +65,56 @@ function computeLodSink(H: Float32Array, deformed: Uint8Array, N: number): Uint1
   }
   return out;
 }
+
+/**
+ * Skirt depth along one grid line (vertex ids `vid(0..N)`). Where blocks of the same stride meet, edges match
+ * exactly; at a stride change the coarse edge deviates from the fine one by its interpolation error plus its
+ * LOD sink, so skirts reach just that deep (+0.5 m). Short skirts matter: a skirt facing the camera is
+ * rasterised (log depth = no early-Z) even though it is hidden.
+ */
+function skirtAlong(H: Float32Array, lodSink: Uint16Array, N: number, vid: (q: number) => number, out: Float32Array, o: number): void {
+  for (let k = 0; k <= N; k++) out[o + k] = 0.5;
+  for (let si = 0; si < 2; si++) {
+    const s = si === 0 ? 2 : 4;
+    for (let K = 0; K < N / s; K++) {
+      const a = vid(K * s), b = vid((K + 1) * s);
+      let m = 0;
+      for (let q = 1; q < s; q++) {
+        const d = Math.abs(H[a] + ((H[b] - H[a]) * q) / s - H[vid(K * s + q)]);
+        if (d > m) m = d;
+      }
+      m += Math.max(lodSink[a * 2 + si], lodSink[b * 2 + si]) / 1000;
+      // stride 2 vs 4 neighbours deviate by up to the sum of both errors: accumulate
+      for (let q = 0; q <= s; q++) out[o + K * s + q] += m;
+    }
+  }
+}
+
+/** Chunk-edge skirt depths (edges N,S,W,E). */
+function computeSkirts(H: Float32Array, lodSink: Uint16Array, N: number): Float32Array {
+  const V = N + 1;
+  const out = new Float32Array(4 * V);
+  skirtAlong(H, lodSink, N, (q) => q, out, 0);
+  skirtAlong(H, lodSink, N, (q) => N * V + q, out, V);
+  skirtAlong(H, lodSink, N, (q) => q * V, out, 2 * V);
+  skirtAlong(H, lodSink, N, (q) => q * V + N, out, 3 * V);
+  return out;
+}
+
+/** Internal block-boundary skirt depths, lines in innerLineBase order (vertical lines, then horizontal). */
+function computeInnerSkirts(H: Float32Array, lodSink: Uint16Array, N: number): Float32Array {
+  const V = N + 1, n = N / LOD_BLOCK - 1;
+  const out = new Float32Array(2 * n * V);
+  for (let k = 1; k <= n; k++) {
+    const i = k * LOD_BLOCK;
+    skirtAlong(H, lodSink, N, (q) => q * V + i, out, (k - 1) * V);
+    skirtAlong(H, lodSink, N, (q) => i * V + q, out, (n + k - 1) * V);
+  }
+  return out;
+}
+
+/** Near chunks render in blocks of this many cells (per-block LOD). N must be a multiple. */
+export const LOD_BLOCK = 32;
 
 /** Overlays are lifted by this much (m) so they win the depth test over coincident chunk triangles. */
 const OVERLAY_LIFT = 0.01;
@@ -176,12 +226,15 @@ export class NearChunk {
     for (let j = 0; j <= N; j++) heights.set(hb.subarray((j + 1) * B + 1, (j + 1) * B + 1 + V), j * V);
     this.heights = heights;
     this.hb = hb;
-    const geo = buildGridGeometry(N, maxX - minX, hb, Math.max(30, cell * 4));
-    busy += performance.now() - tSlice;
-    await yieldToMain();
-    if (this.disposed) return;
-    tSlice = performance.now();
-    geo.setAttribute('lodSink', new THREE.BufferAttribute(computeLodSink(heights, deformed, N), 2, true));
+    const lodSink = computeLodSink(heights, deformed, N);
+    const geo = buildGridGeometry(N, maxX - minX, hb, computeSkirts(heights, lodSink, N), LOD_BLOCK, computeInnerSkirts(heights, lodSink, N));
+    geo.setAttribute('lodSink', new THREE.BufferAttribute(lodSink, 2, true));
+    // private index, rebuilt when block strides change
+    const nb = N / LOD_BLOCK;
+    const cap = N * N * 6 + 4 * N * 6 + 2 * (nb - 1) * N * 6 * 2;
+    this.index = new THREE.BufferAttribute(new Uint32Array(cap), 1);
+    geo.setIndex(this.index);
+    this.blockStride = new Uint8Array(nb * nb).fill(1);
     const mesh = new THREE.Mesh(geo, material);
     mesh.position.set((minX + maxX) / 2, 0, (minZ + maxZ) / 2);
     mesh.receiveShadow = true;
@@ -191,6 +244,7 @@ export class NearChunk {
     mesh.updateMatrixWorld(true);
     mesh.matrixAutoUpdate = false;
     this.mesh = mesh;
+    this.rebuildIndex(); // all blocks at stride 1 until the first updateLod()
     busy += performance.now() - tSlice;
     this.buildMs = busy;
   }
@@ -351,19 +405,120 @@ export class NearChunk {
   }
 
   // ───────────────────────── render LOD ─────────────────────────
+  //
+  // The chunk is drawn as LOD_BLOCK×LOD_BLOCK-cell blocks, each with its own stride (1, 2 or 4) over the same
+  // vertex buffer. Internal skirt lines (extra vertices) hide the T-junction cracks between blocks of different
+  // strides; chunk-edge skirts those to neighbouring chunks. Per vertex, the shader lowers coarse blocks by the
+  // conservative `lodSink` of the coarsest block touching the vertex. Physics always uses the full grid.
 
-  /** current render stride (1 = full grid, 2, 4); physics queries always use the full grid */
-  lod = 1;
+  private index: THREE.BufferAttribute | null = null;
+  /** stride per block, row-major (bj * nb + bi) */
+  blockStride = new Uint8Array(0);
+  private lodDirty = true;
 
-  setLod(stride: number): void {
-    if (stride === this.lod || !this.mesh) return;
-    this.lod = stride;
-    this.mesh.geometry.setIndex(lodIndex(this.N, stride));
-    (this.mesh.material.userData.lodSel as THREE.IUniform<THREE.Vector2>).value.set(stride === 2 ? 1 : 0, stride === 4 ? 1 : 0);
+  /** Pick block strides by distance from the focus (hysteresis `h`), rebuilding the index if anything changed. */
+  updateLod(fx: number, fz: number, d1: number, d2: number, h: number): void {
+    if (!this.mesh) return;
+    const nb = this.N / LOD_BLOCK, bs = this.cell * LOD_BLOCK;
+    const { minX, minZ } = this.bounds;
+    let changed = this.lodDirty;
+    for (let bj = 0; bj < nb; bj++)
+      for (let bi = 0; bi < nb; bi++) {
+        const x0 = minX + bi * bs, z0 = minZ + bj * bs;
+        const dx = Math.max(x0 - fx, 0, fx - x0 - bs), dz = Math.max(z0 - fz, 0, fz - z0 - bs);
+        const d = Math.sqrt(dx * dx + dz * dz);
+        const k = bj * nb + bi, cur = this.blockStride[k];
+        let st: number;
+        if (cur === 1) st = d > d1 + h ? (d > d2 + h ? 4 : 2) : 1;
+        else if (cur === 2) st = d < d1 - h ? 1 : d > d2 + h ? 4 : 2;
+        else st = d < d1 - h ? 1 : d < d2 - h ? 2 : 4;
+        if (st !== cur) {
+          this.blockStride[k] = st;
+          changed = true;
+        }
+      }
+    if (changed) this.rebuildIndex();
+  }
+
+  /** Force every block to `stride` (A/B tests). */
+  setUniformLod(stride: number): void {
+    this.blockStride.fill(stride);
+    this.rebuildIndex();
+  }
+
+  private rebuildIndex(): void {
+    this.lodDirty = false;
+    const N = this.N, V = N + 1, nGrid = V * V, nb = N / LOD_BLOCK, B = LOD_BLOCK;
+    const idx = this.index!.array as Uint32Array;
+    const st = this.blockStride;
+    let p = 0;
+    const skirt = (g: (q: number) => number, sk: (q: number) => number, q0: number, s: number, flip: boolean) => {
+      for (let q = q0; q < q0 + B; q += s) {
+        const g0 = g(q), g1 = g(q + s), s0 = sk(q), s1 = sk(q + s);
+        if (!flip) {
+          idx[p++] = g0; idx[p++] = g1; idx[p++] = s0;
+          idx[p++] = g1; idx[p++] = s1; idx[p++] = s0;
+        } else {
+          idx[p++] = g0; idx[p++] = s0; idx[p++] = g1;
+          idx[p++] = g1; idx[p++] = s0; idx[p++] = s1;
+        }
+      }
+    };
+    for (let bj = 0; bj < nb; bj++)
+      for (let bi = 0; bi < nb; bi++) {
+        const s = st[bj * nb + bi], i0 = bi * B, j0 = bj * B;
+        for (let J = j0; J < j0 + B; J += s)
+          for (let I = i0; I < i0 + B; I += s) {
+            const a = J * V + I, b = a + s, c = a + s * V, d = c + s;
+            idx[p++] = a; idx[p++] = d; idx[p++] = b;
+            idx[p++] = a; idx[p++] = c; idx[p++] = d;
+          }
+        // north edge (j = j0): faces -Z
+        if (bj === 0) skirt((q) => q, (q) => nGrid + q, i0, s, false);
+        else if (st[(bj - 1) * nb + bi] !== s) {
+          const base = innerLineBase(N, B, 1, bj);
+          skirt((q) => j0 * V + q, (q) => base + q, i0, s, false);
+        }
+        // south edge (j = j0 + B): faces +Z
+        if (bj === nb - 1) skirt((q) => N * V + q, (q) => nGrid + V + q, i0, s, true);
+        else if (st[(bj + 1) * nb + bi] !== s) {
+          const base = innerLineBase(N, B, 1, bj + 1);
+          skirt((q) => (j0 + B) * V + q, (q) => base + q, i0, s, true);
+        }
+        // west edge (i = i0): faces -X
+        if (bi === 0) skirt((q) => q * V, (q) => nGrid + 2 * V + q, j0, s, true);
+        else if (st[bj * nb + bi - 1] !== s) {
+          const base = innerLineBase(N, B, 0, bi);
+          skirt((q) => q * V + i0, (q) => base + q, j0, s, true);
+        }
+        // east edge (i = i0 + B): faces +X
+        if (bi === nb - 1) skirt((q) => q * V + N, (q) => nGrid + 3 * V + q, j0, s, false);
+        else if (st[bj * nb + bi + 1] !== s) {
+          const base = innerLineBase(N, B, 0, bi + 1);
+          skirt((q) => q * V + i0 + B, (q) => base + q, j0, s, false);
+        }
+      }
+    this.index!.needsUpdate = true;
+    this.mesh.geometry.setDrawRange(0, p);
+    // block strides for the vertex shader's LOD sink (4 per vec4)
+    const ub = this.mesh.material.userData.blocks as THREE.IUniform<THREE.Vector4[]>;
+    for (let k = 0; k < ub.value.length; k++) {
+      const v = ub.value[k];
+      v.set(st[k * 4] ?? 1, st[k * 4 + 1] ?? 1, st[k * 4 + 2] ?? 1, st[k * 4 + 3] ?? 1);
+    }
+    (this.mesh.material.userData.nb as THREE.IUniform<number>).value = nb;
+    (this.mesh.material.userData.gridN as THREE.IUniform<number>).value = N;
   }
 
   get renderTriangles(): number {
-    return this.mesh ? (this.mesh.geometry.index!.count / 3) | 0 : 0;
+    return this.mesh ? (this.mesh.geometry.drawRange.count / 3) | 0 : 0;
+  }
+
+  /** coarsest block stride (diagnostics) */
+  get lod(): number {
+    let m = 1;
+    for (const v of this.blockStride) if (v > m) m = v;
+    return m;
   }
 
   // ───────────────────────── queries ─────────────────────────
