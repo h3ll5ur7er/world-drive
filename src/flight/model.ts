@@ -325,6 +325,9 @@ export class FlightModel {
   get engineRunning(): boolean {
     return this.engineOn && this.startT >= this.spec.startTime;
   }
+  airborneTPublic(): number {
+    return this.airborneT;
+  }
   get asleep(): boolean {
     return this.sleeping;
   }

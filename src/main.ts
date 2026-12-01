@@ -8,7 +8,7 @@ import * as THREE from 'three';
 import { GameAudio } from './audio';
 import { CameraRig } from './camera';
 import { CarVisual } from './car';
-import { DEFAULT_CAR, DEFAULT_START } from './core/config';
+import { DEFAULT_START } from './core/config';
 import { GeoFrame, headingDeg } from './core/geo';
 import { ParkingPractice, type ParkingKind } from './game/parking';
 import {
@@ -21,6 +21,7 @@ import {
 } from './core/types';
 import { InputManager } from './input';
 import { DrivingExam } from './exam';
+import { Garage, type GarageUi } from './garage';
 import { Navigator, type NavUi } from './nav';
 import { Walker } from './onfoot';
 import { Pedestrians } from './pedestrians';
@@ -28,7 +29,7 @@ import { PerfGovernor } from './perf';
 import { RoadSigns, type PlayerRuleState } from './signs';
 import { NO_RULES, type RoadRules } from './sim/rules';
 import { ActorRegistry, makeActor, type Actor } from './sim/actors';
-import { TaxiGame, type ExamResult, type FareApi, type TaxiUi } from './taxi';
+import { TIERS as TAXI_TIERS, TaxiGame, type ExamResult, type FareApi, type TaxiUi } from './taxi';
 import { Traffic } from './traffic';
 import { UI, loadSettings, saveSettings, type HudFrame, type Place } from './ui';
 import { Vehicle } from './vehicle';
@@ -80,6 +81,8 @@ class Game {
   private session: Session | null = null;
   private starting = false;
   private perf: PerfGovernor;
+  /** cars, upgrades and aircraft the player owns (persistent across sessions) */
+  private garage = new Garage();
 
   private last = performance.now();
   private acc = 0;
@@ -93,6 +96,7 @@ class Game {
   private roadName = '';
   private placeName = '';
   private infoTimer = 0;
+  private garageTick = 0;
   private prevEngineRunning = true;
   private focus = new THREE.Vector3();
 
@@ -138,6 +142,16 @@ class Game {
       },
     });
 
+    // a new car (or an upgrade to the one in use) is delivered by reloading the scene where the player is
+    this.garage.onCarChange = () => {
+      const s = this.session;
+      if (!s || !s.ready) return;
+      const p = s.vehicle.telemetry.position;
+      const ll = s.frame.toLatLon(p.x, p.z);
+      this.ui.toast('Your car is being delivered…', 3000);
+      void this.start({ lat: ll.lat, lon: ll.lon, name: this.placeName || 'your location' });
+    };
+    this.garage.onChange = () => this.pushGarage();
     window.addEventListener('resize', () => this.resize());
     window.addEventListener('keydown', (e) => {
       if ((e.code !== 'KeyK' && e.code !== 'KeyJ') || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -205,11 +219,12 @@ class Game {
       const env = new Environment(scene, this.renderer, { quality: settings.quality, lat: place.lat, lon: place.lon });
       env.setTimeOfDay(settings.timeOfDay);
       const world = new World({ frame, scene, renderer: this.renderer, rapier: RAPIER, physics, settings });
-      const vehicle = new Vehicle(RAPIER, physics, world, DEFAULT_CAR);
+      const carSpec = this.garage.carSpec();
+      const vehicle = new Vehicle(RAPIER, physics, world, carSpec, this.garage.carTuning());
       vehicle.setTransmission(settings.transmission);
       vehicle.setSteeringAssist(settings.steeringAssist);
       vehicle.setStabilityControl(settings.stabilityControl);
-      const car = new CarVisual(DEFAULT_CAR, { mirrors: settings.mirrors });
+      const car = new CarVisual(carSpec, { mirrors: settings.mirrors, color: this.garage.carColor() });
       car.setNight(env.isNight);
       scene.add(car.group);
       // The camera must stay on the car's level: under a bridge or inside a tunnel the "ground" for the
@@ -228,7 +243,7 @@ class Game {
         scene,
         rapier: RAPIER,
         physics,
-        spec: DEFAULT_CAR,
+        spec: carSpec,
         sample: (x, z, out, yHint) => world.sample(x, z, out, yHint),
         nearestRoad: (x, z, maxDist, streetsOnly) => world.nearestRoad(x, z, maxDist, streetsOnly),
         leftHandTraffic: world.leftHandTraffic,
@@ -236,7 +251,7 @@ class Game {
       });
       const toast = (text: string, ms?: number, kind?: 'info' | 'warn') => this.ui.toast(text, ms, kind);
       const actors = new ActorRegistry();
-      const player = actors.add(makeActor('player', DEFAULT_CAR.length / 2, DEFAULT_CAR.width / 2));
+      const player = actors.add(makeActor('player', carSpec.length / 2, carSpec.width / 2));
       const signs: SignsSystem = SIGNS_ENABLED
         ? new RoadSigns({
             scene,
@@ -309,6 +324,16 @@ class Game {
         settings: () => this.settings,
         toast,
         examActive: () => exam.active,
+        modifiers: () => this.garage.modifiers(),
+      });
+      // the garage is paid from this career's purse
+      this.garage.setWallet({
+        cash: () => taxi.hud.cash,
+        spend: (amount, reason) => taxi.spend(amount, reason),
+        toLocal: (usd) => taxi.toLocal(usd),
+        currency: () => taxi.hud.currency,
+        tier: () => TAXI_TIERS.indexOf(taxi.tier),
+        tierName: (i) => TAXI_TIERS[Math.max(0, Math.min(TAXI_TIERS.length - 1, i))].name,
       });
       const exam = new DrivingExam({
         graph: world.graph,
@@ -339,7 +364,7 @@ class Game {
         signs,
         walker,
         onFoot: false,
-        parked: makeActor('car', DEFAULT_CAR.length / 2, DEFAULT_CAR.width / 2),
+        parked: makeActor('car', carSpec.length / 2, carSpec.width / 2),
         taxi,
         exam,
         examOffered: false,
@@ -607,8 +632,8 @@ class Game {
         pl.vx = tel.velocity.x;
         pl.vz = tel.velocity.z;
         pl.heading = carHeading;
-        pl.halfLength = DEFAULT_CAR.length / 2;
-        pl.halfWidth = DEFAULT_CAR.width / 2;
+        pl.halfLength = s.vehicle.telemetry.spec.length / 2;
+        pl.halfWidth = s.vehicle.telemetry.spec.width / 2;
       }
       guard('navigation', () => s.nav.update(tel, dt));
       guard('taxi', () => s.taxi.update(tel, dt, s.onFoot));
@@ -646,11 +671,22 @@ class Game {
     this.perf.endFrame();
   }
 
+  /** Show the current shop contents in the garage screen. */
+  private pushGarage(): void {
+    (this.ui as unknown as Partial<GarageUi>).setGarage?.(this.garage.view(), {
+      buy: (id) => {
+        const r = this.garage.buy(id);
+        if (r.message) this.ui.toast(r.message, 3500, r.ok ? 'info' : 'warn');
+      },
+      select: (id) => void this.garage.select(id),
+    });
+  }
+
   /** World position of the driver's door (left side of the car), 0.9 m out. */
   private doorPosition(s: Session, out: THREE.Vector3): THREE.Vector3 {
     const tel = s.vehicle.telemetry;
     return out
-      .set(-(DEFAULT_CAR.width / 2 + 0.9), 0, 0.2)
+      .set(-(s.vehicle.telemetry.spec.width / 2 + 0.9), 0, 0.2)
       .applyQuaternion(tel.quaternion)
       .add(tel.position);
   }
@@ -665,7 +701,7 @@ class Game {
         return;
       }
       FWD.set(0, 0, -1).applyQuaternion(tel.quaternion);
-      const wheelY = tel.position.y - DEFAULT_CAR.height / 2 + DEFAULT_CAR.rideHeight - DEFAULT_CAR.wheelRadius;
+      const wheelY = tel.position.y - s.vehicle.telemetry.spec.height / 2 + s.vehicle.telemetry.spec.rideHeight - s.vehicle.telemetry.spec.wheelRadius;
       s.walker.enter(door.x, door.z, Math.atan2(FWD.x, -FWD.z), wheelY);
       s.onFoot = true;
       s.actors.add(s.parked);
@@ -763,6 +799,7 @@ class Game {
     if (this.infoTimer <= 0) {
       this.infoTimer = 0.4;
       (this.ui as unknown as Partial<TaxiUi>).setCareer?.(s.taxi.profile);
+      if (++this.garageTick % 5 === 0) this.pushGarage();
       const road = s.world.nearestRoad(p.x, p.z, 25);
       this.roadName = road ? road.name : '';
       this.placeName = s.world.placeNameAt(p.x, p.z);

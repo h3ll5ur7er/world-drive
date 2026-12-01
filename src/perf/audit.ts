@@ -149,7 +149,7 @@ export function auditScene(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
     if ((r as THREE.Mesh).isMesh || (r as THREE.Line).isLine || (r as THREE.Points).isPoints || (r as THREE.Sprite).isSprite) {
       const { tris, draws } = (r as THREE.Sprite).isSprite ? { tris: 2, draws: 1 } : triangleCount(r);
       const im = r as unknown as THREE.InstancedMesh;
-      const inst = im.isInstancedMesh ? im.count : 1;
+      const inst = im.isInstancedMesh ? im.count : instancedGeometryCount((r as THREE.Mesh).geometry);
       const label = p || `${o.type}#${o.id}`;
       entries.push({ obj: r, cat, path: label, draws: inst > 0 ? draws : 0, tris: tris * inst, inst, vis });
     }
@@ -223,6 +223,18 @@ export function auditScene(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
     overdraw,
     ms: round(performance.now() - t0, 1),
   };
+}
+
+/** instances drawn by an InstancedBufferGeometry on a plain Mesh (1 for ordinary geometry) */
+function instancedGeometryCount(g: THREE.BufferGeometry | undefined): number {
+  const ig = g as THREE.InstancedBufferGeometry | undefined;
+  if (!ig || !ig.isInstancedBufferGeometry) return 1;
+  let n = Infinity;
+  for (const k in ig.attributes) {
+    const a = ig.attributes[k] as THREE.InstancedBufferAttribute | THREE.InterleavedBufferAttribute;
+    if ((a as THREE.InstancedBufferAttribute).isInstancedBufferAttribute) n = Math.min(n, a.count);
+  }
+  return Math.max(0, Math.min(ig.instanceCount, n === Infinity ? 1 : n));
 }
 
 function isVisibleChain(o: THREE.Object3D): boolean {
