@@ -526,7 +526,7 @@ export class DrivingExam {
   private updateEStop(tel: VehicleTelemetry, g: Readonly<NavGuidance> | null, dt: number, speed: number, nearEnd: boolean): void {
     this.esCool -= dt;
     const clear =
-      g !== null && !g.rerouting && g.distance > 150 && !nearEnd && speed > 30 * KMH && speed < 52 * KMH && Math.abs(this.fLat) < 0.12;
+      g !== null && !g.rerouting && g.distance > 150 && !nearEnd && speed > 27 * KMH && speed < 55 * KMH && Math.abs(this.fLat) < 0.12;
     switch (this.es) {
       case 'armed': {
         this.esClear = clear ? this.esClear + dt : 0;
