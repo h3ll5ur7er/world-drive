@@ -62,6 +62,7 @@ function makeGrain(): THREE.Texture {
   return tex;
 }
 
+/** depth layers (pavement): taxiway < apron < OSM runway < dataset runways (longest on top) */
 const DEPTH_BIAS = (expr: string) => /* glsl */ `
 #include <logdepthbuf_fragment>
 #if defined( USE_LOGARITHMIC_DEPTH_BUFFER )
@@ -227,7 +228,7 @@ export function pavementMaterial(): THREE.MeshStandardMaterial {
     );
     sh.fragmentShader = PAVE_FRAG_HEAD + sh.fragmentShader
       .replace('#include <color_fragment>', '#include <color_fragment>\n' + PAVE_FRAG_BODY)
-      .replace('#include <logdepthbuf_fragment>', DEPTH_BIAS('3.0e-5 + floor(vPave.x + 0.5) * 1.2e-5'))
+      .replace('#include <logdepthbuf_fragment>', DEPTH_BIAS('3.0e-5 + 1.2e-5 * (vPave.x < 0.5 ? 1.0 : vPave.x < 1.5 ? 0.0 : floor(vPave.x + 0.5))'))
       .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n roughnessFactor = mix(roughnessFactor, 0.6, apPaint);');
   };
   m.customProgramCacheKey = () => 'world-drive-airport-pave-v1';

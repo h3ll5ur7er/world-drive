@@ -18,6 +18,8 @@ import type { NavGuidance, NavPlace } from '../nav';
 import { ROUTING_ATTRIBUTION } from '../nav/osrm';
 import type { CareerProfile, ExamHudState, ExamResult, TaxiHudState, TaxiUi } from '../taxi/types';
 import { ExamStrip, TaxiHud } from './taxiHud';
+import { GARAGE_ICON, GaragePanel } from './garage';
+import type { GarageUi, GarageView } from '../garage/types';
 import { careerBody, examIntroBody, examResultBody, taxiSign } from './taxiPanels';
 
 export { loadSettings, saveSettings };
@@ -56,7 +58,7 @@ export interface HudFrame {
   speeding?: boolean;
 }
 
-type PauseView = 'main' | 'settings' | 'controls' | 'location' | 'navigate' | 'career';
+type PauseView = 'main' | 'settings' | 'controls' | 'location' | 'navigate' | 'career' | 'garage';
 
 function isEditable(t: EventTarget | null): boolean {
   if (!(t instanceof HTMLElement)) return false;
@@ -65,7 +67,7 @@ function isEditable(t: EventTarget | null): boolean {
   return false;
 }
 
-export class UI implements TaxiUi {
+export class UI implements TaxiUi, GarageUi {
   private root: HTMLElement;
   private cb: UICallbacks;
   private settings: Settings;
@@ -121,6 +123,8 @@ export class UI implements TaxiUi {
   private modalEsc: (() => void) | null = null;
   private career: CareerProfile | null = null;
   private currency = 'CHF';
+  private careerKey = '';
+  private garage = new GaragePanel();
 
   private startPicker: LocationPicker;
   private pausePicker: LocationPicker | null = null;
@@ -202,6 +206,7 @@ export class UI implements TaxiUi {
       location: h('div', { class: 'wd-view wd-view-loc' }),
       navigate: h('div', { class: 'wd-view wd-view-loc wd-view-nav' }),
       career: h('div', { class: 'wd-view-wrap' }),
+      garage: h('div', { class: 'wd-view-wrap' }),
     };
     this.pauseSheet = h(
       'div',
@@ -303,11 +308,20 @@ export class UI implements TaxiUi {
 
   /** Career data: pause-menu panel, fast-travel list, start-screen chips. */
   setCareer(profile: CareerProfile): void {
+    // called often: only react to real changes (keeps focus / scroll in the open panel)
+    const key = JSON.stringify(profile);
+    if (key === this.careerKey) return;
+    this.careerKey = key;
     this.career = profile;
     this.startPicker.setVisited(profile.visited);
     this.pausePicker?.setVisited(profile.visited);
     this.careerItem.hidden = false;
     if (this.menuOpen && this.pauseView === 'career') this.renderCareer();
+  }
+
+  /** Garage / shop contents (called every ~2 s and after purchases; diffed by content). */
+  setGarage(view: GarageView, actions: { buy(id: string): void; select(id: string): void }): void {
+    this.garage.update(view, actions);
   }
 
   /** Contextual on-foot prompt, e.g. 'F — get in' ('' hides it). Called every frame. */
@@ -416,6 +430,12 @@ export class UI implements TaxiUi {
   showLoading(progress: number, label: string): void {
     const p = Math.max(0, Math.min(1, progress || 0));
     if (!this.loadingOn) {
+      // a scene reload (teleport, car delivery) ends any open menu
+      if (this.menuOpen) {
+        this.menuOpen = false;
+        this.pauseEl.hidden = true;
+        this.emitPause();
+      }
       this.loadingOn = true;
       this.loadingEl.hidden = false;
       this.blurInside();
@@ -890,6 +910,7 @@ export class UI implements TaxiUi {
       item('navigate', NAV_ICON, 'Navigate to…', 'Turn-by-turn directions to any address or place (G)', () => this.setPauseView('navigate')),
       this.navEndItem,
       item('location', ICONS.globe, 'Change location', 'Search anywhere on Earth, coordinates or presets', () => this.setPauseView('location')),
+      item('garage', GARAGE_ICON, 'Garage', 'Buy faster cars, upgrades and aircraft', () => this.setPauseView('garage')),
       (this.careerItem = item('career', ICONS.target, 'Career', 'Rating, earnings and fast travel to your cities', () => this.setPauseView('career'))),
       item('map', ICONS.map, 'Map', 'Navigate or teleport by clicking the map (M)', () => this.toggleBigMap(true)),
       item('settings', ICONS.gear, 'Settings', 'Gearbox, imagery, time of day, sound…', () => this.setPauseView('settings')),
@@ -956,8 +977,9 @@ export class UI implements TaxiUi {
     }
     if (v === 'navigate') this.ensureNavPicker();
     if (v === 'career') this.renderCareer();
+    if (v === 'garage' && !this.pauseViews.garage.firstChild) this.pauseViews.garage.append(this.garage.el);
     for (const k of Object.keys(this.pauseViews) as PauseView[]) this.pauseViews[k].hidden = k !== v;
-    this.pauseTitle.textContent = { main: 'Paused', settings: 'Settings', controls: 'Controls', location: 'Change location', navigate: 'Navigate to', career: 'Career' }[v];
+    this.pauseTitle.textContent = { main: 'Paused', settings: 'Settings', controls: 'Controls', location: 'Change location', navigate: 'Navigate to', career: 'Career', garage: 'Garage' }[v];
     this.pauseBack.hidden = v === 'main';
     this.pauseSheet.classList.toggle('is-wide', v !== 'main');
     this.pauseSheet.dataset.view = v;
@@ -965,6 +987,8 @@ export class UI implements TaxiUi {
       if (v === 'location') {
         this.pausePicker?.refresh();
         this.pausePicker?.focusSearch();
+      } else if (v === 'garage') {
+        this.garage.focusFirst();
       } else if (v === 'navigate') {
         this.navPicker?.refresh();
         this.navPicker?.focusSearch();

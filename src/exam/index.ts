@@ -773,7 +773,7 @@ export class DrivingExam {
       this.ringWatch -= dt;
       if (ind === this.ringDir) this.ringOk = true;
       if (this.ringWatch <= 0 && !this.ringOk) {
-        this.sc.fault('signals', 1.5, 'No signal leaving the roundabout');
+        this.sc.fault('signals', 1, 'No signal leaving the roundabout');
         this.say('Remember to signal as you leave the roundabout.');
       }
       if (this.ringOk) this.ringWatch = 0;
@@ -787,7 +787,7 @@ export class DrivingExam {
     const changed = g.text !== this.lastText || g.distance > this.lastDist + 30;
     if (changed && this.turnTrack) this.evalTurn();
     if (changed) {
-      if (this.lastText && isRing(this.lastManeuver) && this.lastWasClose) {
+      if (this.lastText && isRing(this.lastManeuver) && this.lastWasClose && this.ringWatch <= 0) {
         this.ringWatch = 25;
         this.ringOk = ind === this.ringDir;
       }

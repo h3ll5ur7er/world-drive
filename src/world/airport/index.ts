@@ -15,7 +15,7 @@ import { Surface, type AreaFeature, type GroundHit, type Quality, type VectorChu
 import type { ElevationSource } from '../../data/elevation';
 import type { Airport } from '../../flight/airports';
 import { AirportField, FIELD_DEM_REACH, RUNWAY_BLEND } from './field';
-import { pointInRings, tessellate, type Box } from './geom';
+import { pointInRings, polyArea, tessellate, type Box } from './geom';
 import { lightMaterial, pavementMaterial, taxiLineMaterial } from './material';
 import { rectCorners, rectDistance, runwayGeo, runwaysTouching, type RunwayGeo } from './runways';
 
@@ -119,7 +119,9 @@ export function buildAirportChunk(
           const px = cx - g.cx, pz = cz - g.cz;
           if (Math.abs(px * g.ux + pz * g.uz) <= g.hl + 150 && Math.abs(px * g.rx + pz * g.rz) <= g.half + 25) covered = true;
         }
-        if (covered) continue;
+        // the dataset lists paved runways: an OSM runway at a dataset airport that no dataset runway
+        // covers is grass / gravel → not paved here. Elsewhere (airfields missing from the dataset) it is.
+        if (covered || ap) continue;
         kind = 2;
       }
       areas.push({ rings, kind, minX, minZ, maxX, maxZ });
@@ -346,7 +348,9 @@ export function buildAirportChunk(
         aRw.push(0, 0, 0, 0);
       }
     }
-    for (let i = 1; i + 1 < n; i++) idx.push(base, base + i, base + i + 1);
+    // front faces up (+Y): clockwise in x/z (negative shoelace area)
+    if (polyArea(piece) < 0) for (let i = 1; i + 1 < n; i++) idx.push(base, base + i, base + i + 1);
+    else for (let i = 1; i + 1 < n; i++) idx.push(base, base + i + 1, base + i);
   };
   // aprons / taxiway areas / OSM-only runways
   curRw = null;
@@ -433,7 +437,8 @@ export function buildAirportChunk(
       lnor.push(-gx * inv, inv, -gz * inv);
       lat.push((x - lsx) * lnx + (z - lsz) * lnz);
     }
-    for (let i = 1; i + 1 < n; i++) lidx.push(base, base + i, base + i + 1);
+    if (polyArea(piece) < 0) for (let i = 1; i + 1 < n; i++) lidx.push(base, base + i, base + i + 1);
+    else for (let i = 1; i + 1 < n; i++) lidx.push(base, base + i + 1, base + i);
   };
   const LHW = 0.5;
   for (let s = 0; s < nSeg; s++) {

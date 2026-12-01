@@ -445,3 +445,71 @@ if (P.get('foot') === '1') {
     tick();
   }, 100);
 }
+
+// ───── garage fake ─────
+import type { GarageView, ShopItemView } from '../src/garage/types';
+if (P.get('garage') === '1') {
+  let cash = 12480;
+  const st = (a: number, b: number, c: number, d: number) => [
+    { label: 'Speed', value: a },
+    { label: 'Acceleration', value: b },
+    { label: 'Handling', value: c },
+    { label: 'Comfort', value: d },
+  ];
+  const fmt = (v: number) => `CHF ${Math.round(v).toLocaleString('de-CH').replace(/’/g, ' ')}`;
+  const owned = new Set(['hatch']);
+  let active = 'hatch';
+  const levels: Record<string, number> = { engine: 1, tyres: 0, brakes: 3 };
+  const car = (id: string, name: string, desc: string, price: number, stats: ShopItemView['stats'], locked = ''): ShopItemView => ({
+    id, kind: 'car', name, description: desc, priceText: owned.has(id) ? '' : fmt(price), owned: owned.has(id), active: active === id,
+    affordable: cash >= price, level: 0, maxLevel: 0, stats, locked: owned.has(id) ? '' : locked,
+  });
+  const up = (id: string, name: string, desc: string, price: number, max: number): ShopItemView => ({
+    id, kind: 'upgrade', name, description: desc, priceText: levels[id] >= max ? '' : fmt(price * (levels[id] + 1)), owned: levels[id] > 0, active: false,
+    affordable: cash >= price * (levels[id] + 1), level: levels[id], maxLevel: max, stats: [], locked: '',
+  });
+  const view = (): GarageView => ({
+    cashText: fmt(cash),
+    cars: [
+      car('hatch', 'City Hatch', 'Your trusty first taxi: cheap to run, easy to park.', 0, st(0.35, 0.3, 0.6, 0.5)),
+      car('sedan', 'Comfort Sedan', 'More room, a smoother ride — passengers tip better.', 9800, st(0.5, 0.45, 0.55, 0.8)),
+      car('estate', 'Estate Wagon', 'Plenty of luggage space for airport runs.', 18500, st(0.55, 0.5, 0.5, 0.75)),
+      car('sport', 'Executive Sport', 'Fast and refined — VIP passengers love it.', 64000, st(0.9, 0.85, 0.8, 0.85), 'Needs rank: Intercity'),
+    ],
+    upgrades: [
+      up('engine', 'Engine tune', '+12 % power per level.', 2400, 3),
+      up('tyres', 'Sport tyres', 'More grip in corners and when braking.', 1800, 2),
+      up('brakes', 'Brake kit', 'Shorter stopping distance.', 1500, 3),
+    ],
+    planes: [
+      { id: 'c172', kind: 'plane', name: 'Skyhawk 172', description: 'Four-seat trainer — your first step into the sky.', priceText: fmt(145000), owned: false, active: false, affordable: false, level: 0, maxLevel: 0, stats: [{ label: 'Speed', value: 0.25 }, { label: 'Range', value: 0.3 }], locked: '' },
+      { id: 'jet', kind: 'plane', name: 'Regional Jet', description: 'Fly passengers between cities and countries.', priceText: fmt(2800000), owned: false, active: false, affordable: false, level: 0, maxLevel: 0, stats: [{ label: 'Speed', value: 0.8 }, { label: 'Range', value: 0.7 }], locked: 'Needs rank: Airport VIP' },
+    ],
+  });
+  const actions = {
+    buy: (id: string) => {
+      console.log('garage buy', id);
+      if (id in levels) {
+        cash -= 2400 * (levels[id] + 1);
+        levels[id]++;
+      } else {
+        owned.add(id);
+        cash -= id === 'sedan' ? 9800 : 18500;
+      }
+      ui.setGarage(view(), actions);
+      ui.toast('Bought!', 2500);
+    },
+    select: (id: string) => {
+      active = id;
+      ui.setGarage(view(), actions);
+    },
+  };
+  ui.setGarage(view(), actions);
+  setInterval(() => ui.setGarage(view(), actions), 2000);
+  setTimeout(() => {
+    ui.setPaused(true);
+    document.querySelector<HTMLButtonElement>('.wd-view-main .wd-menu-item[data-item="garage"]')?.click();
+    const tab = P.get('tab');
+    if (tab) document.querySelector<HTMLButtonElement>(`#wd-gar-t-${tab}`)?.click();
+  }, 100);
+}

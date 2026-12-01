@@ -343,6 +343,7 @@ class Game {
         guidance: () => nav.guidance,
         rules: signs.player,
         parking,
+        onFoot: () => session.onFoot,
         settings: () => this.settings,
         toast,
       });

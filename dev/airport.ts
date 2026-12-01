@@ -32,7 +32,7 @@ async function main() {
     const c = rectCorners(runwayGeo(ap, i, frame), 60);
     const xs = [c[0], c[2], c[4], c[6]], zs = [c[1], c[3], c[5], c[7]];
     const a = frame.tileAt(Math.min(...xs), Math.min(...zs), CHUNK_ZOOM), b = frame.tileAt(Math.max(...xs), Math.max(...zs), CHUNK_ZOOM);
-    const ring = P.get('ring') ? 1 : 0;
+    const ring = P.get('ring') === '0' ? 0 : 1;
     for (let ty = a.y - ring; ty <= b.y + ring; ty++) for (let tx = a.x - ring; tx <= b.x + ring; tx++) keys.add(`${tx},${ty}`);
   }
   const tiles = [...keys].map((k) => k.split(',').map(Number) as [number, number]);
@@ -68,7 +68,7 @@ async function main() {
   for (const vc of vcs) {
     const times: number[] = [];
     let ac: AirportChunk | null = null;
-    for (let k = 0; k < 4; k++) {
+    for (let k = 0; k < Number(P.get('builds') ?? 2); k++) {
       ac?.dispose();
       const t0 = performance.now();
       ac = buildAirportChunk(vc, elev, frame, { terrainCellSize: cell, quality });
@@ -81,6 +81,9 @@ async function main() {
     for (const l of vc.aerowayLines ?? []) cls['line:' + l.cls] = (cls['line:' + l.cls] ?? 0) + 1;
     log(`chunk ${vc.tx}/${vc.ty}: osm ${JSON.stringify(cls)}; build min ${times[0].toFixed(1)} ms / max ${times[times.length - 1].toFixed(1)}; ${JSON.stringify(ac?.stats ? Object.fromEntries(Object.entries(ac.stats).map(([k, v]) => [k, Math.round(v * 10) / 10])) : null)}`);
     if (ac) {
+      const kinds: Record<number, number> = {};
+      ac.group.traverse((o: any) => { const a = o.geometry?.attributes?.aPave; if (a) for (let i = 0; i < a.count; i++) kinds[a.getX(i)] = (kinds[a.getX(i)] ?? 0) + 1; });
+      log('  vertices per kind ' + JSON.stringify(kinds));
       scene.add(ac.group);
       ac.setNight?.(night);
     }
@@ -182,7 +185,7 @@ async function main() {
     cam = [stand.x - Math.sin(stand.heading) * 150, (sampleWorld(stand.x, stand.z) || hT) + 60, stand.z + Math.cos(stand.heading) * 150];
     look = [stand.x, (sampleWorld(stand.x, stand.z) || hT), stand.z];
   } else {
-    const d = Number(P.get('dist') ?? 2500);
+    const d = Number(P.get('dist') ?? 1200);
     cam = [ax - ux * d, hT + d * Math.tan((3 * Math.PI) / 180) + 15, az - uz * d];
     look = [ax + ux * 600, hT, az + uz * 600];
   }
@@ -194,6 +197,7 @@ async function main() {
   sun.position.set(look[0] - 300, look[1] + 500, look[2] + 250);
   scene.add(sun.target);
   renderer.render(scene, camera);
+  if (P.get('nolog')) logEl.style.display = 'none';
   log(`view ${view} cam ${cam.map((v) => v.toFixed(0)).join(',')}`);
   (window as any).__ready = true;
 }
