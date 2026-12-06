@@ -53,8 +53,8 @@ export type TileLoader = (tx: number, ty: number) => Promise<VectorChunk | null>
 /** tiles loaded beyond the 3×3 for one chunk, and the longest structure followed (m) */
 export const TRACE_MAX_TILES = 48;
 export const TRACE_MAX_LEN = 45000;
-/** cut points of two tiles on their shared border closer than this are one point (m) */
-const WELD = 0.3;
+/** cut points of two tiles on their shared border closer than this are one point (m; the tiles' geometry differs slightly, see stitch.ts PAIR) */
+const WELD = 1.0;
 /** a dangling end of a bridge / tunnel this close to another one of the same kind continues it (split ways) */
 export const CHAIN_JOIN = 6;
 /** tunnels: rock / soil above the tube roof, bed of water assumed this far below its surface, max grade */
@@ -303,18 +303,35 @@ class Graph {
   etype: CType[] = [];
   private cells = new Map<string, number[]>();
 
-  node(x: number, z: number, type: CType): number {
-    const cx = Math.floor(x), cz = Math.floor(z);
-    for (let i = -1; i <= 1; i++)
-      for (let j = -1; j <= 1; j++) {
-        const l = this.cells.get(cx + i + ',' + (cz + j));
-        if (l) for (const id of l) if (Math.abs(this.x[id] - x) <= WELD && Math.abs(this.z[id] - z) <= WELD) return id;
-      }
+  private exact = new Map<string, number>();
+
+  /** a real vertex (exact position) or a border cut point (welded to the nearest cut point of the same kind within WELD) */
+  node(x: number, z: number, type: CType, border: boolean): number {
+    const ek = x + ',' + z;
+    if (!border) {
+      const id = this.exact.get(ek);
+      if (id !== undefined) return id;
+    } else {
+      const cx = Math.floor(x), cz = Math.floor(z);
+      let best = -1, bd = WELD;
+      for (let i = -1; i <= 1; i++)
+        for (let j = -1; j <= 1; j++) {
+          const l = this.cells.get(cx + i + ',' + (cz + j));
+          if (l)
+            for (const id of l) {
+              if (!this.border[id] || this.type[id] !== type) continue;
+              const d = Math.hypot(this.x[id] - x, this.z[id] - z);
+              if (d <= bd) { bd = d; best = id; }
+            }
+        }
+      if (best >= 0) return best;
+    }
     const id = this.x.length;
+    if (!border) this.exact.set(ek, id);
     this.x.push(x); this.z.push(z);
-    this.anchor.push(false); this.tunnel.push(false); this.border.push(true); this.dangling.push(false);
+    this.anchor.push(false); this.tunnel.push(false); this.border.push(border); this.dangling.push(false);
     this.type.push(type); this.tile.push(null); this.key.push(''); this.adj.push([]);
-    const k = cx + ',' + cz;
+    const k = Math.floor(x) + ',' + Math.floor(z);
     const l = this.cells.get(k);
     if (l) l.push(id); else this.cells.set(k, [id]);
     return id;
@@ -368,7 +385,7 @@ function buildGraph(tiles: TileData[]): Graph {
     for (const pc of t.pieces) {
       let prev = -1;
       for (const v of pc.verts) {
-        const id = g.node(v.x, v.z, pc.type);
+        const id = g.node(v.x, v.z, pc.type, v.border);
         if (!v.border) {
           g.border[id] = false;
           g.tile[id] = t;
@@ -454,6 +471,13 @@ export async function traceChainHints(
   load: TileLoader,
 ): Promise<ChainHints> {
   const t0 = performance.now();
+  // (runs on the main thread while the game is driven: give a frame back every few ms)
+  let tSlice = performance.now();
+  const breathe = async () => {
+    if (performance.now() - tSlice < 6) return;
+    await new Promise((r) => setTimeout(r, 0));
+    tSlice = performance.now();
+  };
   const S = session(es);
   const Z = vc.z;
   const frame: GeoFrame = es.frame;
@@ -477,6 +501,7 @@ export async function traceChainHints(
   for (let round = 0; round < 64; round++) {
     const tl = [...used.values()].filter((t): t is TileData => !!t);
     tl.sort((a, b) => a.vc.ty - b.vc.ty || a.vc.tx - b.vc.tx);
+    await breathe();
     g = buildGraph(tl);
     // seeds: structure edges inside the context box
     const ecomp = new Int32Array(g.ea.length).fill(-1);
@@ -551,6 +576,7 @@ export async function traceChainHints(
         (async () => {
           const x = f.x, z = f.z;
           await es.ensureArea(x - 60, z - 60, x + 60, z + 60);
+          await breathe();
           const hf = new HeightField(es, x - 40, z - 40, x + 40, z + 40, ROAD_SIGMA_PX);
           let h = hf.at(x, z);
           if (g.tunnel[nd] && g.tile[nd]) for (const [px, pz] of g.tile[nd]!.approach(g.key[nd])) h = Math.min(h, hf.at(px, pz));
@@ -569,10 +595,11 @@ export async function traceChainHints(
     return used.get(tkey(t.x, t.y)) ?? null;
   };
   const isWater = (x: number, z: number) => ownerOf(x, z)?.isWater(x, z) ?? false;
-  const pinsAt: { x: number; z: number; h: number }[] = [];
+  const pinsAt: { x: number; z: number; h: number; edges: number[] }[] = [];
   for (const c of comps)
     for (const nd of c.nodes) {
       if (!fixIdx.has(nd)) continue;
+      await breathe();
       for (const e0 of g.adj[nd]) {
         // walk the span
         const seq: number[] = [nd];
@@ -595,7 +622,7 @@ export async function traceChainHints(
           pins = await spanPins(seq, es0, type, fixedOut[fixIdx.get(nd)!].h, fixedOut[fixIdx.get(end)!].h);
           S.pins.set(pk, pins);
         }
-        for (const p of pins) pinsAt.push(p);
+        for (const p of pins) pinsAt.push({ ...p, edges: es0 });
       }
     }
 
@@ -626,7 +653,27 @@ export async function traceChainHints(
       let ws = -Infinity;
       for (let i = 0; i < n; i++) if (wet[i]) ws = Math.max(ws, waterLevel(sx[i], sz[i]));
       if (!(ws > -Infinity)) return [];
-      const clr = clearanceOver(Lw);
+      // the width of the water crossed: per wet sample the shorter of the wet run along the bridge and
+      // the water's extent across it (a viaduct running along a river spans only the river's width)
+      let W = 0;
+      for (let i = 0; i < n; ) {
+        if (!wet[i]) { i++; continue; }
+        let j = i;
+        while (j + 1 < n && wet[j + 1]) j++;
+        const run = ss[j] - ss[i] + SAMPLE;
+        for (let k = i; k <= j; k += 3) {
+          const a = Math.max(0, k - 1), c = Math.min(n - 1, k + 1);
+          let tx = sx[c] - sx[a], tz = sz[c] - sz[a];
+          const tl = Math.hypot(tx, tz) || 1;
+          tx /= tl; tz /= tl;
+          let across = 0;
+          for (const sd of [-1, 1])
+            for (let d = 10; d <= 600 && across < run && isWater(sx[k] - tz * d * sd, sz[k] + tx * d * sd); d += 10) across += 10;
+          W = Math.max(W, Math.min(run, across + 10));
+        }
+        i = j + 1;
+      }
+      const clr = clearanceOver(W);
       const pts: [number, number][] = [];
       let any = false;
       for (let i = 0; i < n; i++) {
@@ -684,16 +731,15 @@ export async function traceChainHints(
   // insert the pins into the graph (split edges) so distances run through them
   for (const p of pinsAt) {
     let be = -1, bt = 0, bd = 1;
-    for (const c of comps)
-      for (const e of c.edges) {
-        const a = g.ea[e], b = g.eb[e];
-        const dx = g.x[b] - g.x[a], dz = g.z[b] - g.z[a], L2 = dx * dx + dz * dz;
-        if (L2 === 0) continue;
-        let t = ((p.x - g.x[a]) * dx + (p.z - g.z[a]) * dz) / L2;
-        t = t < 0 ? 0 : t > 1 ? 1 : t;
-        const d = Math.hypot(g.x[a] + dx * t - p.x, g.z[a] + dz * t - p.z);
-        if (d < bd) { bd = d; be = e; bt = t; }
-      }
+    for (const e of p.edges) {
+      const a = g.ea[e], b = g.eb[e];
+      const dx = g.x[b] - g.x[a], dz = g.z[b] - g.z[a], L2 = dx * dx + dz * dz;
+      if (L2 === 0) continue;
+      let t = ((p.x - g.x[a]) * dx + (p.z - g.z[a]) * dz) / L2;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const d = Math.hypot(g.x[a] + dx * t - p.x, g.z[a] + dz * t - p.z);
+      if (d < bd) { bd = d; be = e; bt = t; }
+    }
     if (be < 0) continue;
     const L = g.elen[be];
     let nd: number;
@@ -701,6 +747,7 @@ export async function traceChainHints(
     else if ((1 - bt) * L < 0.05) nd = g.eb[be];
     else {
       nd = g.split(be, bt);
+      p.edges.push(g.ea.length - 1); // (the span's edge list is shared by its pins)
       for (const c of comps) if (c.edges.includes(be)) { c.edges.push(g.ea.length - 1); c.nodes.push(nd); break; }
     }
     if (fixIdx.has(nd)) continue;
@@ -710,6 +757,7 @@ export async function traceChainHints(
 
   // ── where the structures leave the context box: distances to the fixed points ──
   for (const c of comps) {
+    await breathe();
     for (const e of c.edges) {
       const a = g.ea[e], b = g.eb[e];
       const ax = g.x[a], az = g.z[a], bx = g.x[b], bz = g.z[b];

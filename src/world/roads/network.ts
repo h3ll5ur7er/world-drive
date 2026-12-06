@@ -921,7 +921,7 @@ export class RoadNet {
       let k = 0;
       let minRaw = Infinity;
       const surfaceH = e.chain === 'tunnel' ? e.h.slice() : null; // smoothed-DEM profile (for surface routing)
-      const nearD = e.chain === 'bridge' && e.style.kind === 'path' ? new Float64Array(e.n) : null;
+      const nearD = e.chain === 'bridge' ? new Float64Array(e.n) : null;
       if (nearD) anchorDist.set(e, nearD);
       for (let i = 0; i < e.n; i++) {
         const s = e.s[i];
@@ -957,6 +957,7 @@ export class RoadNet {
       if (e.chain === 'tunnel' && surfaceH && this.deepTunnel(e, surfaceH)) continue;
     }
     this.shareDecks(chainEdges, anchorDist);
+    this.stackDecks(chainEdges, anchorDist);
     yield 'net:chains';
     // ramp the approaches down to the lowered portal anchors (graph distance, ≤ 10 %)
     if (portalDrop.size) {
@@ -1136,6 +1137,53 @@ export class RoadNet {
         }
       }
     return virt;
+  }
+
+  /**
+   * Double-deck bridges: a bridge edge lying on top of a lower-layer bridge edge (overlapping in plan,
+   * roughly parallel, higher OSM layer) is kept at least STACK_GAP above it, faded in over
+   * STACK_FADE of graph distance from its own anchors. The lower deck is never moved.
+   */
+  private stackDecks(chainEdges: Edge[], anchorDist: Map<Edge, Float64Array>): void {
+    const edges = this.edges, grid = this.grid;
+    const STACK_GAP = 5.5, STACK_FADE = 140;
+    const ups = chainEdges.filter((e) => e.chain === 'bridge' && e.style.kind !== 'path' && e.n >= 2).sort((a, b) => a.layer - b.layer || cmpEdge(a, b));
+    if (ups.length < 2 || ups[0].layer === ups[ups.length - 1].layer) return;
+    const seen = new Int32Array(this.nSeg);
+    let stamp = 0;
+    for (const e of ups) {
+      const nearD = anchorDist.get(e);
+      for (let i = 0; i < e.n; i++) {
+        const x = e.x[i], z = e.z[i];
+        let j0 = i, j1 = i;
+        while (j0 > 0 && e.s[i] - e.s[j0] < 2) j0--;
+        while (j1 < e.n - 1 && e.s[j1] - e.s[i] < 2) j1++;
+        let tx = e.x[j1] - e.x[j0], tz = e.z[j1] - e.z[j0];
+        const tl = Math.hypot(tx, tz) || 1;
+        tx /= tl; tz /= tl;
+        let need = -Infinity;
+        const r = e.style.hw + 12;
+        stamp++;
+        grid.forBox(x - r, z - r, x + r, z + r, (k) => {
+          if (seen[k] === stamp) return;
+          seen[k] = stamp;
+          const f = edges[this.sEdge[k]];
+          if (f.chain !== 'bridge' || f.hidden || f.layer >= e.layer || f.style.kind === 'path') return;
+          if (Math.abs(tx * this.sdx[k] + tz * this.sdz[k]) < 0.8) return;
+          const L = this.slen[k];
+          let tp = (x - this.sx0[k]) * this.sdx[k] + (z - this.sz0[k]) * this.sdz[k];
+          if (tp < 0 || tp > L) return;
+          const px = this.sx0[k] + this.sdx[k] * tp - x, pz = this.sz0[k] + this.sdz[k] * tp - z;
+          if (Math.sqrt(px * px + pz * pz) > Math.max(e.style.hw, f.style.hw)) return; // not on top of it
+          const q = k - f.seg0;
+          const hh = f.h[q] + ((f.h[q + 1] - f.h[q]) * tp) / (L || 1);
+          if (hh + STACK_GAP > need) need = hh + STACK_GAP;
+        });
+        if (need <= e.h[i]) continue;
+        const t = Math.min(1, (nearD ? nearD[i] : Infinity) / STACK_FADE);
+        e.h[i] += (need - e.h[i]) * t * t * (3 - 2 * t);
+      }
+    }
   }
 
   /**

@@ -108,6 +108,7 @@ export class RoadQueries {
     this.nSeg = net.nSeg;
     this.cell = p.cell;
     this.apron = p.cell * Math.SQRT2 + 0.1;
+    this.buildWetT();
     const b = net.bounds;
     const M = 45;
     const nS = net.nSeg;
@@ -482,6 +483,59 @@ export class RoadQueries {
     return this.deformAt(x, z, raw, 1);
   }
 
+  /**
+   * Water raster around the tunnels (4 m cells, scanline-filled from the tile's water polygons): a tube
+   * under water cuts no trench into the bed and gets no lid; the water surface stays closed.
+   */
+  private wetT: { x0: number; z0: number; nx: number; nz: number; m: Uint8Array } | null = null;
+  private isWetT(x: number, z: number): boolean {
+    const w = this.wetT!;
+    const i = Math.floor((x - w.x0) / 4), j = Math.floor((z - w.z0) / 4);
+    return i >= 0 && j >= 0 && i < w.nx && j < w.nz && w.m[j * w.nx + i] === 1;
+  }
+  private buildWetT(): void {
+    const net = this.net;
+    if (!net.water.length) return;
+    let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+    for (const e of net.edges) {
+      if (e.chain !== 'tunnel' || e.hidden) continue;
+      for (let i = 0; i < e.n; i++) {
+        x0 = Math.min(x0, e.x[i]); x1 = Math.max(x1, e.x[i]);
+        z0 = Math.min(z0, e.z[i]); z1 = Math.max(z1, e.z[i]);
+      }
+    }
+    if (!(x0 < x1 || z0 < z1)) return;
+    const b = net.bounds;
+    x0 = Math.max(x0 - 40, b.minX - 50); z0 = Math.max(z0 - 40, b.minZ - 50);
+    x1 = Math.min(x1 + 40, b.maxX + 50); z1 = Math.min(z1 + 40, b.maxZ + 50);
+    if (x1 <= x0 || z1 <= z0) return;
+    x0 = Math.floor(x0 / 4) * 4; z0 = Math.floor(z0 / 4) * 4;
+    const nx = Math.ceil((x1 - x0) / 4) + 1, nz = Math.ceil((z1 - z0) / 4) + 1;
+    const m = new Uint8Array(nx * nz);
+    const xs: number[] = [];
+    let any = false;
+    for (const rings of net.water) {
+      for (let j = 0; j < nz; j++) {
+        const zc = z0 + (j + 0.5) * 4;
+        xs.length = 0;
+        for (const r of rings) {
+          const n = r.length / 2;
+          for (let a = 0, bb = n - 1; a < n; bb = a++) {
+            const za = r[2 * a + 1], zb = r[2 * bb + 1];
+            if (za > zc !== zb > zc) xs.push(r[2 * a] + ((r[2 * bb] - r[2 * a]) * (zc - za)) / (zb - za));
+          }
+        }
+        if (xs.length < 2) continue;
+        xs.sort((p, q) => p - q);
+        for (let k = 0; k + 1 < xs.length; k += 2) {
+          const i0 = Math.max(0, Math.ceil((xs[k] - x0) / 4 - 0.5)), i1 = Math.min(nx - 1, Math.floor((xs[k + 1] - x0) / 4 - 0.5));
+          for (let i = i0; i <= i1; i++) { m[j * nx + i] = 1; any = true; }
+        }
+      }
+    }
+    if (any) this.wetT = { x0, z0, nx, nz, m };
+  }
+
   /** set by deformAt: the vertex is owned by a ribbon touching its triangle fan */
   private coreH = 0;
   private lastOwned = false;
@@ -494,6 +548,7 @@ export class RoadQueries {
   /** Analytic deform; `sk` scales the sag / bend slack (1 off the known terrain lattice, 0 on it). */
   private deformAt(x: number, z: number, raw: number, sk: number, noTunnel = false): number {
     this.lastOwned = false;
+    const wetT = this.wetT;
     const g = this.dg;
     const c = g.cellOf(x, z);
     if (c < 0) return raw;
@@ -517,7 +572,7 @@ export class RoadQueries {
       const hw = P[o + 6];
       const T0 = P[o + 7] - sk * P[o + 15], dTdt = L > 0 ? (P[o + 8] - sk * P[o + 16] - T0) / L : 0;
       const kind = P[o + 10];
-      if (noTunnel && kind === 1) continue;
+      if (kind === 1 && (noTunnel || (wetT !== null && this.isWetT(x, z)))) continue;
       // part of this segment whose ribbon may touch the fan: clip to the square ±(cell + hw)
       let fanMin = Infinity;
       const R = R0 + hw;

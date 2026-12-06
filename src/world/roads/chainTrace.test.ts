@@ -39,7 +39,7 @@ function makeElevation(demH: (x: number, z: number) => number): ElevationSource 
 interface Spec { cls: RoadClass; pts: number[]; brunnel?: 'bridge' | 'tunnel' }
 
 /** the world's features cut into tiles (tile + 1.56 % buffer, as the tile server does) */
-function world(all: Spec[], water: number[][] = []) {
+function world(all: Spec[], water: number[][] = [], jitter = 0) {
   const tiles = new Map<string, VectorChunk>();
   const get = (tx: number, ty: number): VectorChunk => {
     const k = tx + '/' + ty;
@@ -54,7 +54,9 @@ function world(all: Spec[], water: number[][] = []) {
         for (let k2 = 0; k2 <= 400; k2++) {
           if (k2 === 0 && i > 0) continue;
           const x = s.pts[i] + ((s.pts[i + 2] - s.pts[i]) * k2) / 400, z = s.pts[i + 1] + ((s.pts[i + 3] - s.pts[i + 1]) * k2) / 400;
-          if (x >= b.minX - buf && x <= b.maxX + buf && z >= b.minZ - buf && z <= b.maxZ + buf) pts.push(Math.fround(x), Math.fround(z));
+          // (jitter: every other tile's geometry slightly off, as independently quantized tiles are)
+          const jx = jitter * (((tx % 2) + 2) % 2), jz = jitter * 0.7 * (((ty % 2) + 2) % 2);
+          if (x >= b.minX - buf && x <= b.maxX + buf && z >= b.minZ - buf && z <= b.maxZ + buf) pts.push(Math.fround(x + jx), Math.fround(z + jz));
         }
       if (pts.length >= 4)
         roads.push({
@@ -226,6 +228,9 @@ describe('long bridges and tunnels across chunks', () => {
     // tunnel: under the river floor ≤ water − bed − tube; on land ≥ tube + cover below ground away from the portals
     expect(chainH(rc, xc, zt)).toBeLessThan(0 - 8 - 4.9 + 0.1);
     expect(chainH(rc, xc - 250, zt)).toBeLessThan(5 - 4.9 - 1.5 + 0.1);
+    // under water no trench is cut into the bed and no lid raised above the water
+    expect(rc.deform(xc + 2, zt + 1, -1)).toBeCloseTo(-1, 3);
+    expect(Number.isNaN(rc.lidHeight!(xc + 2, zt + 1))).toBe(true);
     // portals untouched
     expect(Math.abs(chainH(rc, xc - 499, zt) - 5)).toBeLessThan(1);
     // grade limited
@@ -272,5 +277,69 @@ describe('long bridges and tunnels across chunks', () => {
       expect(Math.abs(chainH(rc, xj - 0.5, cz) - chainH(rc, xj + 1.7, cz + 0.4))).toBeLessThan(0.1);
       rc.dispose();
     }
+  });
+
+  it('a footway bridge right beside a road bridge shares its deck', async () => {
+    const xc = (b0.minX + b0.maxX) / 2;
+    // valley along x, steep cross-slope along z (the footway's own ends lie higher)
+    const es = makeElevation((x, z) => 500 + 0.4 * (z - cz) - 30 * Math.exp(-(((x - xc) / 120) ** 2)));
+    const zf = cz + 5.5;
+    const w = world([
+      { cls: 'minor', pts: [xc - 500, cz, xc - 200, cz] },
+      { cls: 'minor', brunnel: 'bridge', pts: [xc - 200, cz, xc + 200, cz] },
+      { cls: 'minor', pts: [xc + 200, cz, xc + 500, cz] },
+      { cls: 'path', pts: [xc - 500, zf, xc - 200, zf] },
+      { cls: 'path', brunnel: 'bridge', pts: [xc - 200, zf, xc + 200, zf] },
+      { cls: 'path', pts: [xc + 200, zf, xc + 500, zf] },
+    ]);
+    const { rc } = await build(w, es, T0.x);
+    expect(Math.abs(chainH(rc, xc, zf) - chainH(rc, xc, cz))).toBeLessThan(0.05);
+    expect(Math.abs(chainH(rc, xc - 120, zf) - chainH(rc, xc - 120, cz))).toBeLessThan(0.05);
+    rc.dispose();
+  });
+
+  it('roads cut at a tile border with slightly different geometry in the two tiles are welded (no dangling ends)', async () => {
+    const es = makeElevation((x, z) => 500 + 0.02 * x + 3 * Math.sin(z / 50));
+    const xb = b0.minX;
+    const w = world(
+      [
+        { cls: 'primary', pts: [xb - 400, cz, xb - 100, cz + 10] },
+        { cls: 'primary', brunnel: 'bridge', pts: [xb - 100, cz + 10, xb + 100, cz + 20] },
+        { cls: 'primary', pts: [xb + 100, cz + 20, xb + 400, cz + 20] },
+        { cls: 'minor', pts: [xb - 300, cz - 200, xb + 300, cz - 150] },
+      ],
+      [],
+      0.35,
+    );
+    const A = await build(w, es, T0.x - 1), B = await build(w, es, T0.x);
+    for (const { rc } of [A, B]) {
+      const net = (rc as any).net as RoadNet;
+      const dangling = net.nodes.filter((nd) => !nd.clip && nd.ends.length === 1 && Math.abs(nd.x - xb) < 2);
+      expect(dangling.length).toBe(0);
+    }
+    const zAt = cz + 15;
+    expect(Math.abs(chainH(A.rc, xb, zAt) - chainH(B.rc, xb, zAt))).toBeLessThan(0.05);
+    A.rc.dispose();
+    B.rc.dispose();
+  });
+
+  it('a viaduct running along a narrow river gets the clearance of the river width, not of its length', async () => {
+    const xc = (b0.minX + b0.maxX) / 2;
+    // a 40 m wide river along x at 400 m, banks at 402 m; the viaduct follows the river 600 m
+    const es = makeElevation((x, z) => (Math.abs(z - cz) < 20 ? 400 : 402));
+    const river = [b0.minX - 50, cz - 20, b0.maxX + 50, cz - 20, b0.maxX + 50, cz + 20, b0.minX - 50, cz + 20];
+    const w = world(
+      [
+        { cls: 'primary', pts: [xc - 700, cz + 60, xc - 300, cz + 5] },
+        { cls: 'primary', brunnel: 'bridge', pts: [xc - 300, cz + 5, xc + 300, cz + 5] },
+        { cls: 'primary', pts: [xc + 300, cz + 5, xc + 700, cz + 60] },
+      ],
+      [river],
+    );
+    const { rc } = await build(w, es, T0.x);
+    const h = chainH(rc, xc, cz + 5);
+    expect(h).toBeGreaterThan(400 + 1.5);
+    expect(h).toBeLessThan(400 + 4);
+    rc.dispose();
   });
 });

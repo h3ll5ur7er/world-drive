@@ -33,7 +33,9 @@ export const SOURCES = {
     /** Esri World Imagery: global aerial/satellite. Free to display with attribution; not open data. */
     esri: {
       url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-      maxZoom: 18,
+      // zoom 19 exists in most cities; elsewhere the server answers with a "not yet available" placeholder,
+      // which the imagery loader recognises and replaces by the enlarged zoom-18 parent
+      maxZoom: 19,
       attribution: 'Imagery © Esri, Maxar, Earthstar Geographics',
     },
     /** EOX Sentinel-2 cloudless 2016 (CC BY 4.0), 10 m/px, global, fully open. */

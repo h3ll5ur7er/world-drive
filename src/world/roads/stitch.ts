@@ -22,6 +22,13 @@ export interface StitchedRoad extends RoadFeature {
 }
 
 const WELD = 0.05;
+/**
+ * Cut ends of the same road from two different tiles on their shared border line are welded up to
+ * this far apart: the tiles carry independently quantized / simplified geometry, so the two cut
+ * points of a road crossing the border can differ by a few decimetres (Sydney: every structure at
+ * a tile border came out as two dangling ends).
+ */
+const PAIR = 1.0;
 
 /** how far beyond the tile the neighbours' roads are taken into account (m) */
 export const ROAD_CONTEXT = 100;
@@ -53,6 +60,7 @@ export function stitchRoads(own: VectorChunk, neighbours: VectorChunk[], margin:
   // split lines: tile grid lines and the keep box
   const gx0 = ob.minX, gz0 = ob.minZ;
   const out: StitchedRoad[] = [];
+  const outTile: number[] = [];
   const ts: number[] = [];
   for (const t of tiles) {
     const thr = clipThr.get(t)!;
@@ -63,7 +71,10 @@ export function stitchRoads(own: VectorChunk, neighbours: VectorChunk[], margin:
       let cur: number[] | null = null;
       let curCut0 = false;
       const flush = (cut1: boolean) => {
-        if (cur && cur.length >= 4) out.push({ ...f, points: Float32Array.from(cur), cut0: curCut0, cut1 });
+        if (cur && cur.length >= 4) {
+          out.push({ ...f, points: Float32Array.from(cur), cut0: curCut0, cut1 });
+          outTile.push(order.indexOf(t));
+        }
         cur = null;
       };
       // a piece boundary inside the feature is a cut unless the road continues in a known tile
@@ -125,12 +136,55 @@ export function stitchRoads(own: VectorChunk, neighbours: VectorChunk[], margin:
   };
   // canonical points: register in a deterministic order (sorted), so both chunks pick the same one
   const ends: { r: StitchedRoad; i: number }[] = [];
-  for (const r of out) {
+  const pend: { r: StitchedRoad; i: number; t: number; q: number }[] = [];
+  out.forEach((r, ri) => {
     const n = r.points.length;
     for (const i of [0, n - 2]) {
       const x = r.points[i], z = r.points[i + 1];
-      if (onGrid(x, gx0, size) || onGrid(z, gz0, size)) ends.push({ r, i });
+      if (onGrid(x, gx0, size) || onGrid(z, gz0, size)) {
+        ends.push({ r, i });
+        // (a cut end that is not a cut of the data: the road continues in the neighbour tile)
+        if (!(i === 0 ? r.cut0 : r.cut1)) pend.push({ r, i, t: outTile[ri], q: pend.length });
+      }
     }
+  });
+  // pairs of the same road from two tiles: nearest first (ties by position), each end once; the end
+  // of the tile first in `order` gives the point (the same choice in every chunk that sees both)
+  const same = (a: StitchedRoad, b: StitchedRoad) =>
+    a.cls === b.cls && a.brunnel === b.brunnel && a.layer === b.layer && a.subclass === b.subclass;
+  const cand: [number, number, number][] = [];
+  const pc = new Map<string, number[]>();
+  for (const e of pend) {
+    const k = Math.floor(e.r.points[e.i] / PAIR) + ',' + Math.floor(e.r.points[e.i + 1] / PAIR);
+    const l = pc.get(k);
+    if (l) l.push(e.q); else pc.set(k, [e.q]);
+  }
+  for (const a of pend) {
+    const ax = a.r.points[a.i], az = a.r.points[a.i + 1];
+    const cx = Math.floor(ax / PAIR), cz = Math.floor(az / PAIR);
+    for (let di = -1; di <= 1; di++)
+      for (let dj = -1; dj <= 1; dj++)
+        for (const qb of pc.get(cx + di + ',' + (cz + dj)) ?? []) {
+          const b = pend[qb];
+          if (b.q <= a.q || b.t === a.t || !same(a.r, b.r)) continue;
+          const d = Math.hypot(b.r.points[b.i] - ax, b.r.points[b.i + 1] - az);
+          if (d > 0 && d <= PAIR) cand.push([d, a.q, b.q]);
+        }
+  }
+  const key = (e: { r: StitchedRoad; i: number }) => [e.r.points[e.i], e.r.points[e.i + 1]];
+  cand.sort((p, q) => {
+    if (p[0] !== q[0]) return p[0] - q[0];
+    const [p1, p2] = [key(pend[p[1]]), key(pend[p[2]])], [q1, q2] = [key(pend[q[1]]), key(pend[q[2]])];
+    return Math.min(p1[0], p2[0]) - Math.min(q1[0], q2[0]) || Math.min(p1[1], p2[1]) - Math.min(q1[1], q2[1]);
+  });
+  const used = new Uint8Array(pend.length);
+  for (const [, qa, qb] of cand) {
+    if (used[qa] || used[qb]) continue;
+    used[qa] = used[qb] = 1;
+    const a = pend[qa], b = pend[qb];
+    const [src, dst] = a.t < b.t ? [a, b] : [b, a];
+    dst.r.points[dst.i] = src.r.points[src.i];
+    dst.r.points[dst.i + 1] = src.r.points[src.i + 1];
   }
   ends.sort((a, b) => a.r.points[a.i] - b.r.points[b.i] || a.r.points[a.i + 1] - b.r.points[b.i + 1]);
   for (const { r, i } of ends) {
