@@ -577,8 +577,16 @@ export class World implements GroundSampler {
             const h = this.elevation.sampleRaw(x, z);
             return h === h ? h : 0;
           }
-          return c.terrain.heightAt(x, z);
+          // over a covered tunnel the ground is the lid, not the floor of the cut underneath
+          const lid = c.roads.lidHeight ? c.roads.lidHeight(x, z) : NaN;
+          return lid === lid ? lid : c.terrain.heightAt(x, z);
         },
+      };
+      // a road surface well above the terrain: a bridge deck
+      const deckAt = (x: number, z: number): number => {
+        if (!roads.sample(x, z, hit) || !hit.onRoad) return NaN;
+        const d = hit.height;
+        return d - terrain.heightAt(x, z) > 2.5 ? d : NaN;
       };
       const isBlocked = (x: number, z: number, r: number): boolean => {
         if (water.isWater(x, z)) return true;
@@ -591,7 +599,7 @@ export class World implements GroundSampler {
           roads.sample(x, z - r, hit)
         );
       };
-      const scenery = await buildScenery(vc, ground, { quality, isBlocked });
+      const scenery = await buildScenery(vc, ground, { quality, isBlocked, deckAt });
       if (this.disposed || !this.chunks.has(key)) {
         scenery.dispose();
         return;

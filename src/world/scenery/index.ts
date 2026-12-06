@@ -46,6 +46,8 @@ export interface SceneryOptions {
   quality: Quality;
   /** true if a disc of radius r at (x,z) touches a road or water — do not place trees there */
   isBlocked(x: number, z: number, r: number): boolean;
+  /** height of a raised road deck (bridge, flyover) over (x,z), NaN where there is none: buildings stay below it */
+  deckAt?(x: number, z: number): number;
   /** optional distance (m) to the nearest road edge/centreline */
   distanceToRoad?(x: number, z: number): number;
 }
@@ -58,7 +60,7 @@ export async function buildScenery(vc: VectorChunk, ground: GroundSampler, opts:
   const cx = (vc.bounds.minX + vc.bounds.maxX) / 2;
   const cz = (vc.bounds.minZ + vc.bounds.maxZ) / 2;
 
-  const bld = await buildBuildings(vc.buildings, ground, cx, cz, opts.quality, slicer);
+  const bld = await buildBuildings(vc.buildings, ground, cx, cz, opts.quality, slicer, opts.deckAt);
   for (const m of bld.meshes) group.add(m);
   group.add(bld.casters.group);
   if (slicer.due()) await slicer.yield('building-meshes');

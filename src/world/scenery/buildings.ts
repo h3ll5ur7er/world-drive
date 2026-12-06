@@ -132,6 +132,11 @@ const evalH = (planes: Plane[], x: number, z: number): number => {
   return h;
 };
 
+/** a road deck is this thick (m): a building under it ends this far below the road surface */
+const DECK_DEPTH = 1.6;
+/** clear height (m) above a road deck: raised building parts starting lower than this are left out */
+const DECK_HEADROOM = 4.5;
+
 export class BuildingBuilder {
   // walls
   wp = new FloatBuf(1 << 16);
@@ -156,6 +161,8 @@ export class BuildingBuilder {
     readonly cx: number,
     readonly cz: number,
     readonly quality: Quality,
+    /** height of a raised road deck (bridge, flyover) over (x,z), NaN where there is none */
+    readonly deckAt?: (x: number, z: number) => number,
   ) {}
 
   private wallQuad(
@@ -274,12 +281,19 @@ export class BuildingBuilder {
 
     // ── ground under the footprint ──
     let gMin = Infinity, gMax = -Infinity, gSum = 0, gCnt = 0;
+    // lowest road deck crossing the footprint (a building must not stand through a bridge)
+    let deck = Infinity;
+    const deckAt = this.deckAt;
     const sample = (x: number, z: number) => {
       const h = this.ground.heightAt(x, z);
       if (h < gMin) gMin = h;
       if (h > gMax) gMax = h;
       gSum += h;
       gCnt++;
+      if (deckAt) {
+        const d = deckAt(x, z);
+        if (d < deck) deck = d;
+      }
     };
     sample(mx, mz);
     for (let i = 0; i < outer.length; i += 2) {
@@ -309,6 +323,18 @@ export class BuildingBuilder {
     const groundRef = gMean;
     let top = groundRef + H;
     if (minH < 0.5 && top < gMax + 2.3) top = gMax + 2.3; // never bury the uphill side
+    if (deck < Infinity) {
+      // a road deck crosses the footprint: the building stays below it (its real counterpart is the bridge
+      // itself, a station roof, or stands under the viaduct), or is left out if nothing sensible remains
+      const clear = deck - DECK_DEPTH;
+      if (minH >= 0.5) {
+        if (groundRef + minH < deck + DECK_HEADROOM && top > clear) return;
+      } else if (top > clear) {
+        if (clear < gMax + 2.3) return;
+        top = clear;
+        H = top - groundRef;
+      }
+    }
     const base = minH >= 0.5 ? groundRef + minH : gMin - 1;
     const vRef = groundRef + minH;
 
@@ -506,9 +532,10 @@ export async function buildBuildings(
   cz: number,
   quality: Quality,
   slicer: Slicer,
+  deckAt?: (x: number, z: number) => number,
 ): Promise<{ meshes: THREE.Mesh[]; casters: BuildingCasters; prisms: PrismCollider[]; stats: BuildingStats }> {
   const t0 = performance.now();
-  const bb = new BuildingBuilder(ground, cx, cz, quality);
+  const bb = new BuildingBuilder(ground, cx, cz, quality, deckAt);
   // per building: wall index range, roof index range, centre x/z (local), radius
   const ranges: number[] = [];
   for (let i = 0; i < features.length; i++) {

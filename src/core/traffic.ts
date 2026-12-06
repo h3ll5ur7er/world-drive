@@ -40,6 +40,12 @@ const LEFT_HAND_BOXES: readonly (readonly [number, number, number, number])[] = 
   // Australia, New Zealand
   [112.9, -43.7, 153.7, -10.0],
   [166.0, -47.5, 178.7, -34.0],
+  // Pacific islands
+  [176.8, -19.4, 180.0, -12.4], // Fiji
+  [-180.0, -21.6, -171.3, -13.3], // Fiji (east of the date line), Tonga, Samoa
+  [155.4, -12.0, 170.3, -5.0], // Solomon Islands, Nauru
+  [169.5, 0.0, 180.0, 3.5], // Kiribati (Gilbert Islands)
+  [176.0, -10.9, 179.95, -5.5], // Tuvalu
   // Southern and eastern Africa
   [11.7, -34.9, 36.0, -17.9],
   [24.1, -18.0, 41.0, -13.5],

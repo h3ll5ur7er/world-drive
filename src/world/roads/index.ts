@@ -51,6 +51,8 @@ export interface RoadChunk {
    * the terrain would have without the tunnel cut); drawn by the terrain module. Optional until implemented.
    */
   readonly tunnelLids?: THREE.BufferGeometry | null;
+  /** Height of the ground put back over a covered tunnel at (x,z); NaN where there is none. */
+  lidHeight?(x: number, z: number): number;
   /**
    * Solid obstacles along the roads for the physics world: bridge parapets / railings, tunnel walls, portal
    * faces — as thin extruded prisms (outline ring + bottom/top height). Optional until implemented.
@@ -124,6 +126,10 @@ class RoadChunkImpl implements RoadChunk {
   get tunnelLids(): THREE.BufferGeometry | null {
     this.queries.ensureLattice();
     return this.queries.lid;
+  }
+
+  lidHeight(x: number, z: number): number {
+    return this.queries.lidHeight(x, z);
   }
 
   sample(x: number, z: number, out: GroundHit, yHint?: number): boolean {
