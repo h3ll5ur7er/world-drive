@@ -39,13 +39,19 @@ export interface TraitSpec {
   flightSens: number;
 }
 
+/**
+ * Tuned for a keyboard (throttle, brake and steering are all-or-nothing) and for bumpy real-world roads: full
+ * throttle in the starter car (about 0.45 g), a firm stop (up to 1 g for a second or two) and brisk cornering are
+ * part of every ride. They cost the sensitive passengers a little; only a ride that is rough throughout ends badly.
+ * The g-force the passenger feels is smoothed (FELT_G_TAU), so a kerb or a pothole does not count as rough driving.
+ */
 export const TRAITS: Readonly<Record<FareTrait, TraitSpec>> = {
-  hurry: { label: 'In a hurry', startMood: 0.65, generosity: 0.15, gThreshold: 0.5, gSens: 0.1, speeding: 0.004, infringement: 0.06, impact: 0.04, horn: 0, late: 0.012, smooth: 0, brisk: 0.006, patience: 1.0, onFoot: 0.02, payMul: 1, flightSens: 0.8 },
-  nervous: { label: 'Easily scared', startMood: 0.7, generosity: 0.1, gThreshold: 0.25, gSens: 0.5, speeding: 0.03, infringement: 0.1, impact: 0.09, horn: 0.03, late: 0.002, smooth: 0.003, brisk: 0, patience: 1.6, onFoot: 0.006, payMul: 1, flightSens: 2.5 },
-  strict: { label: 'Stickler for rules', startMood: 0.7, generosity: 0.08, gThreshold: 0.45, gSens: 0.15, speeding: 0.01, infringement: 0.25, impact: 0.05, horn: 0.004, late: 0.003, smooth: 0.001, brisk: 0, patience: 1.5, onFoot: 0.008, payMul: 1, flightSens: 1 },
-  relaxed: { label: 'Relaxed', startMood: 0.8, generosity: 0.12, gThreshold: 0.55, gSens: 0.08, speeding: 0.002, infringement: 0.03, impact: 0.025, horn: 0.001, late: 0.0015, smooth: 0.002, brisk: 0, patience: 1.8, onFoot: 0.003, payMul: 1, flightSens: 0.5 },
-  tourist: { label: 'Tourist', startMood: 0.75, generosity: 0.25, gThreshold: 0.35, gSens: 0.3, speeding: 0.006, infringement: 0.05, impact: 0.04, horn: 0.003, late: 0.001, smooth: 0.004, brisk: 0, patience: 2.2, onFoot: 0.004, payMul: 1, flightSens: 1.2 },
-  vip: { label: 'VIP', startMood: 0.7, generosity: 0.3, gThreshold: 0.3, gSens: 0.4, speeding: 0.015, infringement: 0.12, impact: 0.08, horn: 0.01, late: 0.006, smooth: 0.002, brisk: 0, patience: 1.25, onFoot: 0.015, payMul: 2, flightSens: 1.5 },
+  hurry: { label: 'In a hurry', startMood: 0.7, generosity: 0.15, gThreshold: 0.8, gSens: 0.008, speeding: 0, infringement: 0.02, impact: 0.02, horn: 0, late: 0.006, smooth: 0.002, brisk: 0.006, patience: 1.3, onFoot: 0.02, payMul: 1, flightSens: 0.8 },
+  nervous: { label: 'Easily scared', startMood: 0.72, generosity: 0.1, gThreshold: 0.55, gSens: 0.04, speeding: 0.008, infringement: 0.05, impact: 0.045, horn: 0.03, late: 0.002, smooth: 0.005, brisk: 0, patience: 1.8, onFoot: 0.006, payMul: 1, flightSens: 2.5 },
+  strict: { label: 'Stickler for rules', startMood: 0.72, generosity: 0.08, gThreshold: 0.7, gSens: 0.015, speeding: 0.006, infringement: 0.12, impact: 0.03, horn: 0.004, late: 0.003, smooth: 0.003, brisk: 0, patience: 1.7, onFoot: 0.008, payMul: 1, flightSens: 1 },
+  relaxed: { label: 'Relaxed', startMood: 0.8, generosity: 0.12, gThreshold: 0.85, gSens: 0.006, speeding: 0.001, infringement: 0.012, impact: 0.012, horn: 0.001, late: 0.0015, smooth: 0.004, brisk: 0, patience: 2.0, onFoot: 0.003, payMul: 1, flightSens: 0.5 },
+  tourist: { label: 'Tourist', startMood: 0.76, generosity: 0.25, gThreshold: 0.65, gSens: 0.02, speeding: 0.003, infringement: 0.025, impact: 0.025, horn: 0.003, late: 0.001, smooth: 0.005, brisk: 0, patience: 2.4, onFoot: 0.004, payMul: 1, flightSens: 1.2 },
+  vip: { label: 'VIP', startMood: 0.72, generosity: 0.3, gThreshold: 0.6, gSens: 0.03, speeding: 0.005, infringement: 0.06, impact: 0.04, horn: 0.01, late: 0.003, smooth: 0.004, brisk: 0, patience: 1.5, onFoot: 0.015, payMul: 2, flightSens: 1.5 },
 };
 
 /** Ordinary (non-VIP) trait mix. */
@@ -141,6 +147,14 @@ const EVENT_COOLDOWN = 25;
 /** How long a line stays up. */
 const SAY_SHOW = 4;
 const ON_FOOT_GRACE = 15;
+/** time constant (s) of the g-force as the passenger feels it: bumps and one-frame spikes do not register */
+const FELT_G_TAU = 0.6;
+/** a bump below this delta-v (m/s) is a kerb or a pothole, not a crash */
+const IMPACT_MIN = 2.5;
+/** the most one crash can cost */
+const IMPACT_MAX_LOSS = 0.3;
+/** "smooth" driving: felt g below this */
+const SMOOTH_G = 0.3;
 
 export class Mood {
   private sayAge = 1e9;
@@ -154,6 +168,8 @@ export class Mood {
   private stoppedTime = 0;
   private smoothTime = 0;
   private impactCool = 0;
+  /** smoothed g-force */
+  private feltG = 0;
   /** total infringements noticed (for the receipt comment) */
   infringements = 0;
   impacts = 0;
@@ -195,8 +211,10 @@ export class Mood {
       }
     } else {
       this.onFootTime = 0;
-      // g-forces
-      const g = Math.sqrt(i.accelLong * i.accelLong + i.accelLat * i.accelLat);
+      // g-forces (as felt: smoothed)
+      const raw = Math.sqrt(i.accelLong * i.accelLong + i.accelLat * i.accelLat);
+      this.feltG += ((raw < 2.5 ? raw : 2.5) - this.feltG) * (1 - Math.exp(-dt / FELT_G_TAU));
+      const g = this.feltG;
       const excess = g - s.gThreshold;
       if (excess > 0) {
         m -= (excess * s.gSens * dt) / c;
@@ -213,13 +231,13 @@ export class Mood {
       }
       // smooth / brisk driving rewards
       const legal = !i.speeding;
-      if (i.speed > 3 && g < 0.15 && legal) {
+      if (i.speed > 3 && g < SMOOTH_G && legal) {
         m += s.smooth * dt * c;
         this.smoothTime += dt;
         if (this.smoothTime > 45 && s.smooth >= 0.003 && m > 0.7) {
           if (this.p.info.trait === 'tourist' ? this.say('chat') : this.say('smooth')) this.smoothTime = 0;
         }
-      } else if (g > 0.3) this.smoothTime = 0;
+      } else if (g > 0.5) this.smoothTime = 0;
       if (s.brisk > 0 && legal && i.speedLimit > 0 && i.speed > 0.75 * i.speedLimit) m += s.brisk * dt;
       // a hurried passenger hates standing still
       if (i.speed < 1 && i.elapsed > 5) {
@@ -232,8 +250,8 @@ export class Mood {
     }
     // collisions (count one event per bump; the impact can span a few frames)
     this.impactCool -= dt;
-    if (i.impact > 1.5 && this.impactCool <= 0) {
-      m -= Math.min(0.5, (i.impact * s.impact) / c);
+    if (i.impact > IMPACT_MIN && this.impactCool <= 0) {
+      m -= Math.min(IMPACT_MAX_LOSS, ((i.impact - IMPACT_MIN * 0.5) * s.impact) / c);
       this.impacts++;
       this.impactCool = 0.6;
       this.say('impact', true);

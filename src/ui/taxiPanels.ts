@@ -28,8 +28,48 @@ export function examIntroBody(onStart: () => void, onSkip: () => void): HTMLElem
   );
 }
 
-export function examResultBody(r: ExamResult, onClose: () => void): HTMLElement {
-  const go = h('button', { class: 'wd-btn wd-btn-primary wd-btn-wide', type: 'button' }, svg(ICONS.play), h('span', { text: 'Start working' }));
+/** Flight-school intro: one free lesson with an instructor; "Start the lesson (free)" / "Not now". */
+export function lessonIntroBody(onStart: () => void, onSkip: () => void): HTMLElement {
+  const start = h('button', { class: 'wd-btn wd-btn-primary wd-btn-wide wd-ex-go', type: 'button' }, svg(ICONS.play), h('span', { text: 'Start the lesson (free)' }));
+  start.addEventListener('click', onStart);
+  const skip = h('button', { class: 'wd-btn wd-btn-ghost wd-btn-wide', type: 'button', text: 'Not now' });
+  skip.addEventListener('click', onSkip);
+  const li = (t: string, s: string) => h('li', null, h('b', { text: t }), h('span', { text: s }));
+  return h(
+    'div',
+    { class: 'wd-view wd-exi' },
+    h(
+      'div',
+      { class: 'wd-exi-hero' },
+      h('span', { class: 'wd-lplate wd-lplate-lg wd-lplate-fly', 'aria-hidden': 'true', html: PLANE_ICON }),
+      h('p', { text: 'An instructor takes you through one free lesson in the school’s trainer — about 5 minutes.' }),
+    ),
+    h(
+      'ul',
+      { class: 'wd-exi-list' },
+      li('Take-off', ' — line up, full power, rotate and climb away.'),
+      li('Climbing and turning', ' — hold a heading and an altitude, fly coordinated turns.'),
+      li('The autopilot', ' — let it hold the aircraft while you plan ahead.'),
+      li('Approach and landing', ' — line up with the runway, slow down and touch down.'),
+    ),
+    h('p', { class: 'wd-exi-note', text: 'You cannot damage anything: a crash just restarts that part of the lesson.' }),
+    h('div', { class: 'wd-exi-actions' }, start, skip),
+  );
+}
+
+/** Result sheet of the flight lesson: score, verdict and items (no taxi rating); retry is optional. */
+export function lessonResultBody(r: ExamResult, onClose: () => void, onRetry?: () => void): HTMLElement {
+  const el = examResultBody(r, onClose, { label: 'Back to the apron', rating: false });
+  if (onRetry) {
+    const again = h('button', { class: 'wd-btn wd-btn-ghost wd-btn-wide', type: 'button' }, svg(ICONS.reset), h('span', { text: 'Fly the lesson again' }));
+    again.addEventListener('click', onRetry);
+    el.append(again);
+  }
+  return el;
+}
+
+export function examResultBody(r: ExamResult, onClose: () => void, opt: { label?: string; rating?: boolean } = {}): HTMLElement {
+  const go = h('button', { class: 'wd-btn wd-btn-primary wd-btn-wide', type: 'button' }, svg(ICONS.play), h('span', { text: opt.label ?? 'Start working' }));
   go.addEventListener('click', onClose);
   const rows = h('div', { class: 'wd-exr-items', role: 'table', 'aria-label': 'Test items' });
   for (const it of r.items) {
@@ -64,7 +104,7 @@ export function examResultBody(r: ExamResult, onClose: () => void): HTMLElement 
       h('span', { class: 'wd-exr-verdict' }, h('span', { class: 'wd-exr-badge', text: r.passed ? 'PASSED' : 'NOT PASSED' }), h('span', { class: 'wd-exr-vtext', text: r.verdict })),
     ),
     rows,
-    h('div', { class: 'wd-exr-rating' }, h('span', { text: 'Starting taxi rating' }), stars, h('b', { text: r.rating.toFixed(1) })),
+    opt.rating === false ? null : h('div', { class: 'wd-exr-rating' }, h('span', { text: 'Starting taxi rating' }), stars, h('b', { text: r.rating.toFixed(1) })),
     go,
   );
 }
@@ -115,6 +155,10 @@ export function careerBody(p: CareerProfile | null, cur: string, onTravel: (v: V
 /** Small walking glyph for the on-foot indicator. */
 export const WALK_ICON =
   '<svg viewBox="0 0 24 24" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="13" cy="4" r="2" fill="currentColor"/><path d="M10 21l2-6 3 3v4M8 12l2-4 4 1 2 4 3 1M12 15l-1-6"/></svg>';
+
+/** Small aeroplane glyph (flight-school sheets). */
+export const PLANE_ICON =
+  '<svg viewBox="0 0 24 24" width="70%" height="70%" fill="currentColor"><path d="M21 15.5v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0v5l-8 5v2l8-2.5v5l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z"/></svg>';
 
 /** Yellow taxi roof sign used for the branding. */
 export function taxiSign(cls = ''): HTMLElement {

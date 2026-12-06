@@ -279,7 +279,8 @@ export class Aircraft {
     if (m.autopilot && (Math.abs(s.pitch) > 0.5 || Math.abs(s.roll) > 0.5)) m.setAutopilot(null);
     c.pitch = s.pitch;
     c.roll = s.roll;
-    c.yaw = s.yaw;
+    // on the ground the roll input also steers the nose wheel (touch has no rudder; handy with A / D as well)
+    c.yaw = this.telemetry.onGround && Math.abs(s.yaw) < 0.05 ? s.roll : s.yaw;
     c.brake = s.brake;
     if (!(m.autopilot && m.autopilot.speed !== undefined)) {
       if (!Number.isNaN(s.throttleSet)) c.throttle = s.throttleSet;

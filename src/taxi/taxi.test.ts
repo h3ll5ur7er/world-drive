@@ -412,9 +412,38 @@ describe('personalities', () => {
   const all: FareTrait[] = ['hurry', 'nervous', 'strict', 'relaxed', 'tourist', 'vip'];
 
   it('hard braking upsets the nervous passenger more than the relaxed one', () => {
-    const brake = (i: ReturnType<typeof newMoodInput>) => (i.accelLong = -0.9);
-    expect(drop('nervous', brake)).toBeGreaterThan(drop('relaxed', brake) * 3);
-    expect(drop('nervous', brake)).toBeGreaterThan(0.1);
+    const brake = (i: ReturnType<typeof newMoodInput>) => (i.accelLong = -0.95);
+    expect(drop('nervous', brake, 5)).toBeGreaterThan(drop('relaxed', brake, 5) * 3);
+    expect(drop('nervous', brake, 5)).toBeGreaterThan(0.03);
+    // a single firm stop is forgiven, even by the nervous passenger
+    expect(drop('nervous', brake, 1.5)).toBeLessThan(0.03);
+  });
+
+  it('a bump or a one-frame spike is not rough driving', () => {
+    const spike = (i: ReturnType<typeof newMoodInput>, t: number) => {
+      i.accelLong = t > 1 && t < 1.15 ? 3 : 0;
+      i.impact = t > 1 && t < 1.15 ? 2 : 0;
+    };
+    for (const t of all) expect(drop(t, spike, 3)).toBeLessThan(0.01);
+  });
+
+  it('a keyboard ride (all-or-nothing throttle, brake and steering) is survivable for everyone', () => {
+    // two minutes: full-throttle starts (0.45 g, 3 s), cruising, full stops (0.95 g, 1.6 s), corners (0.6 g, 2 s)
+    const keyboard = (i: ReturnType<typeof newMoodInput>, t: number) => {
+      const c = t % 12;
+      i.accelLong = c < 3 ? 0.45 : c > 10.4 ? -0.95 : 0.05;
+      i.accelLat = c > 6 && c < 8 ? 0.6 : 0;
+      i.speed = c < 3 ? c * 4 : c > 10.4 ? 1 : 12;
+      i.elapsed = t;
+      i.expected = 120;
+    };
+    for (const t of all) {
+      const lost = drop(t, keyboard, 120);
+      // nobody ends below three stars (0.45) from a starting mood of 0.7, the easy-going ones are happier than before
+      expect(lost).toBeLessThan(0.2);
+    }
+    expect(drop('relaxed', keyboard, 120)).toBeLessThan(-0.1);
+    expect(drop('nervous', keyboard, 120)).toBeGreaterThan(drop('relaxed', keyboard, 120));
   });
 
   it('an infringement hits the strict passenger hardest', () => {
@@ -432,7 +461,7 @@ describe('personalities', () => {
   it('speeding, horn and collisions upset the nervous passenger; smooth driving pleases', () => {
     expect(drop('nervous', (i) => (i.speeding = true), 5)).toBeGreaterThan(drop('relaxed', (i) => (i.speeding = true), 5));
     expect(drop('nervous', (i) => (i.horn = true), 3)).toBeGreaterThan(0.05);
-    for (const t of all) expect(drop(t, (i, s) => (i.impact = s < 0.05 ? 5 : 0))).toBeGreaterThan(0.1);
+    for (const t of all) expect(drop(t, (i, s) => (i.impact = s < 0.05 ? 8 : 0))).toBeGreaterThan(0.05);
     expect(drop('tourist', () => {}, 30)).toBeLessThan(-0.05);
   });
 

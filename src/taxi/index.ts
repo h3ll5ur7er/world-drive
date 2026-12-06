@@ -104,6 +104,8 @@ const FARE_DROP_DIST = 600;
 const FARE_DROP_BEHIND = 250;
 /** arrival radius around the stopping point */
 const ARRIVE_RADIUS = 25;
+/** a passenger whose mood has been at rock bottom this long (s) wants out */
+const LOW_MOOD_GIVE_UP = 20;
 const ARRIVE_RADIUS_RAW = 45;
 /** finalise far destinations within this distance */
 const FINALISE_DIST = 300;
@@ -269,6 +271,34 @@ export class TaxiGame {
   private mods(): TaxiModifiers {
     const m = this.ctx.modifiers?.() ?? NO_MODIFIERS;
     return m;
+  }
+
+  /** Dev cheat: passengers stay delighted whatever the driver does, and never walk off. */
+  alwaysHappy = false;
+
+  /** Dev cheat: set parts of the career directly (rating 0..5, number of rated rides, licence). */
+  devSetCareer(patch: { rating?: number; ratedTrips?: number; licensed?: boolean }): void {
+    const p = this.data;
+    if (patch.rating !== undefined && Number.isFinite(patch.rating)) p.rating = Math.min(5, Math.max(0, patch.rating));
+    if (patch.ratedTrips !== undefined && Number.isFinite(patch.ratedTrips)) {
+      p.ratedTrips = Math.max(0, Math.round(patch.ratedTrips));
+      if (p.trips < p.ratedTrips) p.trips = p.ratedTrips;
+    }
+    if (patch.licensed !== undefined) {
+      p.licensed = patch.licensed;
+      if (p.licensed && p.examScore < 0 && p.rating <= 0) p.rating = examRating(null);
+    }
+    this.refreshCareerHud();
+    this.saveNow();
+    if (p.licensed && this.hud.phase === 'off' && !this.ctx.examActive?.()) this.toCruising();
+  }
+
+  /** Dev cheat: the ride ends here and now as if the destination had been reached. False if nobody is on board. */
+  devFinishRide(): boolean {
+    if (this.hud.phase !== 'ride' || !this.passenger || !this.mood) return false;
+    if (this.trip && !this.lastLeg) return false;
+    this.finishRide(true);
+    return true;
   }
 
   /** The exam was taken (or skipped: pass null): grants the licence and sets the initial rating. */
@@ -882,11 +912,17 @@ export class TaxiGame {
     mi.away = this.awayTime > 20;
     mood.comfort = this.mods().comfort;
     mood.step(mi, dt);
+    if (this.alwaysHappy) {
+      p.info.mood = 1;
+      this.lowMoodTime = 0;
+      this.awayTime = 0;
+      this.giveUp = false;
+    }
 
-    if (!this.giveUp) {
+    if (!this.giveUp && !this.alwaysHappy) {
       this.lowMoodTime = p.info.mood <= 0.02 ? this.lowMoodTime + dt : 0;
       const tooLong = hud.tripTime > this.expected * p.spec.patience * 2.5 + 120;
-      if (tooLong || this.awayTime > 120 || this.lowMoodTime > 8) {
+      if (tooLong || this.awayTime > 120 || this.lowMoodTime > LOW_MOOD_GIVE_UP) {
         this.giveUp = true;
         p.info.mood = Math.min(p.info.mood, 0.1);
         p.info.say = 'That’s it — let me out here!';

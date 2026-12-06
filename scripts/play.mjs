@@ -7,6 +7,11 @@
  * Steps:  wait:<ms> | shot:<file.png> | key:<Code> | down:<Code> | up:<Code> | hold:<Code>:<ms>
  *         | eval:<js expression> (result printed) | evalfile:<path to a .js file holding one expression>
  *         | ready (wait for window.__ready)
+ *         | tap:<x>,<y> (real touch tap; needs --touch) | touch:<x>,<y>,<ms> (press and hold)
+ *         | resize:<w>x<h> (change the viewport, e.g. rotate the phone)
+ *
+ * Phone emulation:  --touch  → hasTouch + isMobile context (the game shows its touch controls after the
+ *                   first tap); --dpr=<n> device scale factor (default 1).
  */
 import { createRequire } from 'node:module';
 import { mkdirSync, readFileSync } from 'node:fs';
@@ -32,7 +37,21 @@ const browser = await chromium.launch({
   args: ['--use-angle=swiftshader', '--use-gl=angle', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--autoplay-policy=no-user-gesture-required'],
   proxy: proxy ? { server: proxy, bypass: '127.0.0.1,localhost' } : undefined,
 });
-const page = await browser.newPage({ viewport: { width: Number(flags.w ?? 960), height: Number(flags.h ?? 540) }, deviceScaleFactor: 1 });
+const touch = !!flags.touch;
+const page = await browser.newPage({
+  viewport: { width: Number(flags.w ?? 960), height: Number(flags.h ?? 540) },
+  deviceScaleFactor: Number(flags.dpr ?? 1),
+  ...(touch ? { hasTouch: true, isMobile: true } : {}),
+});
+/** dispatch a real touch press (touchstart → wait → touchend) through CDP, so pointer events follow too */
+async function touchPress(x, y, ms) {
+  const cdp = await page.context().newCDPSession(page);
+  const pt = [{ x, y, id: 1, radiusX: 4, radiusY: 4, force: 1 }];
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: pt });
+  await page.waitForTimeout(ms);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await cdp.detach();
+}
 let failed = false;
 const quiet = /GPU stall|\[vite\]/;
 page.on('console', (m) => !quiet.test(m.text()) && console.log(`[console.${m.type()}] ${m.text()}`));
@@ -69,6 +88,16 @@ for (const step of script.split(';;').map((s) => s.trim()).filter(Boolean)) {
       mkdirSync(dirname(arg), { recursive: true });
       await page.screenshot({ path: arg });
       console.log(`[shot] ${arg}`);
+    } else if (cmd === 'tap') {
+      const [x, y] = arg.split(',').map(Number);
+      if (touch) await page.touchscreen.tap(x, y);
+      else await page.mouse.click(x, y);
+    } else if (cmd === 'touch') {
+      const [x, y, ms] = arg.split(',').map(Number);
+      await touchPress(x, y, ms || 300);
+    } else if (cmd === 'resize') {
+      const [w, h] = arg.split('x').map(Number);
+      await page.setViewportSize({ width: w, height: h });
     } else if (cmd === 'key') await page.keyboard.press(arg);
     else if (cmd === 'down') await page.keyboard.down(arg);
     else if (cmd === 'up') await page.keyboard.up(arg);

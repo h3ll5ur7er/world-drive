@@ -29,6 +29,10 @@ around you on the fly. The default start is Thun, Switzerland.
    autopilot flies the approach and lands unless you take the stick; every
    landing is scored. Near an airport some fares are charter passengers: drive them
    to the aircraft, fly them to their city and drive them the last stretch.
+   The **flight school** (pause menu, or offered at your first aircraft) is one
+   free lesson in the school's trainer: take-off, climbing and turning, the
+   autopilot, approach and landing. Switching the autopilot on (`Z`) while lined
+   up on final lets it land for you.
 6. **Garage** — money buys upgrades (engine, tyres, brakes, comfort, taxi
    equipment), faster and more comfortable cars, and aircraft (piston twin,
    turboprop, business jet).
@@ -105,6 +109,29 @@ The full list (including gamepad) is in the pause menu.
 | `J` | fast-forward to the destination (once airborne) |
 | `C` | change camera |
 | `Backspace` | new aircraft on the nearest stand |
+
+## Dev console (cheats for play-testing)
+
+Press `` ` `` (backquote), or open **Dev console** in the pause menu (the way to
+reach it on a phone: it has one-tap buttons), or type `cheat('money 50000')` /
+`cheats.money(50000)` in the browser's console.
+
+| command | |
+|---|---|
+| `help` | list all commands |
+| `status` | cash, rating, rank, car, aircraft |
+| `money <amount>` | add cash (local currency) |
+| `rating <0-5> [rides]`, `rank <1-5>` | set the driver rating / jump to a rank |
+| `license` | taxi licence without the driving test |
+| `unlock` | own every car (fully upgraded) and aircraft |
+| `car <id>`, `plane <id>` | use a car / aircraft without paying |
+| `happy [on\|off]` | passengers stay delighted and never walk off |
+| `finish` | end the current ride as if you had arrived |
+| `goto <lat> <lon>`, `goto <IATA>`, `airport` | travel to coordinates, an airport, the nearest airport |
+| `school`, `skip`, `skip landing` | start the flight lesson, skip a step, jump to the landing |
+| `exam` | take the driving test again |
+| `time <0-24>`, `stats [on\|off]` | time of day, performance overlay |
+| `reset yes` | delete the save and reload |
 
 ## Running locally
 

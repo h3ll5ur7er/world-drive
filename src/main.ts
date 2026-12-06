@@ -9,9 +9,10 @@ import { GameAudio } from './audio';
 import { CameraRig } from './camera';
 import { CarVisual } from './car';
 import { DEFAULT_START } from './core/config';
+import { DevConsole, type CheatCommand } from './dev/console';
 import { GeoFrame, headingDeg } from './core/geo';
 import { cruiseSeconds, flightTimeText } from './game/flightGuide';
-import { BOARD_RADIUS, FlightOps, type CruiseInfo, type FlightArrival } from './game/flightOps';
+import { BOARD_RADIUS, FlightOps, airportName, type CruiseInfo, type FlightArrival } from './game/flightOps';
 import { ParkingPractice, type ParkingKind } from './game/parking';
 import {
   makeGroundHit,
@@ -21,7 +22,7 @@ import {
   type TransmissionMode,
   type VehicleTelemetry,
 } from './core/types';
-import { findAirport, type FlightUi } from './flight';
+import { airportsNear, findAirport, type FlightUi } from './flight';
 import { InputManager } from './input';
 import { DrivingExam } from './exam';
 import { Garage, type GarageUi } from './garage';
@@ -124,6 +125,13 @@ class Game {
   /** what tapping the contextual prompt does right now */
   private promptAction: (() => void) | null = null;
   private audioMuted = false;
+  /** dev cheat console (` key, pause menu, or cheat('…') in the browser console) */
+  private dev = new DevConsole();
+  /** start the flight school as soon as an airport is in range (set while travelling to one); performance.now() deadline */
+  private schoolWanted = 0;
+  /** dev cheat: passengers never complain */
+  private happyPassengers = false;
+  private statsOn = new URLSearchParams(location.search).has('stats');
 
   constructor() {
     // first-time players get defaults that suit the device (phones: lower quality, fewer extras)
@@ -173,6 +181,17 @@ class Game {
         const s = this.session;
         if (s && s.ready && !this.ui.paused) s.flight.openPlanner();
       },
+      onFlightSchool: () => this.flightSchool(),
+      onDevConsole: () => this.dev.open(),
+    });
+    this.dev.register(...this.cheatCommands());
+    this.dev.installGlobals(window as unknown as Record<string, unknown>);
+    window.addEventListener('keydown', (e) => {
+      if (e.code !== 'Backquote' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+      e.preventDefault();
+      this.dev.toggle();
     });
 
     // a new car (or an upgrade to the one in use) is delivered by reloading the scene where the player is
@@ -384,6 +403,11 @@ class Game {
         onEvent: (e) => (taxi as unknown as Partial<CharterApi>).flightEvent?.(e),
         isNight: () => env.isNight,
         volume: () => this.settings.masterVolume,
+        lessonDone: (r) => {
+          if (this.session === session) this.finishLesson(session, r);
+        },
+        touch: () => matchMedia('(pointer: coarse)').matches,
+        units: () => this.settings.units,
       });
       const taxiCtx: TaxiContext & { airfield: () => ReturnType<FlightOps['airfield']>; canFly: () => boolean } = {
         frame,
@@ -404,6 +428,7 @@ class Game {
         canFly: () => this.garage.canFly().ok,
       };
       const taxi = new TaxiGame(taxiCtx);
+      taxi.alwaysHappy = this.happyPassengers;
       if (charter) (taxi as unknown as Partial<CharterApi>).resumeCharter?.(charter);
       // the garage is paid from this career's purse
       this.garage.setWallet({
@@ -575,7 +600,19 @@ class Game {
     this.ui.toast('Your taxi is waiting beside the aircraft', 4000);
   }
 
-  private boardAircraft(s: Session): void {
+  private boardAircraft(s: Session, offer = true): void {
+    const pilot = loadPilot();
+    const ui = this.ui as unknown as Partial<LessonUi>;
+    if (offer && !pilot.offered && ui.showLessonIntro && !s.flight.schoolBlocked()) {
+      // first time at an aircraft: the flight school offers its lesson
+      pilot.offered = true;
+      savePilot(pilot);
+      ui.showLessonIntro(
+        () => void this.beginLesson(s),
+        () => this.boardAircraft(s, false),
+      );
+      return;
+    }
     if (!s.flight.board()) return;
     s.walker.leave();
     s.onFoot = false;
@@ -589,13 +626,321 @@ class Game {
     this.setHint('Shift = throttle · S pulls up, W pushes · A/D roll · B brakes · X gear · [ ] flaps · Z autopilot · G flight plan', 14000);
   }
 
-  private leaveAircraft(s: Session): void {
-    const h = s.flight.leave(DOOR);
+  private leaveAircraft(s: Session, force = false): void {
+    const h = s.flight.leave(DOOR, force);
     if (h !== h) return;
     s.walker.enter(DOOR.x, DOOR.z, h, DOOR.y);
     s.onFoot = true;
     this.deliverTaxi(s);
     if (!s.carStowed) this.listParked(s, true);
+  }
+
+  // ───────────── dev cheats ─────────────
+
+  private cheatCommands(): CheatCommand[] {
+    const live = (): Session => {
+      const s = this.session;
+      if (!s || !s.ready) throw new Error('Start a drive first.');
+      return s;
+    };
+    const onOff = (a: string | undefined, cur: boolean): boolean => (a === undefined ? !cur : /^(on|1|true|yes)$/i.test(a));
+    const status = (s: Session): string => {
+      const p = s.taxi.profile;
+      const pilot = loadPilot();
+      return `${s.taxi.hud.currency} ${Math.round(s.taxi.hud.cash)} · rating ${p.rating.toFixed(2)} after ${p.ratedTrips} rides · ${s.taxi.tier.name}${p.licensed ? '' : ' · no taxi licence'} · car ${this.garage.carId()} · aircraft ${this.garage.planeId() || 'rental'}${pilot.passed ? ' · pilot’s licence' : ''}${this.happyPassengers ? ' · happy passengers' : ''}`;
+    };
+    const travel = (lat: number, lon: number, name: string): string => {
+      const s = live();
+      if (s.flight.flying) this.leaveAircraft(s, true);
+      void this.teleportTo({ lat, lon, name });
+      return `Travelling to ${name}…`;
+    };
+    return [
+      { name: 'status', args: '', help: 'Cash, rating, rank, car and aircraft.', quick: [{ label: 'Status', line: 'status' }], run: () => status(live()) },
+      {
+        name: 'money',
+        args: '<amount>',
+        help: 'Add cash in the local currency (negative takes it away).',
+        quick: [
+          { label: '+10 000', line: 'money 10000' },
+          { label: '+1 million', line: 'money 1000000' },
+        ],
+        run: (a) => {
+          const s = live();
+          const n = Number(a[0]);
+          if (!Number.isFinite(n) || n === 0) throw new Error('Usage: money <amount>');
+          if (n > 0) s.taxi.earn(n, 'Cheat');
+          else s.taxi.spend(Math.min(-n, s.taxi.hud.cash), 'Cheat');
+          return status(s);
+        },
+      },
+      {
+        name: 'rating',
+        args: '<0-5> [rides]',
+        help: 'Set the driver rating (and the number of rated rides).',
+        run: (a) => {
+          const s = live();
+          const r = Number(a[0]);
+          if (!Number.isFinite(r)) throw new Error('Usage: rating <0-5> [rides]');
+          s.taxi.devSetCareer({ licensed: true, rating: r, ratedTrips: a[1] === undefined ? undefined : Number(a[1]) });
+          return status(s);
+        },
+      },
+      {
+        name: 'rank',
+        args: '<1-5>',
+        help: `Jump to a rank: ${TAXI_TIERS.map((t, i) => `${i + 1} ${t.name}`).join(', ')}.`,
+        quick: [{ label: 'Top rank', line: `rank ${TAXI_TIERS.length}` }],
+        run: (a) => {
+          const s = live();
+          const i = Math.round(Number(a[0])) - 1;
+          const t = TAXI_TIERS[i];
+          if (!t) throw new Error(`Usage: rank <1-${TAXI_TIERS.length}>`);
+          s.taxi.devSetCareer({ licensed: true, rating: Math.max(t.minRating + 0.1, i === 0 ? 2.5 : 0), ratedTrips: t.minTrips + 2 });
+          return status(s);
+        },
+      },
+      {
+        name: 'license',
+        args: '',
+        help: 'Taxi licence without the driving test.',
+        quick: [{ label: 'Taxi licence', line: 'license' }],
+        run: () => {
+          const s = live();
+          if (s.exam.active) throw new Error('The driving test is running.');
+          s.taxi.devSetCareer({ licensed: true });
+          return status(s);
+        },
+      },
+      {
+        name: 'unlock',
+        args: '',
+        help: 'Own every car (fully upgraded) and every aircraft.',
+        quick: [{ label: 'Unlock all', line: 'unlock' }],
+        run: () => {
+          this.garage.devUnlockAll();
+          return 'Everything is yours: choose a car or an aircraft in the garage (or: car <id>, plane <id>).';
+        },
+      },
+      { name: 'car', args: '<id>', help: 'Drive this car (hatch, saloon, van, ev, …) without paying.', run: (a) => this.garage.devUse('car:' + (a[0] ?? '')).message },
+      {
+        name: 'plane',
+        args: '<id>',
+        help: 'Fly this aircraft (piston-twin, turboprop, bizjet) without paying.',
+        quick: [{ label: 'Business jet', line: 'plane bizjet' }],
+        run: (a) => this.garage.devUse('plane:' + (a[0] ?? '')).message,
+      },
+      {
+        name: 'happy',
+        args: '[on|off]',
+        help: 'Passengers stay delighted whatever you do and never walk off.',
+        quick: [{ label: 'Happy passengers', line: 'happy' }],
+        run: (a) => {
+          this.happyPassengers = onOff(a[0], this.happyPassengers);
+          if (this.session) this.session.taxi.alwaysHappy = this.happyPassengers;
+          return `Happy passengers: ${this.happyPassengers ? 'on' : 'off'}`;
+        },
+      },
+      {
+        name: 'finish',
+        args: '',
+        help: 'End the current ride here as if you had arrived (paid and rated).',
+        quick: [{ label: 'Finish ride', line: 'finish' }],
+        run: () => (live().taxi.devFinishRide() ? 'Ride finished.' : '! No passenger on board (or the passenger still has to fly).'),
+      },
+      {
+        name: 'goto',
+        args: '<lat> <lon> | <IATA>',
+        help: 'Travel to coordinates or to an airport code.',
+        run: (a) => {
+          if (a.length === 1) {
+            const ap = findAirport(a[0].toUpperCase());
+            if (!ap) throw new Error(`No airport "${a[0]}".`);
+            return travel(ap.lat, ap.lon, airportName(ap));
+          }
+          const lat = Number(a[0]);
+          const lon = Number(a[1]);
+          if (!(Math.abs(lat) <= 85) || !(Math.abs(lon) <= 180)) throw new Error('Usage: goto <lat> <lon> | goto <IATA>');
+          return travel(lat, lon, `${lat.toFixed(4)}, ${lon.toFixed(4)}`);
+        },
+      },
+      {
+        name: 'airport',
+        args: '',
+        help: 'Travel to the nearest airport (your aircraft waits under the blue light column).',
+        quick: [{ label: 'Nearest airport', line: 'airport' }],
+        run: () => {
+          const s = live();
+          const p = s.flight.flying && s.flight.aircraft ? s.flight.aircraft.telemetry.position : s.onFoot ? s.walker.position : s.vehicle.telemetry.position;
+          const ll = s.frame.toLatLon(p.x, p.z);
+          const near = airportsNear(ll.lat, ll.lon, 400)[0] ?? airportsNear(ll.lat, ll.lon, 21000)[0];
+          if (!near) throw new Error('No airport found.');
+          return travel(near.airport.lat, near.airport.lon, airportName(near.airport));
+        },
+      },
+      {
+        name: 'school',
+        args: '',
+        help: 'Start the flight-school lesson at the nearest airport (again: end it).',
+        quick: [{ label: 'Flight school', line: 'school' }],
+        run: () => {
+          live();
+          this.flightSchool();
+          return 'Flight school…';
+        },
+      },
+      {
+        name: 'skip',
+        args: '[landing]',
+        help: 'Flight school: jump to the next step, or straight to the approach and landing.',
+        quick: [
+          { label: 'Lesson: next step', line: 'skip' },
+          { label: 'Lesson: to the landing', line: 'skip landing' },
+        ],
+        run: (a) => {
+          const sc = live().flight.school;
+          if (!sc) throw new Error('No lesson is running (start one with: school).');
+          if (a[0] === 'landing') sc.skipToLanding();
+          else sc.skipStep();
+          return sc.hud.task || 'ok';
+        },
+      },
+      {
+        name: 'exam',
+        args: '',
+        help: 'Take the driving test (again).',
+        run: () => {
+          const s = live();
+          if (s.onFoot || s.flight.flying) throw new Error('Get into your taxi first.');
+          return s.exam.start(s.vehicle.telemetry) ? 'The examiner gets in.' : '! No suitable test route here.';
+        },
+      },
+      {
+        name: 'time',
+        args: '<0-24>',
+        help: 'Time of day.',
+        run: (a) => {
+          const h = Number(a[0]);
+          if (!(h >= 0 && h <= 24)) throw new Error('Usage: time <0-24>');
+          const next = { ...this.settings, timeOfDay: h };
+          this.applySetting(next, 'timeOfDay');
+          return `It is ${h}:00.`;
+        },
+      },
+      {
+        name: 'stats',
+        args: '[on|off]',
+        help: 'Performance overlay.',
+        run: (a) => {
+          const on = onOff(a[0], this.statsOn);
+          this.statsOn = on;
+          this.perf.setOverlay(on);
+          return `Stats: ${on ? 'on' : 'off'}`;
+        },
+      },
+      {
+        name: 'reset',
+        args: 'yes',
+        help: 'Wipe the career, the garage and the pilot record, then reload. Needs "reset yes".',
+        run: (a) => {
+          if (a[0] !== 'yes') throw new Error('This deletes your save. Type: reset yes');
+          // nothing may write the save again before the page is gone
+          this.renderer.setAnimationLoop(null);
+          setTimeout(() => {
+            for (const k of Object.keys(localStorage)) if (k.startsWith('taxi-worldwide.')) localStorage.removeItem(k);
+            location.reload();
+          }, 200);
+          return 'Save deleted — reloading…';
+        },
+      },
+    ];
+  }
+
+  // ───────────── flight school ─────────────
+
+  /** Pause menu → Flight school: one free lesson at the nearest airport (travelling there first if need be). */
+  private flightSchool(): void {
+    const s = this.session;
+    if (!s || !s.ready || this.starting) return;
+    const fl = s.flight;
+    if (fl.school) {
+      // a second press ends the running lesson
+      this.leaveAircraft(s, true);
+      this.ui.toast('Lesson ended — you are back on the apron', 4000);
+      return;
+    }
+    if (s.exam.active) {
+      this.ui.toast('Finish the driving test first', 3500, 'warn');
+      return;
+    }
+    if (fl.flying && fl.aircraft && !fl.aircraft.telemetry.onGround) {
+      this.ui.toast('Land first', 3000, 'warn');
+      return;
+    }
+    if (fl.hasField) {
+      void this.beginLesson(s);
+      return;
+    }
+    if (fl.flying) this.leaveAircraft(s, true);
+    const p = s.onFoot ? s.walker.position : s.vehicle.telemetry.position;
+    const ll = s.frame.toLatLon(p.x, p.z);
+    let near = airportsNear(ll.lat, ll.lon, 400)[0];
+    if (!near) near = airportsNear(ll.lat, ll.lon, 21000)[0];
+    if (!near) {
+      this.ui.toast('No airport found', 3000, 'warn');
+      return;
+    }
+    this.schoolWanted = performance.now() + 120000;
+    void this.teleportTo({ lat: near.airport.lat, lon: near.airport.lon, name: airportName(near.airport) });
+  }
+
+  /** Put the player into the school's trainer on the runway and start the lesson. */
+  private async beginLesson(s: Session): Promise<void> {
+    this.ui.toast('Flight school: the trainer is being lined up on the runway…', 5000);
+    const why = await s.flight.startSchool();
+    if (this.session !== s) return;
+    if (why) {
+      this.ui.toast(`Flight school: ${why}`, 5000, 'warn');
+      return;
+    }
+    // straight into the pilot's seat, from the car or on foot
+    if (s.onFoot) {
+      s.walker.leave();
+      s.onFoot = false;
+    }
+    const pilot = loadPilot();
+    if (!pilot.offered) {
+      pilot.offered = true;
+      savePilot(pilot);
+    }
+    this.setHint('Flight school — follow the instructor’s card. Backspace repeats a part.', 10000);
+  }
+
+  private finishLesson(s: Session, r: ExamResult | null): void {
+    if (!r) return;
+    const pilot = loadPilot();
+    const first = !pilot.passed;
+    if (r.passed) {
+      pilot.passed = true;
+      pilot.best = Math.max(pilot.best, Math.round(r.score));
+      savePilot(pilot);
+      if (first) {
+        // the school pays the first rental
+        const bonus = Math.round(s.taxi.toLocal(SCHOOL_BONUS_USD));
+        s.taxi.earn(bonus, 'Flight school');
+        this.ui.toast(`Pilot’s licence! The school adds ${s.taxi.hud.currency} ${bonus} for your first rental`, 8000);
+      }
+    }
+    const ui = this.ui as unknown as Partial<LessonUi> & Partial<TaxiUi>;
+    const back = (): void => {
+      if (this.session === s && s.flight.flying) this.leaveAircraft(s, true);
+    };
+    const again = (): void => {
+      if (this.session === s) void this.beginLesson(s);
+    };
+    if (ui.showLessonResult) ui.showLessonResult(r, back, again);
+    else if (ui.showExamResult) ui.showExamResult(r, back);
+    else back();
   }
 
   /** Teleport: within the current frame if close enough, otherwise rebuild the world around the new place. */
@@ -797,6 +1142,13 @@ class Game {
 
     const fl = s.flight;
     let flying = fl.flying;
+    if (this.schoolWanted && s.ready && !this.starting) {
+      if (now > this.schoolWanted) this.schoolWanted = 0;
+      else if (fl.hasField) {
+        this.schoolWanted = 0;
+        void this.beginLesson(s);
+      }
+    }
     this.input.setMode(s.onFoot || flying ? 'foot' : 'drive');
     this.input.setTouchHidden(flying);
     const input = this.input.poll(dt);
@@ -1118,7 +1470,7 @@ class Game {
     f.onFoot = s.onFoot || flying;
     // taxi / exam / on-foot HUD (methods appear on the UI as that part lands)
     const tui = this.ui as unknown as Partial<TaxiUi>;
-    tui.setExam?.(s.exam.active ? s.exam.hud : null);
+    tui.setExam?.(s.exam.active ? s.exam.hud : s.flight.school ? s.flight.school.hud : null);
     tui.setTaxi?.(s.exam.active ? null : s.taxi.hud);
     if (tui.setPrompt) {
       let prompt = '';
@@ -1189,6 +1541,38 @@ function noSigns(): SignsSystem {
 }
 
 /** The taxi career's side of flying passengers (methods appear as that part lands). */
+/** flight-school sheets of the UI */
+interface LessonUi {
+  showLessonIntro(onStart: () => void, onSkip: () => void): void;
+  showLessonResult(result: ExamResult, onClose: () => void, onRetry?: () => void): void;
+}
+
+/** paid once, for the first passed lesson (covers the first aircraft rental) */
+const SCHOOL_BONUS_USD = 300;
+const PILOT_KEY = 'taxi-worldwide.pilot';
+interface PilotRecord {
+  /** the flight school has offered its lesson */
+  offered: boolean;
+  passed: boolean;
+  best: number;
+}
+function loadPilot(): PilotRecord {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PILOT_KEY) ?? 'null') as Partial<PilotRecord> | null;
+    if (raw && typeof raw === 'object') return { offered: !!raw.offered, passed: !!raw.passed, best: Number.isFinite(raw.best) ? Number(raw.best) : 0 };
+  } catch {
+    // no storage / corrupted: a new pilot
+  }
+  return { offered: false, passed: false, best: 0 };
+}
+function savePilot(p: PilotRecord): void {
+  try {
+    localStorage.setItem(PILOT_KEY, JSON.stringify(p));
+  } catch {
+    // private mode: not remembered
+  }
+}
+
 interface CharterApi {
   readonly charter: CharterTrip | null;
   resumeCharter(trip: CharterTrip): void;

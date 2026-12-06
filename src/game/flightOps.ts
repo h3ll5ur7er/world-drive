@@ -21,7 +21,8 @@ import {
   type FlightHudState,
   type FlightUi,
 } from '../flight';
-import type { Airfield, FlightEvent } from '../taxi/types';
+import { FlightLesson, LINEUP_OFFSET, fillLessonInput, lessonPose, newLessonInput, type LessonInput, type LessonPlacement, type LessonRunway } from '../flightschool';
+import type { Airfield, ExamHudState, ExamResult, FlightEvent } from '../taxi/types';
 import { airportLayout, refineStand, type AirportLayout, type RunwayEnd } from '../world/airport';
 import type { World } from '../world/world';
 import { angleDiff, approachGuide, destinationGuide, emptyGuide, landingScore } from './flightGuide';
@@ -43,6 +44,7 @@ const FLARE_HEIGHT = 9;
 const FLARE_SINK = 1.2;
 /** sink rate the aircraft's altitude hold commands per metre of altitude error (measured: all three types) */
 const AP_SINK_GAIN = 0.12;
+
 
 /** How the aircraft arrives in a freshly built world. */
 export interface FlightArrival {
@@ -100,6 +102,14 @@ export interface FlightOpsContext {
   onEvent(e: FlightEvent): void;
   isNight(): boolean;
   volume(): number;
+  /** flight school: the lesson card (null hides it) */
+  showLesson?(state: ExamHudState | null): void;
+  /** flight school: the lesson is over (null = broken off) */
+  lessonDone?(result: ExamResult | null): void;
+  /** the player uses touch controls (the lesson then names the on-screen buttons) */
+  touch?(): boolean;
+  /** units of the instruments (the lesson quotes speeds and heights in them) */
+  units?(): 'kmh' | 'mph';
 }
 
 interface Field {
@@ -144,6 +154,16 @@ export class FlightOps {
   private crashedTold = false;
   private landedAt = '';
   private arrivalNote = '';
+  /** flight school lesson in progress */
+  school: FlightLesson | null = null;
+  private schoolRw: RunwayEnd | null = null;
+  private lessonRw: LessonRunway | null = null;
+  /** the aircraft is the flight school's trainer (goes back to the school when the pilot gets out) */
+  private trainer = false;
+  private lessonIn: LessonInput | null = null;
+  private schoolStarting = false;
+  /** the autopilot was on in the last frame (switching it on during an approach starts an automatic landing) */
+  private apWasOn = false;
   private readonly beacon: THREE.Mesh;
   private disposed = false;
 
@@ -222,6 +242,11 @@ export class FlightOps {
   private pins(): void {
     const pts: { x: number; z: number }[] = [];
     if (this.field) pts.push(this.field.layout.stand);
+    const sr = this.schoolRw;
+    if (sr) {
+      const n = Math.max(2, Math.ceil(sr.length / 700));
+      for (let k = 0; k <= n; k++) pts.push({ x: sr.x + ((sr.endX - sr.x) * k) / n, z: sr.z + ((sr.endZ - sr.z) * k) / n });
+    }
     const d = this.destLayout;
     if (d) {
       pts.push(d.stand);
@@ -359,11 +384,11 @@ export class FlightOps {
   }
 
   /** Get out (only when stopped on the ground). Fills `out` with where the pilot stands and returns the aircraft heading, or NaN. */
-  leave(out: THREE.Vector3): number {
-    const a = this.aircraft;
+  leave(out: THREE.Vector3, force = false): number {
+    let a = this.aircraft;
     if (!a || !this.flying) return NaN;
-    const t = a.telemetry;
-    if (!t.crashed && (!t.onGround || t.groundSpeed > 1.5)) {
+    let t = a.telemetry;
+    if (!force && !t.crashed && (!t.onGround || t.groundSpeed > 1.5)) {
       this.ctx.toast(t.onGround ? 'Stop the aircraft before getting out (B brakes)' : 'Land first', 2500, 'warn');
       return NaN;
     }
@@ -377,7 +402,19 @@ export class FlightOps {
     this.ctx.ui.setFlight?.(null);
     this.ctx.world.setNearStreaming(true);
     this.near = true;
-    if (this.completed) this.rentalPaid = false;
+    if (this.trainer) {
+      // the trainer stays with the school: the pilot is back at the stand, beside their own aircraft
+      const broken = !!this.school;
+      this.endSchool();
+      this.trainer = false;
+      const f = this.field;
+      if (f) {
+        this.park(f);
+        a = this.aircraft!;
+        t = a.telemetry;
+      }
+      if (broken) this.ctx.lessonDone?.(null);
+    } else if (this.completed) this.rentalPaid = false;
     a.doorPosition(out);
     return t.heading;
   }
@@ -386,6 +423,13 @@ export class FlightOps {
   reset(): void {
     const a = this.aircraft;
     if (!a || !this.flying) return;
+    if (this.school) {
+      // flight school: the current part again, in a fresh trainer
+      this.spawn(a.spec.id).setPiloted(true);
+      this.resetFlightState();
+      this.school.retry();
+      return;
+    }
     const { frame, world } = this.ctx;
     const p = a.telemetry.position;
     const ll = frame.toLatLon(p.x, p.z);
@@ -423,6 +467,10 @@ export class FlightOps {
   openPlanner(): void {
     const a = this.aircraft;
     if (!a || !this.flying || !this.ctx.ui.showFlightPlanner) return;
+    if (this.school) {
+      this.ctx.toast('Finish the lesson first (pause menu → Flight school ends it)', 3500, 'warn');
+      return;
+    }
     const p = a.telemetry.position;
     const ll = this.ctx.frame.toLatLon(p.x, p.z);
     const here = airportsNear(ll.lat, ll.lon, 6)[0];
@@ -438,6 +486,7 @@ export class FlightOps {
   private canCruise(): string {
     const a = this.aircraft;
     if (!a || !this.flying) return 'x';
+    if (this.school) return 'Not during the lesson.';
     if (!this.dest) return 'Choose a destination first (G)';
     const t = a.telemetry;
     if (t.crashed) return 'x';
@@ -619,7 +668,7 @@ export class FlightOps {
       const lay = this.destLayout;
       if (lay && g.distanceKm < 35) {
         this.rwTimer -= dt;
-        if (!this.rw || (this.rwTimer <= 0 && !this.approachAssist && !t.onGround && g.distanceKm > 5)) {
+        if (!this.rw || (this.rwTimer <= 0 && !this.approachAssist && !this.school && !t.onGround && g.distanceKm > 5)) {
           this.rwTimer = 2;
           const want = this.chooseRunway(lay, g.bearingDeg * RAD);
           // switch ends only when the other one is clearly better
@@ -636,17 +685,31 @@ export class FlightOps {
           const az = rw.z + Math.cos(rw.heading) * lead;
           g.bearingDeg = ((Math.atan2(ax - p.x, -(az - p.z)) / RAD) + 360) % 360;
         }
+        // switching the autopilot on while lined up on final hands it the landing
+        const apOn = !!a.autopilot;
+        if (apOn && !this.apWasOn && !this.approachAssist && !t.onGround && this.canAutoland()) {
+          this.approachAssist = true;
+          // the autopilot also configures the aircraft for landing
+          a.setGear(true);
+          if (a.model.flapNotch < 2) a.setFlaps(2);
+          a.autopilot!.speed = a.stallSpeed * 1.45;
+          this.ctx.toast(`Autopilot landing, runway ${g.runway} — move the stick to take over`, 5000);
+        }
         if (this.approachAssist) this.flyApproach(a, rw, thY);
       }
     }
+    this.apWasOn = !!a.autopilot;
 
     // ── take-off / landing bookkeeping ──
     if (t.crashed) {
       if (!this.crashedTold) {
         this.crashedTold = true;
         this.approachAssist = false;
-        this.ctx.toast('Crashed. Press Backspace for a new aircraft, or F to get out.', 8000, 'warn');
-        this.ctx.onEvent({ type: 'crashed' });
+        if (this.school) this.ctx.toast('Crashed — press Backspace to fly this part of the lesson again', 8000, 'warn');
+        else {
+          this.ctx.toast('Crashed. Press Backspace for a new aircraft, or F to get out.', 8000, 'warn');
+          this.ctx.onEvent({ type: 'crashed' });
+        }
       }
     } else if (!t.onGround) {
       this.airTime += dt;
@@ -667,8 +730,168 @@ export class FlightOps {
 
     this.hud.landingScore = this.score;
     this.hud.phase = this.phase(a);
-    g.message = this.message(a);
+    g.message = this.school ? '' : this.message(a);
     this.ctx.ui.setFlight?.(this.hud);
+    if (this.school) this.updateSchool(this.school, dt, paused);
+  }
+
+  /** Lined up on final, far enough out for the autopilot to settle on the glide path. */
+  private canAutoland(): boolean {
+    const g = this.guide;
+    return !!g.runway && g.thresholdDistance > 1200 && g.thresholdDistance < 15000 && Math.abs(g.lateralDeviation) < 1500 && g.glideDeviation > -150 && g.glideDeviation < 500;
+  }
+
+  // ───────────── flight school ─────────────
+
+  /** Why a lesson cannot start here and now ('' if it can). */
+  schoolBlocked(): string {
+    if (this.school || this.schoolStarting) return 'The lesson is already running.';
+    if (!this.field) return 'There is no airport within 12 km.';
+    const a = this.aircraft;
+    if (this.flying && a && !a.telemetry.onGround) return 'Land first.';
+    return '';
+  }
+
+  /** An airport is in range (the flight school can run here). */
+  get hasField(): boolean {
+    return !!this.field;
+  }
+
+  /**
+   * Start the flying lesson at the airport in range: the school's trainer is lined up on the runway with the player
+   * in the pilot's seat, free of charge. Resolves to '' once the lesson runs, otherwise to the reason it cannot.
+   */
+  async startSchool(): Promise<string> {
+    const why = this.schoolBlocked();
+    if (why) return why;
+    const f = this.field!;
+    const { world } = this.ctx;
+    this.schoolStarting = true;
+    try {
+      const rw = await this.schoolRunway(f.layout);
+      // the runway has to exist before an aircraft can stand on it
+      this.schoolRw = rw;
+      this.pins();
+      const sx = rw.x + Math.sin(rw.heading) * LINEUP_OFFSET;
+      const sz = rw.z - Math.cos(rw.heading) * LINEUP_OFFSET;
+      for (let i = 0; i < 300 && !this.disposed && !world.isLoaded(sx, sz); i++) await new Promise((r) => setTimeout(r, 100));
+      if (this.disposed) return 'The world changed.';
+      if (!world.isLoaded(sx, sz)) {
+        this.schoolRw = null;
+        this.pins();
+        return 'The runway could not be loaded — try again in a moment.';
+      }
+      if (this.flying && this.aircraft && !this.aircraft.telemetry.onGround) {
+        this.schoolRw = null;
+        this.pins();
+        return 'Land first.';
+      }
+      const thY = world.sample(rw.x, rw.z, _hit) ? _hit.height : f.airport.elevation;
+      const a = this.spawn(AIRCRAFT[0].id);
+      this.trainer = true;
+      this.lessonRw = { x: rw.x, z: rw.z, heading: rw.heading, length: rw.length, width: rw.width, elevation: thY, name: rw.ident };
+      this.school = new FlightLesson({ runway: this.lessonRw, touch: this.ctx.touch?.() ?? false, units: this.ctx.units?.() ?? 'kmh' });
+      this.dest = f.airport;
+      this.destLayout = f.layout;
+      this.rw = rw;
+      this.aircraftAt = '';
+      this.resetFlightState();
+      // taking the seat starts the engines: the lesson wants them off, so the aircraft is placed afterwards
+      a.setPiloted(true);
+      a.setVolume(this.ctx.volume());
+      this.placeForLesson(a, 'runway');
+      this.school.placed();
+      this.flying = true;
+      this.beacon.visible = false;
+      this.completed = false;
+      this.score = -1;
+      this.landedAt = '';
+      return '';
+    } finally {
+      this.schoolStarting = false;
+    }
+  }
+
+  /** The end of the longest runway whose final approach has the most room above the terrain. */
+  private async schoolRunway(layout: AirportLayout): Promise<RunwayEnd> {
+    const { world } = this.ctx;
+    const ends = layout.runwayEnds.slice(0, 2);
+    if (ends.length < 2) return ends[0];
+    let best = ends[0];
+    let bestRoom = -Infinity;
+    for (const e of ends) {
+      const sin = Math.sin(e.heading);
+      const cos = Math.cos(e.heading);
+      const pts: { x: number; z: number; d: number }[] = [];
+      for (let d = 1000; d <= FINAL_LENGTH; d += 1000) pts.push({ x: e.x - sin * d, z: e.z + cos * d, d });
+      try {
+        await Promise.all([world.loadCoarse(e.x, e.z), ...pts.map((q) => world.loadCoarse(q.x, q.z))]);
+      } catch {
+        // no terrain data: judge by what is there
+      }
+      const th = world.coarseHeight(e.x, e.z);
+      let room = Infinity;
+      for (const q of pts) {
+        const g = world.coarseHeight(q.x, q.z);
+        if (g === g && th === th) room = Math.min(room, th + (q.d + AIM_PAST_THRESHOLD) * GLIDE - g);
+      }
+      if (room > bestRoom) {
+        bestRoom = room;
+        best = e;
+      }
+    }
+    return best;
+  }
+
+  /** Put the trainer where the lesson wants it. False while the ground there is not loaded. */
+  private placeForLesson(a: Aircraft, where: LessonPlacement): boolean {
+    const rw = this.lessonRw;
+    if (!rw) return true;
+    const { world } = this.ctx;
+    const pose = lessonPose(where, rw, a.stallSpeed);
+    if (pose.onGround) {
+      if (!world.sample(pose.x, pose.z, _hit)) return false;
+      this.resetFlightState();
+      a.setAutopilot(null);
+      a.placeOnGround(pose.x, pose.z, pose.heading, _hit.height);
+      a.setEngines(false);
+      a.setThrottle(0);
+      a.setFlaps(0);
+      a.setParkingBrake(true);
+      return true;
+    }
+    this.resetFlightState();
+    a.setAutopilot(null);
+    let y = pose.y;
+    const g = world.coarseHeight(pose.x, pose.z);
+    if (g === g && g + 150 > y) y = g + 150;
+    a.placeInAir(pose.x, y, pose.z, pose.heading, pose.airspeed, { gearDown: pose.gearDown, flaps: pose.flaps });
+    this.airborne = true;
+    this.airTime = 4;
+    return true;
+  }
+
+  private updateSchool(sc: FlightLesson, dt: number, paused: boolean): void {
+    const a = this.aircraft;
+    if (!a) return;
+    if (sc.placement) {
+      if (this.placeForLesson(a, sc.placement)) sc.placed();
+    } else if (!paused) sc.update(dt, fillLessonInput((this.lessonIn ??= newLessonInput(a.telemetry, this.guide)), a, this.guide, this.score));
+    this.ctx.showLesson?.(sc.hud);
+    if (sc.finished) {
+      const r = sc.result;
+      this.endSchool();
+      this.ctx.lessonDone?.(r);
+    }
+  }
+
+  private endSchool(): void {
+    if (!this.school && !this.schoolRw) return;
+    this.school = null;
+    this.schoolRw = null;
+    this.lessonRw = null;
+    this.ctx.showLesson?.(null);
+    this.setDestination(null);
   }
 
   /**
@@ -745,6 +968,7 @@ export class FlightOps {
     this.completed = true;
     this.touch = null;
     this.approachAssist = false;
+    if (this.school) return;
     if (this.dest && where === this.dest.iata) this.setDestination(null);
     this.ctx.onEvent({ type: 'landed', iata: where, score });
   }
@@ -793,6 +1017,7 @@ export class FlightOps {
     if (!a || !this.flying) return null;
     const t = a.telemetry;
     const stopped = t.onGround && t.groundSpeed < 1.5;
+    if (this.school) return null;
     if (t.crashed || (stopped && this.score >= 0)) return { text: 'F — get out', kind: 'leave' };
     if (stopped && !this.dest && !this.airborne && this.ctx.ui.showFlightPlanner) return { text: 'G — flight plan', kind: 'plan' };
     if (!t.onGround && !this.canCruise()) return { text: `J — fast-forward to ${this.dest!.iata}`, kind: 'cruise' };

@@ -323,7 +323,7 @@ describe('charter flow', () => {
     expect(t.stage).toBe('flying');
     expect(h.pending.at(-1)!.state).toBe('waiting');
 
-    const mood0 = t.passenger.mood;
+    const mood0 = (t.passenger.mood = Math.min(t.passenger.mood, 0.8));
     h.game.flightEvent({ type: 'landed', iata: t.toIata, score: 92 });
     expect(t.stage).toBe('landed');
     expect(t.passenger.mood).toBeGreaterThan(mood0);

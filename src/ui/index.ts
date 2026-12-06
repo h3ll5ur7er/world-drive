@@ -23,7 +23,7 @@ import type { FlightHudState, FlightUi } from '../flight/types';
 import { FlightHud } from './flightHud';
 import { CruiseView, FlightPlanner, type CruiseState } from './flightPanels';
 import type { GarageUi, GarageView } from '../garage/types';
-import { careerBody, examIntroBody, examResultBody, taxiSign } from './taxiPanels';
+import { PLANE_ICON, careerBody, examIntroBody, examResultBody, lessonIntroBody, lessonResultBody, taxiSign } from './taxiPanels';
 
 export { loadSettings, saveSettings };
 
@@ -45,6 +45,10 @@ export interface UICallbacks {
   onFlightPlan?(): void;
   /** touch devices: the contextual prompt ("F — get in") was tapped; should do what the key does */
   onPromptAction?(): void;
+  /** pause menu "Flight school" (button shown only when set); the menu closes first */
+  onFlightSchool?(): void;
+  /** pause menu "Dev console" (small button at the bottom, shown only when set); the menu closes first */
+  onDevConsole?(): void;
 }
 
 export interface HudFrame {
@@ -123,6 +127,7 @@ export class UI implements TaxiUi, GarageUi, FlightUi {
   private modalEl!: HTMLElement;
   private modalSheet!: HTMLElement;
   private modalTitle!: HTMLElement;
+  private modalIcon!: HTMLElement;
   private modalBody!: HTMLElement;
   private modalOpen = false;
   private modalEsc: (() => void) | null = null;
@@ -316,6 +321,30 @@ export class UI implements TaxiUi, GarageUi, FlightUi {
     this.openModal(result.passed ? 'Driving test passed' : 'Driving test result', examResultBody(result, done), done, 'result');
   }
 
+  /** Flight school: offer one free lesson with an instructor; "Start the lesson (free)" / "Not now". */
+  showLessonIntro(onStart: () => void, onSkip: () => void): void {
+    const close = (fn: () => void) => () => {
+      this.closeModal();
+      fn();
+    };
+    this.openModal('Flight school', lessonIntroBody(close(onStart), close(onSkip)), close(onSkip), 'intro', 'plane');
+  }
+
+  /** Result of the flight lesson: "Back to the apron" → onClose (also Esc), optional "Fly the lesson again" → onRetry. */
+  showLessonResult(result: ExamResult, onClose: () => void, onRetry?: () => void): void {
+    const done = () => {
+      this.closeModal();
+      onClose();
+    };
+    const retry = onRetry
+      ? () => {
+          this.closeModal();
+          onRetry();
+        }
+      : undefined;
+    this.openModal(result.passed ? 'Flight lesson passed' : 'Flight lesson result', lessonResultBody(result, done, retry), done, 'result', 'plane');
+  }
+
   /** Career data: pause-menu panel, fast-travel list, start-screen chips. */
   setCareer(profile: CareerProfile): void {
     // called often: only react to real changes (keeps focus / scroll in the open panel)
@@ -410,14 +439,18 @@ export class UI implements TaxiUi, GarageUi, FlightUi {
     this.modalSheet = h(
       'div',
       { class: 'wd-sheet wd-modal-sheet', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'wd-modal-title' },
-      h('header', { class: 'wd-sheet-head' }, h('span', { class: 'wd-head-ico' }, taxiSign('wd-taxisign-xs')), this.modalTitle),
+      h('header', { class: 'wd-sheet-head' }, (this.modalIcon = h('span', { class: 'wd-head-ico' })), this.modalTitle),
       this.modalBody,
     );
     this.modalEl = h('div', { class: 'wd-layer wd-pause wd-modal' }, this.modalSheet);
     this.modalEl.hidden = true;
   }
 
-  private openModal(title: string, body: HTMLElement, onEsc: (() => void) | null, kind: string): void {
+  private openModal(title: string, body: HTMLElement, onEsc: (() => void) | null, kind: string, icon: 'taxi' | 'plane' = 'taxi'): void {
+    if (this.modalIcon.dataset.icon !== icon) {
+      this.modalIcon.dataset.icon = icon;
+      this.modalIcon.replaceChildren(icon === 'plane' ? h('span', { class: 'wd-lplate wd-lplate-fly', html: PLANE_ICON }) : taxiSign('wd-taxisign-xs'));
+    }
     if (this.mapOpen) this.closeBig(false);
     if (this.menuOpen) {
       this.menuOpen = false;
@@ -944,6 +977,11 @@ export class UI implements TaxiUi, GarageUi, FlightUi {
     this.navEndItem.classList.add('is-nav-end');
     this.navEndSub = this.navEndItem.querySelector('.wd-menu-s')!;
     this.navEndItem.hidden = true;
+    const devBtn = h('button', { class: 'wd-menu-dev', type: 'button', 'data-item': 'dev-console', text: 'Dev console' });
+    devBtn.addEventListener('click', () => {
+      this.setPaused(false);
+      this.cb.onDevConsole?.();
+    });
     return h(
       'div',
       { class: 'wd-view wd-view-main' },
@@ -960,6 +998,13 @@ export class UI implements TaxiUi, GarageUi, FlightUi {
       item('map', ICONS.map, 'Map', 'Navigate or teleport by clicking the map (M)', () => this.toggleBigMap(true)),
       item('settings', ICONS.gear, 'Settings', 'Gearbox, imagery, time of day, sound…', () => this.setPauseView('settings')),
       item('controls', ICONS.keyboard, 'Controls', 'Keyboard and gamepad', () => this.setPauseView('controls')),
+      this.cb.onFlightSchool
+        ? item('flight-school', PLANE_ICON, 'Flight school', 'A free lesson with an instructor: take-off to landing', () => {
+            this.setPaused(false);
+            this.cb.onFlightSchool?.();
+          })
+        : null,
+      this.cb.onDevConsole ? devBtn : null,
     );
   }
 
@@ -1056,6 +1101,8 @@ export class UI implements TaxiUi, GarageUi, FlightUi {
   }
 
   private onKeyCapture = (e: KeyboardEvent): void => {
+    // typing in a field that is not ours (e.g. an in-game dev console): no hotkeys, no focus trap, no Esc handling
+    if (isEditable(e.target) && !this.root.contains(e.target as Node)) return;
     if (e.key === 'Escape') {
       // let an open search-result list close itself first
       const t = e.target;

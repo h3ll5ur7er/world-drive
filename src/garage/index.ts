@@ -195,6 +195,38 @@ export class Garage {
     return { ok: true, message: `Aircraft rental: ${c.feeText} paid.`, planeId: c.planeId };
   }
 
+  // ── dev cheats ────────────────────────────────────────────────────────
+
+  /** Dev cheat: own every car (all upgrades fitted) and every aircraft. The car in use stays selected. */
+  devUnlockAll(): void {
+    for (const c of CARS) {
+      const cs = this.state.cars[c.id] ?? (this.state.cars[c.id] = { up: noUpgrades(), paint: c.paints[0].id });
+      for (const k of UPGRADE_KINDS) cs.up[k] = MAX_LEVEL;
+    }
+    for (const p of this.planes) if (!this.state.planes.includes(p.id)) this.state.planes.push(p.id);
+    if (!this.state.plane) this.state.plane = this.planes[0]?.id ?? '';
+    this.changed(true);
+    this.onPlaneChange?.();
+  }
+
+  /** Dev cheat: own and use a car or an aircraft without paying ('saloon', 'plane:bizjet' …). */
+  devUse(id: string): Result {
+    const t = this.resolve(id);
+    if (!t || (t.kind !== 'car' && t.kind !== 'plane')) return { ok: false, message: `Unknown car or aircraft "${id}". Cars: ${CARS.map((c) => c.id).join(', ')}. Aircraft: ${this.planes.map((p) => p.id).join(', ')}.` };
+    if (t.kind === 'car') {
+      if (!this.state.cars[t.car.id]) this.state.cars[t.car.id] = { up: noUpgrades(), paint: t.car.paints[0].id };
+      if (this.state.car === t.car.id) return { ok: true, message: `You already drive the ${t.car.name}.` };
+      this.state.car = t.car.id;
+      this.changed(true);
+      return { ok: true, message: `${t.car.name} is being delivered.` };
+    }
+    if (!this.state.planes.includes(t.plane.id)) this.state.planes.push(t.plane.id);
+    this.state.plane = t.plane.id;
+    this.changed(false);
+    this.onPlaneChange?.();
+    return { ok: true, message: `${t.plane.name} is waiting at the airport.` };
+  }
+
   // ── shop ──────────────────────────────────────────────────────────────
 
   view(): GarageView {

@@ -912,7 +912,9 @@ export class FlightModel {
             this.gammaWanted = 0;
             this.protLowered = true;
           }
-          this.altHoldOn = Math.abs(this.gammaHold) < 0.035;
+          // in the landing configuration a shallow descent is meant (a 3° glide path is 0.052 rad): hold it,
+          // do not round it to level flight
+          this.altHoldOn = Math.abs(this.gammaHold) < (this.gearPos > 0.5 && this.flapNotch >= 2 ? 0.012 : 0.035);
           if (this.altHoldOn) {
             this.gammaHold = 0;
             this.altHold = this.pos.y + this.vel.y * 1.5;
