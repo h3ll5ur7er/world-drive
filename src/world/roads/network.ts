@@ -133,6 +133,8 @@ export interface BuildOpts {
   quality: Quality;
   /** far anchors / clearance pins of the structures in the context (chainTrace.ts) */
   chainHints?: ChainHints;
+  /** roadway width of a feature measured from its street corridor (corridor.ts), 0 = class width */
+  roadWidth?: (f: RoadFeature) => number;
 }
 
 const SMALL = 0.05;
@@ -356,7 +358,7 @@ export class RoadNet {
         for (let i = 0; i + 2 < np; i += 2) area += p[i] * -p[i + 3] - p[i + 2] * -p[i + 1];
         f = { ...f, oneway: area >= 0 ? 1 : -1 };
       }
-      const style = styleFor(f);
+      const style = styleFor(f, opts.roadWidth?.(f) ?? 0);
       if (!style) continue;
       const pts: number[] = [];
       for (let i = 0; i < p.length; i += 2) {

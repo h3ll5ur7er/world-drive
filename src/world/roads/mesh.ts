@@ -746,6 +746,36 @@ export function* buildMeshesSteps(net: RoadNet, q: RoadQueries, fil: { polys: Fi
     return rows;
   }
 
+  /**
+   * Where a street changes width at a plain 2-way node (a widened piece, corridor.ts, next to one at
+   * its class width) both ribbons meet at the mean half width and taper to their own over a few
+   * metres instead of a step: factor on the half width at along-distance s, or null.
+   */
+  function widthTaper(e: Edge): ((s: number) => number) | null {
+    if (e.chain) return null;
+    const hw = e.style.hw;
+    let d0 = 0, d1 = 0, L0 = 1, L1 = 1;
+    for (const end of [0, 1]) {
+      const nd = net.nodes[end ? e.n1 : e.n0];
+      if (nd.ends.length !== 2) continue;
+      const pe = nd.ends[0] === e.id * 2 + end ? nd.ends[1] : nd.ends[0];
+      const o = net.edges[pe >> 1];
+      if (o === e || o.hidden || o.chain || o.style.kind !== 'road') continue;
+      const dh = (o.style.hw - hw) / 2;
+      if (Math.abs(dh) < 0.05) continue;
+      const L = Math.min(e.len / 2, Math.max(6, 6 * Math.abs(dh)));
+      if (end) { d1 = dh; L1 = L; } else { d0 = dh; L0 = L; }
+    }
+    if (!d0 && !d1) return null;
+    const sm = (t: number) => t * t * (3 - 2 * t);
+    return (s: number) => {
+      let h = hw;
+      if (d0 && s < L0) h += d0 * sm(1 - s / L0);
+      if (d1 && e.len - s < L1) h += d1 * sm(1 - (e.len - s) / L1);
+      return h / hw;
+    };
+  }
+
   function* emitRun(e: Edge, i0: number, i1: number): Work {
     const s = e.style;
     const isRoad = s.kind === 'road';
@@ -755,6 +785,7 @@ export function* buildMeshesSteps(net: RoadNet, q: RoadQueries, fil: { polys: Fi
     const trimA = e.trim0, trimB = e.len - e.trim1;
     const r0 = e.b0 ? e.b0.reach + 1 : -1, r1 = e.b1 ? e.len - e.b1.reach - 1 : Infinity;
     const rows = makeRows(e, i0, i1);
+    const tw = isRoad ? widthTaper(e) : null;
     const isJ = (sm: number) => sm < trimA || sm > trimB;
     const cat: Cat = isRoad ? 'ribbon' : 'path';
     /** not drawn at LOD1 at all */
@@ -775,8 +806,9 @@ export function* buildMeshesSteps(net: RoadNet, q: RoadQueries, fil: { polys: Fi
       for (let r = 0; r < nR; r++) {
         const row = rows[k + r];
         if (row.sink) pin[r] = 1; // (sunk under a dominant ribbon: no decimation there)
+        const twr = tw ? tw(row.s) : 1;
         for (let c = 0; c < m; c++) {
-          const lat = lats[c];
+          const lat = lats[c] * twr;
           const vx = row.x + row.lx * lat, vz = row.z + row.lz * lat;
           let h = H(row.seg, vx, vz);
           if (row.sink) {
@@ -796,9 +828,10 @@ export function* buildMeshesSteps(net: RoadNet, q: RoadQueries, fil: { polys: Fi
         keepAll[k + r] = 1;
         const row = rows[k + r];
         const id: number[] = [];
+        const twr = tw ? tw(row.s) : 1;
         for (let c = 0; c < m; c++) {
           const o = (r * m + c) * 3;
-          id.push(L.v(P[o], P[o + 1], P[o + 2], N[o], N[o + 1], N[o + 2], col, lats[c], row.s, s.hw, code, trimA, trimB));
+          id.push(L.v(P[o], P[o + 1], P[o + 2], N[o], N[o + 1], N[o + 2], col, lats[c] * twr, row.s, s.hw * twr, code, trimA, trimB));
         }
         ids[r] = id;
       }

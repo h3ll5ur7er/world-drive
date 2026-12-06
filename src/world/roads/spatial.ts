@@ -312,21 +312,31 @@ export class RoadQueries {
     //    a kerb it climbs); only if there is none, the lowest surface within reach (lim).
     const hh = this.gH;
     const reach = lim - 1.5 + CLIMB;
-    let top = -Infinity, lowest = Infinity, topCar = -Infinity, lowCar = Infinity;
+    // (a surface at most at the hint, i.e. at the wheel, is kept over one it would have to climb
+    //  onto: at a fork where a ramp rises over a tunnel or a lower branch, the wheel stays on its
+    //  own branch instead of following the rising one)
+    const atHint = lim - 1.5;
+    let top = -Infinity, lowest = Infinity, topCar = -Infinity, lowCar = Infinity, topIn = -Infinity, topCarIn = -Infinity;
     for (let j = 0; j < m; j++) {
       const it = gI[j];
       const h = it < nSeg ? net.heightOnSeg(it, x, z) : this.itemHeight(it, x, z);
       hh[j] = h;
       if (h !== h || h > lim) continue;
       if (h <= reach && h > top) top = h;
+      if (h <= atHint && h > topIn) topIn = h;
       if (h < lowest) lowest = h;
       if (it < nSeg) {
         const st = edges[sEdge[it]].style;
         if (st.kind === 'road' && st.drivable) {
           if (h <= reach && h > topCar) topCar = h;
+          if (h <= atHint && h > topCarIn) topCarIn = h;
           if (h < lowCar) lowCar = h;
         }
       }
+    }
+    if (lim < Infinity) {
+      if (topIn > -Infinity && top > topIn + LEVEL) top = topIn;
+      if (topCarIn > -Infinity && topCar > topCarIn + LEVEL) topCar = topCarIn;
     }
     if (top === -Infinity) top = lowest;
     // on a carriageway the car road is the surface: paths / rail / fills less than a separate
@@ -901,16 +911,31 @@ export class RoadQueries {
     for (const e of tunnels) hwT = Math.max(hwT, e.style.hw);
     for (const e of tunnels) for (let i = 0; i < e.n - 1; i++) tsegs.push(e.seg0 + i);
     // floor height and lateral distance of the nearest tunnel centreline point
+    // (the nearest tube of the last tun() call carries a drivable road / the point lies beyond a portal)
+    let tunCar = false, tunOut = false;
+    const portalSeg = new Map<number, number>(); // seg → 1: portal at its start, 2: at its end
+    for (const e of tunnels)
+      for (const end of [0, 1]) {
+        const nd = net.nodes[end ? e.n1 : e.n0];
+        const inner = nd.ends.length > 1 && nd.ends.every((q) => { const f = edges[q >> 1]; return f.hidden || f.chain === 'tunnel'; });
+        if (inner || net.joined.has(end ? e.n1 : e.n0)) continue;
+        const k = end ? e.seg0 + e.n - 2 : e.seg0;
+        portalSeg.set(k, (portalSeg.get(k) ?? 0) | (end ? 2 : 1));
+      }
     const tun = (x: number, z: number): [number, number] => {
-      let bd = Infinity, bh = NaN;
+      let bd = Infinity, bh = NaN, bk = -1, bt = 0.5;
       for (const k of tsegs) {
         const L = net.slen[k];
         let t = ((x - net.sx0[k]) * net.sdx[k] + (z - net.sz0[k]) * net.sdz[k]) / (L || 1);
         t = t < 0 ? 0 : t > 1 ? 1 : t;
         const px = net.sx0[k] + (net.sx1[k] - net.sx0[k]) * t - x, pz = net.sz0[k] + (net.sz1[k] - net.sz0[k]) * t - z;
         const d = px * px + pz * pz;
-        if (d < bd) { bd = d; bh = net.sh0[k] + (net.sh1[k] - net.sh0[k]) * t; }
+        if (d < bd) { bd = d; bh = net.sh0[k] + (net.sh1[k] - net.sh0[k]) * t; bk = k; bt = t; }
       }
+      const st = bk >= 0 ? edges[net.sEdge[bk]].style : null;
+      tunCar = st !== null && st.kind === 'road' && st.drivable;
+      const ps = bk >= 0 ? portalSeg.get(bk) ?? 0 : 0;
+      tunOut = (bt <= 0 && (ps & 1) !== 0) || (bt >= 1 && (ps & 2) !== 0);
       return [Math.sqrt(bd), bh];
     };
     const V = N + 1;
@@ -949,13 +974,13 @@ export class RoadQueries {
         if (nt - fin > 0.05) {
           noT[k] = nt;
           cut[k] = nt >= fh + TUBE_H + LID_MIN_COVER ? 1 : 2;
-          if (cut[k] === 2) thin.push(k, fh);
+          if (cut[k] === 2 && tunCar && !tunOut) thin.push(k, fh);
           any = true;
         } else if (d < hwT + cell * 1.5 && fin < fh + TUBE_H) {
           // next to the tube but low (the open cutting / approach road at a portal): no lid cell may
           // use it, or the lid would slope down onto the road as a ramp
           cut[k] = 2;
-          thin.push(k, fh);
+          if (tunCar && !tunOut) thin.push(k, fh);
         }
       }
     }
@@ -972,10 +997,11 @@ export class RoadQueries {
         const x = b.minX + i * cell, z = b.minZ + j * cell;
         tx0 = Math.min(tx0, x); tx1 = Math.max(tx1, x); tz0 = Math.min(tz0, z); tz1 = Math.max(tz1, z);
       }
-      const hi = new Set<number>(), lo = new Set<number>();
+      const hi = new Map<number, number>(), lo = new Set<number>(); // hi: vertex → lowest road over it
       for (const e of edges) {
         if (e.hidden || e.chain || e.n < 2) continue;
         const r = e.style.hw + cell * 1.5;
+        const carX = e.style.kind === 'road' && e.style.drivable;
         for (let p = 0; p + 1 < e.n; p++) {
           const ax = e.x[p], az = e.z[p], bx = e.x[p + 1], bz = e.z[p + 1];
           if (Math.max(ax, bx) < tx0 - r || Math.min(ax, bx) > tx1 + r || Math.max(az, bz) < tz0 - r || Math.min(az, bz) > tz1 + r) continue;
@@ -991,16 +1017,18 @@ export class RoadQueries {
                 const fh = thinAt.get(k);
                 if (fh === undefined) continue;
                 const d = Math.hypot(b.minX + i * cell - x, b.minZ + j * cell - z);
-                if (h >= fh + TUBE_H - 0.5) { if (d <= r) hi.add(k); }
+                // (only a car road over a car tunnel, and the lid never above the road it carries)
+                if (h >= fh + TUBE_H - 0.5 && carX && noT[k] <= h + 0.05) { if (d <= r) hi.set(k, Math.min(hi.get(k) ?? Infinity, h)); }
                 else if (d <= e.style.hw + 0.5) lo.add(k); // under a low road (an approach): keep it open
               }
           }
         }
       }
-      for (const k of hi) {
+      for (const [k, rh] of hi) {
         if (lo.has(k)) continue;
         cut[k] = 1;
-        noT[k] = Math.max(noT[k], thinAt.get(k)! + TUBE_H);
+        // up to the tube roof where the ground beside the portal is low, never above the road
+        noT[k] = Math.max(noT[k], Math.min(rh - 0.05, thinAt.get(k)! + TUBE_H));
       }
     }
     const pos: number[] = [];

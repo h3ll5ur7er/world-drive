@@ -44,7 +44,8 @@ export function laneOffset(e: GraphEdge, dir: number, lane: number, leftHand: bo
   let off: number;
   if (e.oneway || e.roundabout) {
     // lanes spread over the whole carriageway, lane 0 at the kerb of the driving side
-    const w = Math.min(3.5, (2 * e.halfWidth) / n);
+    // (wide city streets: the painted lanes are as wide as the street allows, the cars follow them)
+    const w = Math.min(7, (2 * e.halfWidth) / n);
     off = (n / 2 - 0.5 - l) * w;
   } else {
     const w = Math.min(3.5, e.halfWidth / n);

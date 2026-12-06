@@ -10,7 +10,7 @@
  *   → fillets → RoadQueries (spatial grids) → meshes.
  */
 import type * as THREE from 'three';
-import { makeGroundHit, type GroundHit, type PrismCollider, type Quality, type RoadClass, type VectorChunk } from '../../core/types';
+import { makeGroundHit, type GroundHit, type PrismCollider, type Quality, type RoadClass, type RoadFeature, type VectorChunk } from '../../core/types';
 import type { ElevationSource } from '../../data/elevation';
 import type { EdgeInput } from '../graph';
 import { buildGraphEdges } from './graphExport';
@@ -19,7 +19,8 @@ import { buildFillets, buildMeshesSteps } from './mesh';
 import { drain, runSliced, type SliceStats, type Work } from './slice';
 import type { RoadLod } from './lod';
 import { RoadNet } from './network';
-import { ROAD_CONTEXT, stitchRoads } from './stitch';
+import { ROAD_CONTEXT, stitchRoads, type StitchedRoad } from './stitch';
+import { corridorWidth } from './corridor';
 import type { ChainHints } from './chainTrace';
 import { RoadQueries } from './spatial';
 
@@ -244,12 +245,14 @@ function* buildSteps(vc: VectorChunk, elevation: ElevationSource, opts: RoadBuil
   const ctx = nb ? CONTEXT : 0;
   const stitched = nb ? stitchRoads(vc, nb, CONTEXT) : undefined;
   yield 'stitch';
+  const roadWidth = yield* streetWidths(vc, nb, stitched);
   const hm = HF_MARGIN + ctx;
   const hf = new HeightField(elevation, b.minX - hm, b.minZ - hm, b.maxX + hm, b.maxZ + hm, SIGMA_PX);
   yield 'heightField';
   const t1 = performance.now();
-  const net = new RoadNet(vc, elevation, hf, opts, stitched, ctx, true);
-  yield* net.build(vc, opts, stitched);
+  const nopts = roadWidth ? { ...opts, roadWidth } : opts;
+  const net = new RoadNet(vc, elevation, hf, nopts, stitched, ctx, true);
+  yield* net.build(vc, nopts, stitched);
   yield 'network';
   const fil = buildFillets(net);
   yield 'fillets';
@@ -285,6 +288,49 @@ function* buildSteps(vc: VectorChunk, elevation: ElevationSource, opts: RoadBuil
   rc.leftHandTraffic = opts.leftHandTraffic === true;
   rc.barriers = barriers;
   return rc;
+}
+
+/**
+ * Street widths from the building corridor (corridor.ts) for the features this chunk builds: each
+ * stitched piece is measured as the feature of the tile it comes from (the tile whose bounds hold its
+ * first segment, in stitch.ts's tile order), with that tile's data only, so every chunk agrees.
+ * (diagnostics: globalThis.__roadsSkip containing 'width' keeps the class widths)
+ */
+function* streetWidths(vc: VectorChunk, nb: VectorChunk[] | null, stitched: StitchedRoad[] | undefined): Work<((f: RoadFeature) => number) | null> {
+  const skip = (globalThis as { __roadsSkip?: string }).__roadsSkip ?? '';
+  if (skip.includes('width')) return null;
+  const tiles = [vc, ...(nb ?? []).filter((n) => n !== vc)];
+  const order = tiles.slice().sort((a, b) => a.bounds.minZ - b.bounds.minZ || a.bounds.minX - b.bounds.minX);
+  const source = (f: RoadFeature): [VectorChunk, RoadFeature] | null => {
+    if (!stitched) return [vc, f];
+    const p = f.points;
+    if (p.length < 4) return null;
+    const mx = (p[0] + p[2]) / 2, mz = (p[1] + p[3]) / 2;
+    for (const t of order) {
+      const b = t.bounds;
+      if (mx >= b.minX && mx <= b.maxX && mz >= b.minZ && mz <= b.maxZ) {
+        const g = t.roads[f.id];
+        return g && g.id === f.id && g.cls === f.cls && g.subclass === f.subclass ? [t, g] : null;
+      }
+    }
+    return null;
+  };
+  const w = new Map<RoadFeature, number>();
+  let k = 0;
+  for (const f of stitched ?? vc.roads) {
+    const s = source(f);
+    const v = s ? corridorWidth(s[0], s[1]) : 0;
+    if (v > 0) w.set(f, v);
+    if (++k % 64 === 0) yield 'widths';
+  }
+  yield 'widths';
+  // (RoadNet may pass a copy of the feature, e.g. a roundabout ring made one-way: look it up by source)
+  return (f: RoadFeature) => {
+    const v = w.get(f);
+    if (v !== undefined) return v;
+    const s = source(f);
+    return s ? corridorWidth(s[0], s[1]) : 0;
+  };
 }
 
 function edgeClass(styleKey: string): RoadClass {

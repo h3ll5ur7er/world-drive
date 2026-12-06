@@ -62,8 +62,42 @@ function mk(key: string, s: Omit<RoadStyle, 'key'>): RoadStyle {
   return st;
 }
 
-/** Style for a feature, or null if it should not be built at all. */
-export function styleFor(f: RoadFeature): RoadStyle | null {
+/**
+ * Style for a feature, or null if it should not be built at all. `width` (m): the roadway measured
+ * from the street corridor, or a dual carriageway narrowed to leave a median (corridor.ts); 0 = the
+ * class width.
+ */
+export function styleFor(f: RoadFeature, width = 0): RoadStyle | null {
+  const base = classStyle(f);
+  if (!base || !(width > 0) || Math.abs(width - 2 * base.hw) < 0.01 || base.kind !== 'road') return base;
+  return widened(base, f, width);
+}
+
+/** a road style widened to `width` m: lanes, kerb returns and corner rounding follow the width */
+function widened(base: RoadStyle, f: RoadFeature, width: number): RoadStyle {
+  const key = `${base.key}:w${Math.round(width * 10)}`;
+  const have = cache.get(key);
+  if (have) return have;
+  const ow = f.oneway !== 0;
+  let mark = base.mark;
+  if (base.mark !== 0 || (f.cls !== 'minor' && f.surface !== 'unpaved')) {
+    if (ow) {
+      const n = Math.max(1, Math.min(3, Math.round(width / 3.3)));
+      mark = MARK_EDGES | (n >= 2 ? MARK_LANES * n : 0);
+    } else mark = MARK_EDGES | (width >= 13 ? MARK_CENTRE_SOLID : MARK_CENTRE_DASH);
+  }
+  const hw = width / 2;
+  const extra = hw - base.hw;
+  return mk(key, {
+    ...base,
+    hw,
+    mark,
+    fillet: Math.min(12, base.fillet + 0.3 * extra),
+    cornerR: Math.max(base.cornerR, 1.5 * hw),
+  });
+}
+
+function classStyle(f: RoadFeature): RoadStyle | null {
   const cls = f.cls;
   const sub = f.subclass;
   const ow = f.oneway !== 0;

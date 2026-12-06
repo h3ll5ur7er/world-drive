@@ -23,8 +23,10 @@ const EPS = 1e-6;
 
 /** Lanes per direction (two-way) or in total (one-way). */
 function lanesOf(hw: number, oneway: boolean): number {
-  if (oneway) return hw < 3.4 ? 1 : hw <= 5.5 ? 2 : 3;
-  return hw >= 6.5 ? 2 : 1;
+  // (city streets widened from their building corridor, corridor.ts, reach 4 lanes per direction)
+  // one-way: as many lanes as are painted (classes.ts paints at most 3 on a one-way street)
+  if (oneway) return hw < 3.4 ? 1 : hw < 4.4 ? 2 : 3;
+  return hw >= 13 ? 4 : hw >= 9.5 ? 3 : hw >= 6.5 ? 2 : 1;
 }
 
 /** Plausible cruising speed, m/s. */
