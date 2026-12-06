@@ -131,6 +131,7 @@ reach it on a phone: it has one-tap buttons), or type `cheat('money 50000')` /
 | `school`, `skip`, `skip landing` | start the flight lesson, skip a step, jump to the landing |
 | `exam` | take the driving test again |
 | `time <0-24>`, `stats [on\|off]` | time of day, performance overlay |
+| `cam <height> [back] [heading]`, `cam off` | drone view of where you are |
 | `reset yes` | delete the save and reload |
 
 ## Running locally

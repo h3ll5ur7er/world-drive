@@ -129,6 +129,11 @@ class Game {
   private dev = new DevConsole();
   /** start the flight school as soon as an airport is in range (set while travelling to one); performance.now() deadline */
   private schoolWanted = 0;
+  /**
+   * dev: drone camera replacing the player's view (the `cam` cheat, survey screenshots). `pos` and `look` are
+   * metres from the player in world axes (+X east, +Y up, +Z south), or absolute world coordinates with `abs`.
+   */
+  devCam: { pos: [number, number, number]; look: [number, number, number]; abs?: boolean } | null = null;
   /** dev cheat: passengers never complain */
   private happyPassengers = false;
   private statsOn = new URLSearchParams(location.search).has('stats');
@@ -828,6 +833,29 @@ class Game {
         },
       },
       {
+        name: 'cam',
+        args: 'off | <height> [back] [heading]',
+        help: 'Drone view: metres above the player, metres behind, compass direction it looks in (default: the way you face).',
+        quick: [
+          { label: 'Drone view', line: 'cam 60 90' },
+          { label: 'Normal view', line: 'cam off' },
+        ],
+        run: (a) => {
+          if (!a.length || a[0] === 'off') {
+            this.devCam = null;
+            return 'Normal view.';
+          }
+          const s = live();
+          const height = Number(a[0]);
+          const back = a[1] === undefined ? height * 1.5 : Number(a[1]);
+          if (!Number.isFinite(height) || !Number.isFinite(back)) throw new Error('Usage: cam off | cam <height> [back] [heading]');
+          FWD.set(0, 0, -1).applyQuaternion(s.vehicle.telemetry.quaternion);
+          const h = a[2] === undefined ? Math.atan2(FWD.x, -FWD.z) : (Number(a[2]) * Math.PI) / 180;
+          this.devCam = { pos: [-Math.sin(h) * back, height, Math.cos(h) * back], look: [0, 0, 0] };
+          return `Drone view from ${height} m up, ${back} m back.`;
+        },
+      },
+      {
         name: 'stats',
         args: '[on|off]',
         help: 'Performance overlay.',
@@ -1248,6 +1276,14 @@ class Game {
     // the aircraft: parked on its stand, or flown by the player (then it also owns the camera)
     const air = flying && fl.aircraft ? fl.aircraft.telemetry.position : null;
     guard('flight', () => fl.update(dt, air ?? (s.onFoot ? s.walker.position : tel.position), paused));
+    const dc = this.devCam;
+    if (dc) {
+      const o = dc.abs ? ORIGIN : (air ?? (s.onFoot ? s.walker.position : tel.position));
+      this.camera.position.set(o.x + dc.pos[0], o.y + dc.pos[1], o.z + dc.pos[2]);
+      this.camera.up.set(0, 1, 0);
+      this.camera.lookAt(o.x + dc.look[0], o.y + dc.look[1], o.z + dc.look[2]);
+      s.car.setInteriorView(false);
+    }
     if (air && s.ready && !paused) {
       if (!s.carStowed && air.distanceTo(tel.position) > 1500) this.stowCar(s);
       if (!this.starting && Math.hypot(air.x, air.z) > FLIGHT_REFRAME_DISTANCE) void this.travelByAir(fl.snapshot(false), null);
@@ -1498,6 +1534,7 @@ class Game {
 }
 
 const FWD = new THREE.Vector3();
+const ORIGIN = new THREE.Vector3();
 const DOOR = new THREE.Vector3();
 
 /** Driver input for an unattended car: everything released, handbrake on. */
