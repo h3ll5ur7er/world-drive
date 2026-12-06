@@ -916,6 +916,7 @@ export class RoadQueries {
     const V = N + 1;
     const noT = new Float32Array(V * V);
     const cut = new Uint8Array(V * V); // 1 = lowered by a tunnel, 2 = lowered but not enough cover
+    const thin: number[] = []; // [vertex, floor height] of lowered vertices with too little cover
     const es = net.es;
     let any = false;
     // water polygons near the tunnels (bounding boxes)
@@ -948,15 +949,60 @@ export class RoadQueries {
         if (nt - fin > 0.05) {
           noT[k] = nt;
           cut[k] = nt >= fh + TUBE_H + LID_MIN_COVER ? 1 : 2;
+          if (cut[k] === 2) thin.push(k, fh);
           any = true;
         } else if (d < hwT + cell * 1.5 && fin < fh + TUBE_H) {
           // next to the tube but low (the open cutting / approach road at a portal): no lid cell may
           // use it, or the lid would slope down onto the road as a ramp
           cut[k] = 2;
+          thin.push(k, fh);
         }
       }
     }
     if (!any) return;
+    // an at-grade road crossing over the tube where the cover is thin (typically right at a portal)
+    // stands on a lid, not over the open cutting (else its verges drop into the cutting as a wall
+    // across the tube)
+    if (thin.length) {
+      const thinAt = new Map<number, number>();
+      for (let q = 0; q < thin.length; q += 2) thinAt.set(thin[q], thin[q + 1]);
+      let tx0 = Infinity, tz0 = Infinity, tx1 = -Infinity, tz1 = -Infinity;
+      for (const k of thinAt.keys()) {
+        const i = k % V, j = (k - i) / V;
+        const x = b.minX + i * cell, z = b.minZ + j * cell;
+        tx0 = Math.min(tx0, x); tx1 = Math.max(tx1, x); tz0 = Math.min(tz0, z); tz1 = Math.max(tz1, z);
+      }
+      const hi = new Set<number>(), lo = new Set<number>();
+      for (const e of edges) {
+        if (e.hidden || e.chain || e.n < 2) continue;
+        const r = e.style.hw + cell * 1.5;
+        for (let p = 0; p + 1 < e.n; p++) {
+          const ax = e.x[p], az = e.z[p], bx = e.x[p + 1], bz = e.z[p + 1];
+          if (Math.max(ax, bx) < tx0 - r || Math.min(ax, bx) > tx1 + r || Math.max(az, bz) < tz0 - r || Math.min(az, bz) > tz1 + r) continue;
+          const L = Math.hypot(bx - ax, bz - az);
+          const m = Math.max(1, Math.ceil(L / (cell * 0.5)));
+          for (let t = 0; t <= m; t++) {
+            const x = ax + ((bx - ax) * t) / m, z = az + ((bz - az) * t) / m, h = e.h[p] + ((e.h[p + 1] - e.h[p]) * t) / m;
+            const i0 = Math.max(0, Math.floor((x - r - b.minX) / cell)), i1 = Math.min(N, Math.ceil((x + r - b.minX) / cell));
+            const j0 = Math.max(0, Math.floor((z - r - b.minZ) / cell)), j1 = Math.min(N, Math.ceil((z + r - b.minZ) / cell));
+            for (let j = j0; j <= j1; j++)
+              for (let i = i0; i <= i1; i++) {
+                const k = j * V + i;
+                const fh = thinAt.get(k);
+                if (fh === undefined) continue;
+                const d = Math.hypot(b.minX + i * cell - x, b.minZ + j * cell - z);
+                if (h >= fh + TUBE_H - 0.5) { if (d <= r) hi.add(k); }
+                else if (d <= e.style.hw + 0.5) lo.add(k); // under a low road (an approach): keep it open
+              }
+          }
+        }
+      }
+      for (const k of hi) {
+        if (lo.has(k)) continue;
+        cut[k] = 1;
+        noT[k] = Math.max(noT[k], thinAt.get(k)! + TUBE_H);
+      }
+    }
     const pos: number[] = [];
     const tris: number[] = [];
     const P = (i: number, j: number) => {

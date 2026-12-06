@@ -369,4 +369,23 @@ describe('long bridges and tunnels across chunks', () => {
     expect(h).toBeLessThan(400 + 4);
     rc.dispose();
   });
+  it('a road crossing a tunnel right at its portal (thin cover) stands on a lid, not over the open cutting', async () => {
+    const xc = (b0.minX + b0.maxX) / 2;
+    const x0 = xc - 300, x1 = xc + 300;
+    // a hill between the portals: a 4.2 m step up right after each portal, a gentle stretch, then 25 % up to a top 40 m up
+    const f = (d: number) => (d < 0 ? 0 : d < 8 ? (4.2 * d) / 8 : d < 40 ? 4.2 + 0.01 * (d - 8) : Math.min(40, 4.52 + 0.25 * (d - 40)));
+    const es = makeElevation((x) => 500 + Math.min(f(x - x0), f(x1 - x)));
+    const xr = x0 + 14.3; // ground ≈ 504.3: less than tube + LID_MIN_COVER above the floor (≈ 498.9)
+    const w = world([
+      { cls: 'primary', pts: [x0 - 300, cz, x0, cz] },
+      { cls: 'primary', brunnel: 'tunnel', pts: [x0, cz, x1, cz] },
+      { cls: 'primary', pts: [x1, cz, x1 + 300, cz] },
+      { cls: 'minor', pts: [xr, cz - 200, xr, cz + 200] },
+    ]);
+    const { rc } = await build(w, es, T0.x);
+    const floor = chainH(rc, xr, cz);
+    expect(floor).toBeLessThan(500.5);
+    expect(rc.lidHeight!(xr, cz)).toBeGreaterThan(floor + 4.9);
+    rc.dispose();
+  });
 });

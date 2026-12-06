@@ -47,6 +47,13 @@ const DECIM_H = 0.012;
 /** drawn strips (not the physical ones) drop outer-edge split points where the ground along the edge bends less than this */
 const VIS_TOL = 0.01;
 
+/** the surface the strip ends on: the terrain, or the lid over a covered tunnel cutting */
+function groundOrLid(q: RoadQueries, x: number, z: number): number {
+  const g = q.groundAt(x, z);
+  const l = q.lidHeight(x, z);
+  return l === l && !(l < g) ? l : g;
+}
+
 export interface ShoulderRow {
   x: number;
   z: number;
@@ -132,7 +139,7 @@ export function* buildShouldersSteps(net: RoadNet, q: RoadQueries, opts: Shoulde
       ep.rail = h - hh > RAIL_EXCESS;
       return ep;
     }
-    const G = (s: number) => q.groundAt(px + ux * s, pz + uz * s);
+    const G = (s: number) => groundOrLid(q, px + ux * s, pz + uz * s);
     const g0 = G(0.1);
     if (g0 !== g0) { ep.cov = true; return ep; }
     const gm = G(W_MIN);
@@ -237,7 +244,7 @@ export function* buildShouldersSteps(net: RoadNet, q: RoadQueries, opts: Shoulde
       const ox = oax + (ocx - oax) * t, oz = oaz + (ocz - oaz) * t;
       let oh = oah + (och - oah) * t;
       if (onGround && t > 0 && t < 1) {
-        const g = q.groundAt(ox, oz);
+        const g = groundOrLid(q, ox, oz);
         if (g === g) oh = g;
       }
       op.push(t, ox, oz, oh);
