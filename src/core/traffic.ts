@@ -55,7 +55,15 @@ const LEFT_HAND_BOXES: readonly (readonly [number, number, number, number])[] = 
   [-61.4, 1.2, -54.0, 8.6], // Guyana, Suriname
 ];
 
+/** Shenzhen (right-hand traffic) inside the Hong Kong box: north-west of Deep Bay, and north of the Sham Chun river. */
+function isShenzhen(lat: number, lon: number): boolean {
+  if (lon < 113.8 || lon > 114.45 || lat < 22.4 || lat > 22.57) return false;
+  if (lon < 114.07) return lat > 22.44 + ((lon - 113.9) / 0.17) * 0.09;
+  return lat > 22.535 + Math.max(0, lon - 114.16) * 0.3;
+}
+
 export function isLeftHandTraffic(lat: number, lon: number): boolean {
+  if (isShenzhen(lat, lon)) return false;
   for (const b of LEFT_HAND_BOXES) {
     if (lon >= b[0] && lon <= b[2] && lat >= b[1] && lat <= b[3]) return true;
   }

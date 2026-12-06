@@ -20,7 +20,15 @@ export interface DemTile {
   data: Float32Array;
   min: number;
   max: number;
+  /** set when the tile was made from a coarser zoom level (the server has no data this deep): that zoom, or -1 for open sea */
+  from?: number;
 }
+
+/** A tile the server does not have (HTTP 404): no data at this zoom level, or open sea. */
+export class DemMissingError extends Error {}
+
+/** tiles the server said it does not have, so nobody asks again */
+const missing = new Set<string>();
 
 let scratchCanvas: OffscreenCanvas | HTMLCanvasElement | null = null;
 let scratchCtx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null = null;
@@ -52,7 +60,13 @@ export function decodeTerrarium(rgba: Uint8ClampedArray | Uint8Array, out?: Floa
 export async function fetchDemTile(z: number, x: number, y: number, signal?: AbortSignal): Promise<DemTile> {
   const n = 2 ** z;
   const xx = ((x % n) + n) % n;
+  const key = tileKey(z, xx, y);
+  if (missing.has(key)) throw new DemMissingError(`DEM ${z}/${x}/${y}: HTTP 404`);
   const res = await fetch(fillUrl(SOURCES.elevation.url, z, xx, y), { signal });
+  if (res.status === 404) {
+    missing.add(key);
+    throw new DemMissingError(`DEM ${z}/${x}/${y}: HTTP 404`);
+  }
   if (!res.ok) throw new Error(`DEM ${z}/${x}/${y}: HTTP ${res.status}`);
   const bytes = new Uint8Array(await res.arrayBuffer());
   const { size, data } = decodeDemBytes(bytes) ?? (await decodeDemViaCanvas(bytes));
@@ -124,6 +138,218 @@ function despike(h: Float32Array, size: number): void {
     }
 }
 
+// ───────────── tiles from a coarser zoom level ─────────────
+//
+// The server only has the deepest zoom levels where a detailed national elevation model exists (most of Europe,
+// North America, Japan, Australia …). Everywhere else the data ends at zoom 12: the global 30 m surface model,
+// which includes roofs and tree tops. A missing tile is therefore made from its ancestor: cut out, cleaned of
+// buildings (where it is a surface model) and enlarged smoothly.
+
+/** do not go further up than this for an ancestor: nothing there means open sea */
+const FALLBACK_MIN_ZOOM = 9;
+/** up to this zoom the data is the global surface model (roofs, tree tops) rather than bare ground */
+const SURFACE_MODEL_ZOOM = 12;
+/** ancestor pixels read around the cut-out, so that neighbouring tiles compute the same values at their common border */
+const FALLBACK_MARGIN = 16;
+/** half the width (m) of what counts as "a building, not a hill" in a surface model */
+const OPEN_RADIUS_M = 70;
+/** how much (m) of the height above the cleaned surface is kept: enough for embankments, causeways and quays */
+const OPEN_KEEP = 2.5;
+
+const ancestors = new Map<string, Promise<DemTile | null>>();
+
+/** An ancestor tile (cached, a few are kept); null if the server has none. */
+function ancestorTile(z: number, x: number, y: number): Promise<DemTile | null> {
+  const n = 2 ** z;
+  if (y < 0 || y >= n) return Promise.resolve(null);
+  const xx = ((x % n) + n) % n;
+  const key = tileKey(z, xx, y);
+  let p = ancestors.get(key);
+  if (p) {
+    // most recently used last
+    ancestors.delete(key);
+    ancestors.set(key, p);
+    return p;
+  }
+  p = fetchDemTile(z, xx, y).catch((err) => {
+    if (err instanceof DemMissingError) return null;
+    ancestors.delete(key);
+    throw err;
+  });
+  ancestors.set(key, p);
+  if (ancestors.size > 12) ancestors.delete(ancestors.keys().next().value!);
+  return p;
+}
+
+function minMaxFilter(src: Float32Array, side: number, r: number, max: boolean): Float32Array {
+  const tmp = new Float32Array(src.length);
+  const out = new Float32Array(src.length);
+  for (let pass = 0; pass < 2; pass++) {
+    const a = pass ? tmp : src;
+    const b = pass ? out : tmp;
+    const step = pass ? side : 1;
+    for (let j = 0; j < side; j++)
+      for (let i = 0; i < side; i++) {
+        const k = pass ? i : j; // the fixed coordinate
+        const t = pass ? j : i; // the one the window runs along
+        const base = pass ? k : k * side;
+        let v = a[base + t * step];
+        const lo = t - r < 0 ? 0 : t - r;
+        const hi = t + r >= side ? side - 1 : t + r;
+        for (let q = lo; q <= hi; q++) {
+          const w = a[base + q * step];
+          if (max ? w > v : w < v) v = w;
+        }
+        b[base + t * step] = v;
+      }
+  }
+  return out;
+}
+
+function blur121(h: Float32Array, side: number): void {
+  const tmp = new Float32Array(h.length);
+  for (let pass = 0; pass < 2; pass++) {
+    const a = pass ? tmp : h;
+    const b = pass ? h : tmp;
+    const step = pass ? side : 1;
+    for (let k = 0; k < side; k++) {
+      const base = pass ? k : k * side;
+      for (let t = 0; t < side; t++) {
+        const c = a[base + t * step];
+        const l = t > 0 ? a[base + (t - 1) * step] : c;
+        const r = t < side - 1 ? a[base + (t + 1) * step] : c;
+        b[base + t * step] = (l + 2 * c + r) * 0.25;
+      }
+    }
+  }
+}
+
+/**
+ * Enlarge a square cut-out of a coarser tile `factor` times.
+ *
+ * `region` is `side`×`side` pixels: the wanted area plus `margin` pixels all round. The result covers the wanted
+ * area only, at (side − 2·margin)·factor pixels per side. With `openRadius` > 0 (pixels) the cut-out is first
+ * cleaned of everything narrower than 2·openRadius+1 pixels that stands above its surroundings (buildings, trees:
+ * a morphological opening, of which `OPEN_KEEP` metres are kept) and smoothed. The enlargement is a cubic B-spline:
+ * smooth, without overshoot.
+ *
+ * Every output value depends only on the pixels within 2·openRadius + 4 of it, so two neighbouring cut-outs (with
+ * a margin at least that wide) agree exactly along their common border.
+ */
+export function enlargeDem(region: Float32Array, side: number, margin: number, factor: number, openRadius = 0): Float32Array {
+  let h = region;
+  if (openRadius > 0) {
+    const opened = minMaxFilter(minMaxFilter(region, side, openRadius, false), side, openRadius, true);
+    h = new Float32Array(region.length);
+    for (let i = 0; i < h.length; i++) {
+      const d = region[i] - opened[i];
+      h[i] = opened[i] + OPEN_KEEP * (1 - Math.exp(-d / OPEN_KEEP));
+    }
+    blur121(h, side);
+    blur121(h, side);
+  }
+  const inner = side - 2 * margin;
+  const n = inner * factor;
+  // per output index: first of the four source pixels, and their weights
+  const idx = new Int32Array(n);
+  const wt = new Float32Array(n * 4);
+  for (let i = 0; i < n; i++) {
+    const u = (i + 0.5) / factor - 0.5 + margin;
+    const i0 = Math.floor(u);
+    const t = u - i0;
+    idx[i] = i0 - 1;
+    const t2 = t * t;
+    const t3 = t2 * t;
+    wt[i * 4] = (1 - 3 * t + 3 * t2 - t3) / 6;
+    wt[i * 4 + 1] = (4 - 6 * t2 + 3 * t3) / 6;
+    wt[i * 4 + 2] = (1 + 3 * t + 3 * t2 - 3 * t3) / 6;
+    wt[i * 4 + 3] = t3 / 6;
+  }
+  // rows first (side × n), then columns
+  const rows = new Float32Array(side * n);
+  for (let j = 0; j < side; j++) {
+    const o = j * side;
+    for (let i = 0; i < n; i++) {
+      const a = o + idx[i];
+      rows[j * n + i] = h[a] * wt[i * 4] + h[a + 1] * wt[i * 4 + 1] + h[a + 2] * wt[i * 4 + 2] + h[a + 3] * wt[i * 4 + 3];
+    }
+  }
+  const out = new Float32Array(n * n);
+  for (let j = 0; j < n; j++) {
+    const a = idx[j] * n;
+    const w0 = wt[j * 4];
+    const w1 = wt[j * 4 + 1];
+    const w2 = wt[j * 4 + 2];
+    const w3 = wt[j * 4 + 3];
+    for (let i = 0; i < n; i++) out[j * n + i] = rows[a + i] * w0 + rows[a + n + i] * w1 + rows[a + 2 * n + i] * w2 + rows[a + 3 * n + i] * w3;
+  }
+  return out;
+}
+
+/**
+ * A tile the server does not have, made from the nearest ancestor that exists. `pixelSize` is the size of one
+ * pixel of the wanted tile in metres. Flat sea level if there is no ancestor either.
+ */
+async function fallbackDemTile(z: number, x: number, y: number, pixelSize: number): Promise<DemTile> {
+  const ts = SOURCES.elevation.tileSize;
+  for (let dz = 1; z - dz >= FALLBACK_MIN_ZOOM; dz++) {
+    const pz = z - dz;
+    const f = 2 ** dz;
+    const inner = ts / f;
+    const px = Math.floor(x / f);
+    const py = Math.floor(y / f);
+    const own = await ancestorTile(pz, px, py);
+    if (!own) continue;
+    const m = FALLBACK_MARGIN;
+    const side = inner + 2 * m;
+    // top-left of the cut-out in the ancestor zoom's global pixel grid
+    const g0x = x * inner - m;
+    const g0y = y * inner - m;
+    const tx0 = Math.floor(g0x / ts);
+    const ty0 = Math.floor(g0y / ts);
+    const tx1 = Math.floor((g0x + side - 1) / ts);
+    const ty1 = Math.floor((g0y + side - 1) / ts);
+    const around = new Map<string, DemTile | null>();
+    const jobs: Promise<void>[] = [];
+    for (let ty = ty0; ty <= ty1; ty++)
+      for (let tx = tx0; tx <= tx1; tx++)
+        jobs.push(
+          ancestorTile(pz, tx, ty)
+            .catch(() => null)
+            .then((t) => void around.set(tx + '/' + ty, t)),
+        );
+    await Promise.all(jobs);
+    const region = new Float32Array(side * side);
+    for (let j = 0; j < side; j++) {
+      const gy = g0y + j;
+      const ty = Math.floor(gy / ts);
+      for (let i = 0; i < side; i++) {
+        const gx = g0x + i;
+        const tx = Math.floor(gx / ts);
+        const t = around.get(tx + '/' + ty);
+        if (t) region[j * side + i] = t.data[(gy - ty * ts) * ts + (gx - tx * ts)];
+        else {
+          // a neighbour that is missing: repeat the edge of our own ancestor
+          const cx = Math.min(ts - 1, Math.max(0, gx - px * ts));
+          const cy = Math.min(ts - 1, Math.max(0, gy - py * ts));
+          region[j * side + i] = own.data[cy * ts + cx];
+        }
+      }
+    }
+    const r = pz <= SURFACE_MODEL_ZOOM ? Math.max(2, Math.min(5, Math.round(OPEN_RADIUS_M / (pixelSize * f)))) : 0;
+    const data = enlargeDem(region, side, m, f, r);
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = 0; i < data.length; i++) {
+      const v = data[i];
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+    return { z, x, y, size: ts, data, min, max, from: pz };
+  }
+  return { z, x, y, size: ts, data: new Float32Array(ts * ts), min: 0, max: 0, from: -1 };
+}
+
 /** Offsets (unit disc) for the smooth-height kernel: centre + two rings. */
 const SMOOTH_TAPS: [number, number, number][] = (() => {
   const taps: [number, number, number][] = [[0, 0, 2]];
@@ -154,6 +380,8 @@ export class ElevationSource {
   private lastTx = -1;
   private lastTy = -1;
   private lastTile: DemTile | null = null;
+  /** coarsest zoom a loaded tile had to be made from (the own zoom if the server had them all; -1 = open sea) */
+  coarsestZoom: number;
 
   constructor(frame: GeoFrame, zoom: number = SOURCES.elevation.maxZoom) {
     this.frame = frame;
@@ -161,6 +389,19 @@ export class ElevationSource {
     this.tileSize = SOURCES.elevation.tileSize;
     this.pxPerMerc = 2 ** zoom * this.tileSize;
     this.pixelSize = frame.scale / this.pxPerMerc;
+    this.coarsestZoom = zoom;
+  }
+
+  /** The tile from the server, or made from a coarser zoom level where the server has none this deep. */
+  private async load(tx: number, ty: number): Promise<DemTile> {
+    try {
+      return await fetchDemTile(this.zoom, tx, ty);
+    } catch (err) {
+      if (!(err instanceof DemMissingError) || this.zoom <= FALLBACK_MIN_ZOOM) throw err;
+    }
+    const t = await fallbackDemTile(this.zoom, tx, ty, this.pixelSize);
+    if (t.from !== undefined && t.from < this.coarsestZoom) this.coarsestZoom = t.from;
+    return t;
   }
 
   /** Load (or return cached) DEM tile. Resolves null if the tile could not be loaded. */
@@ -170,7 +411,7 @@ export class ElevationSource {
     if (have) return Promise.resolve(have);
     let p = this.pending.get(key);
     if (!p) {
-      p = fetchDemTile(this.zoom, tx, ty)
+      p = this.load(tx, ty)
         .then((t) => {
           this.tiles.set(key, t);
           this.pending.delete(key);

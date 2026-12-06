@@ -397,7 +397,10 @@ export class World implements GroundSampler {
     await warm;
     onProgress(0.35, 'Building roads and terrain…');
     await this.buildChunk(tx, ty);
-    if (!this.chunks.has(ckey(tx, ty))) throw new Error('Could not load map data for this location.');
+    if (!this.chunks.has(ckey(tx, ty)))
+      throw new Error(
+        this.elevation.hasTile(tx, ty) ? 'Could not load map data for this location.' : 'Could not load elevation data for this location.',
+      );
     onProgress(0.7, 'Building surroundings…');
     // the quadrant the player is closest to, so nearby streets exist right away
     const sx = x - b.minX > this.tileSize / 2 ? 1 : -1;
