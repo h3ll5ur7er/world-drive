@@ -36,7 +36,7 @@ function makeElevation(demH: (x: number, z: number) => number): ElevationSource 
   return es;
 }
 
-interface Spec { cls: RoadClass; pts: number[]; brunnel?: 'bridge' | 'tunnel' }
+interface Spec { cls: RoadClass; pts: number[]; brunnel?: 'bridge' | 'tunnel'; layer?: number }
 
 /** the world's features cut into tiles (tile + 1.56 % buffer, as the tile server does) */
 function world(all: Spec[], water: number[][] = [], jitter = 0) {
@@ -61,7 +61,7 @@ function world(all: Spec[], water: number[][] = [], jitter = 0) {
       if (pts.length >= 4)
         roads.push({
           id: roads.length, cls: s.cls, subclass: '', brunnel: s.brunnel ?? 'none', oneway: 0, ramp: false,
-          layer: s.brunnel === 'bridge' ? 1 : s.brunnel === 'tunnel' ? -1 : 0, surface: 'paved', name: '', points: Float32Array.from(pts),
+          layer: s.layer ?? (s.brunnel === 'bridge' ? 1 : s.brunnel === 'tunnel' ? -1 : 0), surface: 'paved', name: '', points: Float32Array.from(pts),
         });
     }
     const wa: AreaFeature[] = water.map((r, i) => ({ id: i, cls: 'river', subclass: '', polygons: [[Float32Array.from(r)]] }));
@@ -386,6 +386,43 @@ describe('long bridges and tunnels across chunks', () => {
     const floor = chainH(rc, xr, cz);
     expect(floor).toBeLessThan(500.5);
     expect(rc.lidHeight!(xr, cz)).toBeGreaterThan(floor + 4.9);
+    rc.dispose();
+  });
+  it('a deck bent by deck sharing / stacking carries the ramp that joins it (no step at the junction)', async () => {
+    const xc = (b0.minX + b0.maxX) / 2;
+    const es = makeElevation(() => 400);
+    const w = world([
+      // lower viaduct along x (layer 1) and the upper one right on top of it (layer 2)
+      { cls: 'primary', pts: [xc - 700, cz, xc - 400, cz] },
+      { cls: 'primary', brunnel: 'bridge', pts: [xc - 400, cz, xc + 400, cz] },
+      { cls: 'primary', pts: [xc + 400, cz, xc + 700, cz] },
+      { cls: 'motorway', pts: [xc - 700, cz + 0.5, xc - 380, cz + 0.5] },
+      { cls: 'motorway', brunnel: 'bridge', layer: 2, pts: [xc - 380, cz + 0.5, xc + 20.3, cz + 0.5, xc + 380, cz + 0.5] },
+      { cls: 'motorway', pts: [xc + 380, cz + 0.5, xc + 700, cz + 0.5] },
+      // a ramp leaving the upper deck at xc + 20.3 down to the ground to the south
+      { cls: 'motorway', brunnel: 'bridge', layer: 2, pts: [xc + 20.3, cz + 0.5, xc + 20.3, cz + 200] },
+      { cls: 'motorway', pts: [xc + 20.3, cz + 200, xc + 20.3, cz + 400] },
+    ]);
+    const { rc } = await build(w, es, T0.x);
+    const net = (rc as any).net as RoadNet;
+    // the junction node: every structure edge ending there has the same height
+    const nd = net.nodes.findIndex((n) => Math.hypot(n.x - (xc + 20.3), n.z - (cz + 0.5)) < 0.5);
+    expect(nd).toBeGreaterThanOrEqual(0);
+    // a deck bend on the through edges only (as stackDecks / shareDecks make), then the node pass
+    const chainEdges = net.edges.filter((e) => e.chain && !e.hidden);
+    const before = new Map(chainEdges.map((e) => [e, Float64Array.from(e.h)]));
+    const ramp = net.nodes[nd].ends.map((r) => net.edges[r >> 1]).find((e) => Math.abs(e.x[e.n - 1] - e.x[0]) < 1)!;
+    for (const r of net.nodes[nd].ends) {
+      const e = net.edges[r >> 1];
+      if (e !== ramp) for (let i = 0; i < e.n; i++) e.h[i] += 3;
+    }
+    (net as any).nodeConsistent(chainEdges, before, new Map());
+    const hs = net.nodes[nd].ends.map((r) => { const e = net.edges[r >> 1]; return r & 1 ? e.h[e.n - 1] : e.h[0]; });
+    expect(hs.length).toBeGreaterThanOrEqual(3);
+    expect(Math.max(...hs) - Math.min(...hs)).toBeLessThan(0.01);
+    // the ramp rose with the deck at the junction and is back on its own profile 100 m on
+    expect(ramp.h[0] - before.get(ramp)![0]).toBeGreaterThan(2.9);
+    expect(Math.abs(ramp.h[ramp.n - 1] - before.get(ramp)![ramp.n - 1])).toBeLessThan(0.01);
     rc.dispose();
   });
 });

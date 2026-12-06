@@ -962,8 +962,15 @@ export class RoadNet {
       // profile bent, inside the span only.
       if (e.chain === 'tunnel' && surfaceH && this.deepTunnel(e, surfaceH)) continue;
     }
-    this.shareDecks(chainEdges, anchorDist);
-    this.stackDecks(chainEdges, anchorDist);
+    {
+      // deck sharing / stacking bend single edges; make the bends agree at every node (a ramp or a
+      // continuing edge follows, an anchor stays put) so they never leave a step at a junction
+      const before = new Map<Edge, Float64Array>();
+      for (const e of chainEdges) before.set(e, Float64Array.from(e.h));
+      this.shareDecks(chainEdges, anchorDist);
+      this.stackDecks(chainEdges, anchorDist);
+      this.nodeConsistent(chainEdges, before, anchorH);
+    }
     yield 'net:chains';
     // ramp the approaches down to the lowered portal anchors (graph distance, ≤ 10 %)
     if (portalDrop.size) {
@@ -1150,15 +1157,68 @@ export class RoadNet {
    * roughly parallel, higher OSM layer) is kept at least STACK_GAP above it, faded in over
    * STACK_FADE of graph distance from its own anchors. The lower deck is never moved.
    */
+  /**
+   * Edge-local height changes (e.h − before) made consistent at the nodes: the change at a node is the
+   * largest change of a structure edge ending there (0 at anchors, at nodes with an ordinary road and
+   * where no edge changed), and every edge blends from its own change to the node's over
+   * NODE_BLEND (at most half its length) from that end. Edges without a change of their own follow
+   * too, so ramps rise / fall with the deck they join.
+   */
+  private nodeConsistent(chainEdges: Edge[], before: Map<Edge, Float64Array>, anchorH: Map<number, number>): void {
+    const NODE_BLEND = 100;
+    const nodes = this.nodes, edges = this.edges;
+    const delta = new Map<Edge, Float64Array>();
+    let any = false;
+    for (const e of chainEdges) {
+      const b = before.get(e)!;
+      const d = new Float64Array(e.n);
+      for (let i = 0; i < e.n; i++) { d[i] = e.h[i] - b[i]; if (Math.abs(d[i]) > 1e-6) any = true; }
+      delta.set(e, d);
+    }
+    if (!any) return;
+    const nodeD = new Map<number, number>();
+    const at = (nid: number): number => {
+      let v = nodeD.get(nid);
+      if (v !== undefined) return v;
+      const nd = nodes[nid];
+      let best = 0, fixed = anchorH.has(nid);
+      if (!fixed)
+        for (const r of nd.ends) {
+          const f = edges[r >> 1];
+          if (f.hidden) continue;
+          const df = delta.get(f);
+          if (!df) { fixed = true; break; } // an ordinary road (or a pier) meets here
+          const x = r & 1 ? df[f.n - 1] : df[0];
+          if (Math.abs(x) > Math.abs(best)) best = x;
+        }
+      v = fixed ? 0 : best;
+      nodeD.set(nid, v);
+      return v;
+    };
+    for (const e of chainEdges) {
+      const d = delta.get(e)!;
+      const b = before.get(e)!;
+      const F = Math.max(1e-3, Math.min(NODE_BLEND, e.len / 2));
+      const n0 = nodes[e.n0].clip ? d[0] : at(e.n0), n1 = nodes[e.n1].clip ? d[e.n - 1] : at(e.n1);
+      const c0 = n0 - d[0], c1 = n1 - d[e.n - 1];
+      if (Math.abs(c0) < 1e-6 && Math.abs(c1) < 1e-6) continue;
+      for (let i = 0; i < e.n; i++) {
+        const w = (q: number) => { if (q >= F) return 0; const t = 1 - q / F; return t * t * (3 - 2 * t); };
+        e.h[i] = b[i] + d[i] + c0 * w(e.s[i]) + c1 * w(e.len - e.s[i]);
+      }
+    }
+  }
+
   private stackDecks(chainEdges: Edge[], anchorDist: Map<Edge, Float64Array>): void {
     const edges = this.edges, grid = this.grid;
-    const STACK_GAP = 5.5, STACK_FADE = 140;
+    const STACK_GAP = 5.5, STACK_FADE = 140, STACK_G = 0.05;
     const ups = chainEdges.filter((e) => e.chain === 'bridge' && e.style.kind !== 'path' && e.n >= 2).sort((a, b) => a.layer - b.layer || cmpEdge(a, b));
     if (ups.length < 2 || ups[0].layer === ups[ups.length - 1].layer) return;
     const seen = new Int32Array(this.nSeg);
     let stamp = 0;
     for (const e of ups) {
       const nearD = anchorDist.get(e);
+      const lift = new Float64Array(e.n);
       for (let i = 0; i < e.n; i++) {
         const x = e.x[i], z = e.z[i];
         let j0 = i, j1 = i;
@@ -1187,8 +1247,13 @@ export class RoadNet {
         });
         if (need <= e.h[i]) continue;
         const t = Math.min(1, (nearD ? nearD[i] : Infinity) / STACK_FADE);
-        e.h[i] += (need - e.h[i]) * t * t * (3 - 2 * t);
+        lift[i] = (need - e.h[i]) * t * t * (3 - 2 * t);
       }
+      // grade-limited envelope along the edge: where the lower deck starts below, the lift ramps in
+      // (≤ STACK_G) instead of jumping
+      for (let i = 1; i < e.n; i++) lift[i] = Math.max(lift[i], lift[i - 1] - STACK_G * (e.s[i] - e.s[i - 1]));
+      for (let i = e.n - 2; i >= 0; i--) lift[i] = Math.max(lift[i], lift[i + 1] - STACK_G * (e.s[i + 1] - e.s[i]));
+      for (let i = 0; i < e.n; i++) e.h[i] += lift[i];
     }
   }
 
