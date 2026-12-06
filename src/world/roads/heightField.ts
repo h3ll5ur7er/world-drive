@@ -9,6 +9,9 @@
  */
 import type { ElevationSource } from '../../data/elevation';
 
+/** Std-dev of the 2D DEM low-pass for road profiles, in DEM pixels (~3.3 m at z14, 47°N); profiles are additionally smoothed along the road (±8 m). */
+export const ROAD_SIGMA_PX = 0.9;
+
 export class HeightField {
   private readonly data: Float32Array;
   private readonly gi0: number;

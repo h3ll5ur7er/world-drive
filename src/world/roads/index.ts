@@ -14,16 +14,18 @@ import { makeGroundHit, type GroundHit, type PrismCollider, type Quality, type R
 import type { ElevationSource } from '../../data/elevation';
 import type { EdgeInput } from '../graph';
 import { buildGraphEdges } from './graphExport';
-import { HeightField } from './heightField';
+import { HeightField, ROAD_SIGMA_PX } from './heightField';
 import { buildFillets, buildMeshesSteps } from './mesh';
 import { drain, runSliced, type SliceStats, type Work } from './slice';
 import type { RoadLod } from './lod';
 import { RoadNet } from './network';
-import { stitchRoads } from './stitch';
+import { ROAD_CONTEXT, stitchRoads } from './stitch';
+import type { ChainHints } from './chainTrace';
 import { RoadQueries } from './spatial';
 
 export { disposeRoadMaterials } from './material';
 export { newSliceStats, type SliceStats } from './slice';
+export { traceChainHints, type ChainHints } from './chainTrace';
 
 export interface RoadSpawn {
   x: number;
@@ -92,12 +94,11 @@ export interface RoadBuildStats {
   msShoulders: number;
 }
 
-/** Std-dev of the 2D DEM low-pass for road profiles, in DEM pixels (~3.3 m at z14, 47°N); profiles are additionally smoothed along the road (±8 m). */
-const SIGMA_PX = 0.9;
+const SIGMA_PX = ROAD_SIGMA_PX;
 /** Height-field margin around the chunk (covers the tile buffer + junction / deform reach). */
 const HF_MARGIN = 75;
 /** how far beyond the tile the neighbours' roads are taken into account */
-const CONTEXT = 100;
+const CONTEXT = ROAD_CONTEXT;
 
 class RoadChunkImpl implements RoadChunk {
   readonly group: THREE.Group;
@@ -207,6 +208,12 @@ export interface RoadBuildOpts {
   leftHandTraffic?: boolean;
   /** the (up to 8) neighbouring tiles' data, for context beyond the tile's own ~26 m buffer */
   neighbours?: VectorChunk[];
+  /**
+   * Far ends of the bridges / tunnels of this chunk's context (chainTrace.ts, traceChainHints): anchor
+   * heights, clearance pins and graph distances from every point where a chain leaves the context, so
+   * every chunk a long structure passes through computes the same profile.
+   */
+  chainHints?: ChainHints;
 }
 
 /** Build the roads of one chunk synchronously (tests, harnesses). Same result as buildRoadChunkAsync. */

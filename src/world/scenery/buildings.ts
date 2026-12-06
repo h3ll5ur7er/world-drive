@@ -33,6 +33,50 @@ const CHALET_PALETTE = ['#6e4a30', '#5e3f28', '#7a5536', '#664630'];
 const ROOF_PITCHED = ['#a5543a', '#b4613f', '#94492f', '#ad5b3c', '#7a4a38', '#6a4232', '#5f6063', '#47494d', '#9b5a40'];
 const ROOF_FLAT = ['#8d8a84', '#9a958c', '#7f7d79', '#a19c92', '#6f7a58', '#86837d'];
 
+/**
+ * How ordinary buildings look in a part of the world: the game was tuned on Swiss towns (pitched red roofs,
+ * shutters, timber chalets), which looks wrong in Tokyo, Sydney or Dubai. Coarse boxes, like the driving side.
+ */
+export interface BuildingRegion {
+  /** chance that a small rectangular house gets a pitched roof */
+  pitch: number;
+  /** share of the "windows with shutters" facade that is kept (the rest become plain modern facades) */
+  shutters: number;
+  /** timber chalets */
+  chalets: boolean;
+  walls: readonly string[];
+  roofs: readonly string[];
+}
+
+const ROOF_DARK = ['#4a4c50', '#5a5b5e', '#3f4246', '#55504b', '#6a5a4e', '#4b4540', '#5f6063'];
+const ROOF_TERRACOTTA = ['#b5673f', '#c07347', '#a85a38', '#b9744e', '#9c5a3c', '#c4835a'];
+const ROOF_ASIA = ['#4a5058', '#3d4650', '#5a5f66', '#44484e', '#6b4a3c', '#39536a', '#56595e'];
+const WALLS_ANGLO = ['#f1ede4', '#e8e2d5', '#dcd3c2', '#cfc6b6', '#e9dcc6', '#d9cdb8', '#c9b9a2', '#b9a48c', '#a8765e', '#9a6a55', '#b98a70', '#dfe5e6', '#cfd9dc', '#e6dccd', '#c5cfc6', '#efe6c8'];
+const WALLS_NORDIC = ['#9c3b2e', '#a3402f', '#8f3528', '#d9b25a', '#e0c070', '#f1eee6', '#e8e4da', '#5e7d94', '#6f8f86', '#3f4a52', '#b7c2c4'];
+const WALLS_WARM = ['#f4f0e6', '#efe8d8', '#e9dfc8', '#e2d4b6', '#dccba8', '#f6f2ea', '#e8dcc4', '#d9c9a8', '#cdbb98', '#e5cfb0', '#d8d2c6', '#c9c3b8', '#bdb6a8'];
+const WALLS_ASIA = ['#eceae4', '#e2e0da', '#d8d6d0', '#cfcbc2', '#e6e0d2', '#dcd4c2', '#c8c4bc', '#b9b6b0', '#e9e4d8', '#d3cdbf', '#c2bdb2', '#f0eeea'];
+
+const REGION_ALPINE: BuildingRegion = { pitch: 0.88, shutters: 1, chalets: true, walls: [], roofs: [] };
+const REGION_EUROPE: BuildingRegion = { pitch: 0.86, shutters: 0.35, chalets: false, walls: [], roofs: [] };
+const REGION_MED: BuildingRegion = { pitch: 0.6, shutters: 0.5, chalets: false, walls: WALLS_WARM, roofs: ROOF_TERRACOTTA };
+const REGION_ANGLO: BuildingRegion = { pitch: 0.85, shutters: 0, chalets: false, walls: WALLS_ANGLO, roofs: ROOF_DARK };
+const REGION_NORDIC: BuildingRegion = { pitch: 0.9, shutters: 0, chalets: false, walls: WALLS_NORDIC, roofs: ROOF_DARK };
+const REGION_EAST_ASIA: BuildingRegion = { pitch: 0.5, shutters: 0, chalets: false, walls: WALLS_ASIA, roofs: ROOF_ASIA };
+const REGION_WARM: BuildingRegion = { pitch: 0.18, shutters: 0, chalets: false, walls: WALLS_WARM, roofs: ROOF_TERRACOTTA };
+
+/** The building style of a place (degrees). */
+export function buildingRegion(lat: number, lon: number): BuildingRegion {
+  const inBox = (w: number, s: number, e: number, n: number): boolean => lon >= w && lon <= e && lat >= s && lat <= n;
+  if (inBox(5.5, 45.6, 17, 48.2)) return REGION_ALPINE;
+  // the far north: Scandinavia, Iceland, Greenland, northern Canada, Alaska
+  if (lat > 57 && (inBox(-75, 57, 42, 85) || inBox(-170, 58, -75, 85))) return REGION_NORDIC;
+  if (inBox(-11, 49.8, 2, 61) || inBox(-170, 24, -50, 72) || inBox(112, -48, 180, -9)) return REGION_ANGLO;
+  if (inBox(-10, 34, 45, 44.5)) return REGION_MED;
+  if (inBox(-11, 44.5, 45, 72)) return REGION_EUROPE;
+  if (inBox(100, 18, 150, 54)) return REGION_EAST_ASIA;
+  return REGION_WARM;
+}
+
 const tmpColor = new THREE.Color();
 const paletteCache = new Map<string, THREE.Color>();
 function pal(hex: string): THREE.Color {
@@ -163,6 +207,7 @@ export class BuildingBuilder {
     readonly quality: Quality,
     /** height of a raised road deck (bridge, flyover) over (x,z), NaN where there is none */
     readonly deckAt?: (x: number, z: number) => number,
+    readonly region: BuildingRegion = REGION_ALPINE,
   ) {}
 
   private wallQuad(
@@ -346,7 +391,7 @@ export class BuildingBuilder {
     if (holes.length === 0 && minH < 0.5 && n <= 16 && area >= 18 && area <= 700 && H <= 20) {
       const o = obb(outer);
       const rect = area / (4 * o.hl * o.hw);
-      if (rect >= 0.72 && o.hw >= 2.2 && o.hw <= 9.5 && rnd(2) < 0.88) {
+      if (rect >= 0.72 && o.hw >= 2.2 && o.hw <= 9.5 && rnd(2) < this.region.pitch) {
         const pitch = ((28 + rnd(3) * 14) * Math.PI) / 180;
         let rise = o.hw * Math.tan(pitch);
         const wallAbove = top - vRef;
@@ -385,6 +430,11 @@ export class BuildingBuilder {
     else if (pitched && area < 260) style = r5 < 0.55 ? FacadeStyle.Swiss : r5 < 0.7 ? FacadeStyle.Chalet : FacadeStyle.Modern;
     else if (H >= 9) style = r5 < 0.4 ? FacadeStyle.OldTown : r5 < 0.75 ? FacadeStyle.Swiss : FacadeStyle.Modern;
     else style = r5 < 0.5 ? FacadeStyle.Swiss : r5 < 0.8 ? FacadeStyle.Modern : FacadeStyle.OldTown;
+    const reg = this.region;
+    if (style === FacadeStyle.Chalet && !reg.chalets) style = FacadeStyle.Modern;
+    if (style === FacadeStyle.Swiss && rnd(8) >= reg.shutters) style = FacadeStyle.Modern;
+    const walls = reg.walls.length ? reg.walls : WALL_PALETTE;
+    const roofs = reg.roofs.length ? reg.roofs : ROOF_PITCHED;
 
     let wallCol: THREE.Color;
     if (bf.colour) {
@@ -392,12 +442,12 @@ export class BuildingBuilder {
         tmpColor.setStyle(bf.colour);
         wallCol = tmpColor.clone();
       } catch {
-        wallCol = pal(WALL_PALETTE[Math.floor(rnd(6) * WALL_PALETTE.length)]);
+        wallCol = pal(walls[Math.floor(rnd(6) * walls.length)]);
       }
     } else if (style === FacadeStyle.Chalet) wallCol = pal(CHALET_PALETTE[Math.floor(rnd(6) * CHALET_PALETTE.length)]);
-    else wallCol = pal(WALL_PALETTE[Math.floor(rnd(6) * WALL_PALETTE.length)]);
+    else wallCol = pal(walls[Math.floor(rnd(6) * walls.length)]);
     const roofCol = pitched
-      ? pal(ROOF_PITCHED[Math.floor(rnd(7) * ROOF_PITCHED.length)])
+      ? pal(roofs[Math.floor(rnd(7) * roofs.length)])
       : pal(ROOF_FLAT[Math.floor(rnd(7) * ROOF_FLAT.length)]);
 
     const eaveAbove = Math.max(1, eave - vRef);
@@ -533,9 +583,10 @@ export async function buildBuildings(
   quality: Quality,
   slicer: Slicer,
   deckAt?: (x: number, z: number) => number,
+  region?: BuildingRegion,
 ): Promise<{ meshes: THREE.Mesh[]; casters: BuildingCasters; prisms: PrismCollider[]; stats: BuildingStats }> {
   const t0 = performance.now();
-  const bb = new BuildingBuilder(ground, cx, cz, quality, deckAt);
+  const bb = new BuildingBuilder(ground, cx, cz, quality, deckAt, region);
   // per building: wall index range, roof index range, centre x/z (local), radius
   const ranges: number[] = [];
   for (let i = 0; i < features.length; i++) {

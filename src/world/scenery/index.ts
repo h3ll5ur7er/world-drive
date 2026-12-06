@@ -4,7 +4,7 @@
  */
 import * as THREE from 'three';
 import type { CylinderCollider, GroundSampler, PrismCollider, Quality, VectorChunk } from '../../core/types';
-import { buildBuildings, disposeBuildingMaterials, BUILDING_UNIFORMS, type BuildingStats } from './buildings';
+import { buildBuildings, buildingRegion, disposeBuildingMaterials, BUILDING_UNIFORMS, type BuildingStats } from './buildings';
 import { disposeBuildingTextures } from './textures';
 import { buildTrees, disposeTreeShared, type TreeStats } from './trees';
 import { Slicer } from './util';
@@ -60,7 +60,7 @@ export async function buildScenery(vc: VectorChunk, ground: GroundSampler, opts:
   const cx = (vc.bounds.minX + vc.bounds.maxX) / 2;
   const cz = (vc.bounds.minZ + vc.bounds.maxZ) / 2;
 
-  const bld = await buildBuildings(vc.buildings, ground, cx, cz, opts.quality, slicer, opts.deckAt);
+  const bld = await buildBuildings(vc.buildings, ground, cx, cz, opts.quality, slicer, opts.deckAt, regionOf(vc));
   for (const m of bld.meshes) group.add(m);
   group.add(bld.casters.group);
   if (slicer.due()) await slicer.yield('building-meshes');
@@ -131,3 +131,11 @@ export function disposeSceneryShared(): void {
  * - Building shadows come from proxy meshes on SHADOW_CASTER_LAYER (only the
  *   sun's shadow camera has that layer enabled).
  */
+
+/** building style of the tile's part of the world (from the tile's centre) */
+function regionOf(vc: VectorChunk): ReturnType<typeof buildingRegion> {
+  const n = 2 ** vc.z;
+  const lon = ((vc.tx + 0.5) / n) * 360 - 180;
+  const lat = (Math.atan(Math.sinh(Math.PI * (1 - (2 * (vc.ty + 0.5)) / n))) * 180) / Math.PI;
+  return buildingRegion(lat, lon);
+}

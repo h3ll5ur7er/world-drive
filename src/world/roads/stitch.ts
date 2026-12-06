@@ -23,6 +23,9 @@ export interface StitchedRoad extends RoadFeature {
 
 const WELD = 0.05;
 
+/** how far beyond the tile the neighbours' roads are taken into account (m) */
+export const ROAD_CONTEXT = 100;
+
 export function stitchRoads(own: VectorChunk, neighbours: VectorChunk[], margin: number): StitchedRoad[] {
   const tiles = [own, ...neighbours.filter((n) => n !== own)];
   // deterministic tile order (the same in every chunk): by position
