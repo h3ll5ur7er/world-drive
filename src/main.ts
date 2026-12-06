@@ -1012,7 +1012,10 @@ class Game {
     const road = this.findSpawn(s, x, z);
     this.unstowCar(s);
     if (road) s.vehicle.teleport(road.x, road.z, road.heading, this.roadHeight(s, road));
-    else s.vehicle.teleport(x, z, 0);
+    else {
+      s.vehicle.teleport(x, z, 0);
+      this.ui.toast('No road within 600 m of here: you are off-road.', 6000, 'warn');
+    }
     s.vehicle.updateTelemetry(0);
     s.car.update(s.vehicle.telemetry, 0);
     this.seatDriver(s);

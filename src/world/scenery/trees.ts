@@ -117,7 +117,7 @@ export async function buildTrees(
   const deep = q === 'high' ? 0.22 : q === 'medium' ? 0.15 : 0.1;
   addGrid(S, 1000, (c) => c === 1, (_c, d) => (d < 60 ? 1 : d > 180 ? deep : 1 - ((1 - deep) * (d - 60)) / 120));
   if (slicer.due()) await slicer.yield('grid-wood');
-  addGrid(20, 2000, (c) => c === 2 || c === 3, (c) => (c === 2 ? 0.45 : 0.22));
+  addGrid(20, 2000, (c) => c === 2 || c === 3, (c) => (c === 2 ? 0.7 : 0.22));
   if (slicer.due()) await slicer.yield('grid-sparse');
 
   const nC = cand.length / 6;
@@ -125,6 +125,13 @@ export async function buildTrees(
   for (let c = 0; c < nC; c++) wsum += cand[c * 6 + 2];
   const cap = CAPS[q];
   const scale = wsum > cap ? cap / wsum : 1;
+
+  // ── climate: no trees above the tree line or on the tundra, conifers in the north, none in the tropics ──
+  const tileN = 2 ** vc.z;
+  const absLat = Math.abs((Math.atan(Math.sinh(Math.PI * (1 - (2 * (vc.ty + 0.5)) / tileN))) * 180) / Math.PI);
+  const treeLine = absLat < 25 ? 3900 : 3900 - (absLat - 25) * 78;
+  const tundra = absLat > 64;
+  const coniferBias = absLat > 56 ? 0.35 : absLat < 23 ? -0.3 : 0;
 
   // ── accept → flat instance records (x, y, z, H, W, species, rnd) ──
   const inst: number[] = [];
@@ -138,7 +145,7 @@ export async function buildTrees(
     if (builtAt(x, z, cls === 1 ? 2 : 3)) continue;
     if (opts.isBlocked(x, z, 2.2)) continue;
     const y = ground.heightAt(x, z);
-    if (!(y === y)) continue;
+    if (!(y === y) || y > treeLine || (tundra && cls !== 1)) continue;
     const h1 = hash2(Math.round(x * 10), Math.round(z * 10), 7);
     const h2 = hash2(Math.round(x * 10), Math.round(z * 10), 8);
     const h3 = hash2(Math.round(x * 10), Math.round(z * 10), 9);
@@ -146,12 +153,12 @@ export async function buildTrees(
     let H: number;
     let W: number;
     if (cls === 1) {
-      const coniferFrac = 0.25 + 0.6 * valueNoise(x, z, 180, 5);
+      const coniferFrac = 0.25 + 0.6 * valueNoise(x, z, 180, 5) + coniferBias;
       sp = h1 < coniferFrac ? Species.Conifer : Species.Broadleaf;
       H = sp === Species.Conifer ? 15 + h2 * 15 : 13 + h2 * 11;
       W = H * (sp === Species.Conifer ? 0.42 + h3 * 0.15 : 0.7 + h3 * 0.25);
     } else {
-      sp = h1 < 0.1 ? Species.Poplar : h1 < 0.3 ? Species.Conifer : Species.Broadleaf;
+      sp = h1 < 0.1 ? Species.Poplar : h1 < 0.3 + coniferBias ? Species.Conifer : Species.Broadleaf;
       H = sp === Species.Poplar ? 14 + h2 * 8 : sp === Species.Conifer ? 9 + h2 * 9 : 7 + h2 * 8;
       W = H * (sp === Species.Poplar ? 0.9 + h3 * 0.3 : sp === Species.Conifer ? 0.45 + h3 * 0.12 : 0.8 + h3 * 0.3);
     }
