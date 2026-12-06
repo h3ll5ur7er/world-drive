@@ -22,6 +22,8 @@ const MAX_BLOCK_VEC4 = 36;
 const LOD_BLOCK_GLSL = 32; // = nearChunk LOD_BLOCK
 /** depth (m) of the curtains far terrain forms at the edge of loaded near chunks */
 const FAR_SINK = 80;
+/** albedo (linear) of the open sea on far terrain: matches the near water seen from above */
+const FAR_SEA = ['0.014', '0.135', '0.215'];
 
 export interface TerrainUniforms {
   uFlatten: THREE.IUniform<number>;
@@ -306,15 +308,23 @@ export function makeFarMaterial(u: TerrainUniforms, cell: number): THREE.MeshSta
   m.onBeforeCompile = (shader) => {
     patchCommon(shader, u);
     patchFarVertex(shader, u, cellU);
-    shader.fragmentShader = shader.fragmentShader.replace(
-      '#include <map_fragment>',
-      `#ifdef USE_MAP
+    // Open sea (elevation exactly 0) gets the colour of the water drawn near the player instead of the
+    // satellite picture of the sea, which is nearly black: otherwise the nearby sea is a bright square.
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying float vSea;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vSea = abs(position.y) < 0.02 ? 1.0 : 0.0;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vSea;')
+      .replace(
+        '#include <map_fragment>',
+        `#ifdef USE_MAP
   vec4 terrCol = texture2D(map, vMapUv);
   terrCol.rgb = terrainGrade(terrCol.rgb);
   diffuseColor *= terrCol;
-#endif`,
-    );
+#endif
+  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(${FAR_SEA.join(', ')}), smoothstep(0.35, 0.65, vSea));`,
+      );
   };
-  m.customProgramCacheKey = () => 'wd-terrain-far-v2';
+  m.customProgramCacheKey = () => 'wd-terrain-far-v3';
   return m;
 }
