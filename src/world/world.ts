@@ -256,6 +256,12 @@ export class World implements GroundSampler {
     return true;
   }
 
+  /** Height of the ground put back over a covered tunnel at (x,z): NaN where there is none (or nothing is loaded). */
+  lidHeightAt(x: number, z: number): number {
+    const c = this.chunkAt(x, z);
+    return c && c.roads.lidHeight ? c.roads.lidHeight(x, z) : NaN;
+  }
+
   /** true if the chunk containing (x,z) is fully built */
   isLoaded(x: number, z: number): boolean {
     return this.chunkAt(x, z) !== null;
@@ -533,7 +539,7 @@ export class World implements GroundSampler {
         neighbours: nbs,
         chainHints,
         // one slice per frame: about half a frame of work, so a slow device does not take forever
-        budgetMs: this.initialLoad ? 150 : Math.max(8, Math.min(40, this.frameMs * 0.5)),
+        budgetMs: this.initialLoad ? 150 : Math.max(8, Math.min(80, this.frameMs * 0.5)),
       });
       if (this.disposed) {
         roads.dispose();

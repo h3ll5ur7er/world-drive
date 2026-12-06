@@ -319,7 +319,13 @@ class Game {
           // Ground well above the car a few metres behind it: a hillside, or the ground put back over a
           // tunnel near its portal (which would lift the camera out of the tube, into the hill: a black
           // screen). Ask again from below: a hillside answers the same, a tunnel answers with its floor.
-          if (h > y + 1.6 && world.sample(x, z, camHit, y - 1.2) && camHit.height < h) return camHit.height;
+          if (h > y + 1.6) {
+            if (world.sample(x, z, camHit, y - 1.2) && camHit.height < h) return camHit.height;
+            // beside the lanes inside a covered tunnel the terrain is not cut away: the camera is inside the
+            // tube there (under the lid), so its floor is the car's level, not that terrain
+            const lid = world.lidHeightAt(x, z);
+            if (lid === lid && lid > y + 2) return y - 0.6;
+          }
           return h;
         },
       };

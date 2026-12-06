@@ -201,6 +201,8 @@ export class RoadNet {
   readonly margin: number;
   /** far anchors of the structures (see chainTrace.ts), or null */
   hints: ChainHints | null = null;
+  /** water polygons of the tile (rings), for covered tunnels under water (spatial.ts buildLid) */
+  water: Float32Array[][] = [];
   /** dangling bridge / tunnel ends joined to another structure node (split ways, see chainJoins) */
   joined = new Set<number>();
 
@@ -224,6 +226,8 @@ export class RoadNet {
   *build(vc: VectorChunk, opts: BuildOpts, stitched?: StitchedRoad[]): Work {
     const t: number[] = [performance.now()];
     this.hints = opts.chainHints ?? null;
+    this.water = [];
+    for (const a of vc.water ?? []) if (a.cls !== 'swimming_pool') for (const p of a.polygons) if (p[0]?.length >= 6) this.water.push(p);
     this.buildGraph(stitched ?? vc.roads, opts, !!stitched);
     yield 'net:graph';
     // pedestrian / cycle tunnels: not built, no terrain effect, not exported
@@ -2499,6 +2503,19 @@ export class RoadNet {
 }
 
 /** 1 for d ≤ d0, smooth falloff to 0 at d0 + w */
+/** even-odd point in polygon (rings: outer + holes, flat x,z) */
+export function inRings(rings: Float32Array[], x: number, z: number): boolean {
+  let inside = false;
+  for (const r of rings) {
+    const n = r.length / 2;
+    for (let i = 0, j = n - 1; i < n; j = i++) {
+      const xi = r[2 * i], zi = r[2 * i + 1], xj = r[2 * j], zj = r[2 * j + 1];
+      if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+    }
+  }
+  return inside;
+}
+
 export function fadeW(d: number, d0: number, w: number): number {
   if (d <= d0) return 1;
   if (d >= d0 + w) return 0;

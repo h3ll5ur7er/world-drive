@@ -947,8 +947,11 @@ export function* buildMeshesSteps(net: RoadNet, q: RoadQueries, fil: { polys: Fi
     yield 'mesh:tube';
     const cov = q.covered.get(e.id);
     for (const end of [0, 1]) {
-      const nd = net.nodes[end ? e.n1 : e.n0];
+      const nid = end ? e.n1 : e.n0;
+      const nd = net.nodes[nid];
       if (nd.clip) continue;
+      // an inner joint of a tunnel made of several ways (or a split way joined inside the tube) is no portal
+      if (net.joined.has(nid) || (nd.ends.length > 1 && nd.ends.every((q) => { const f = net.edges[q >> 1]; return f.hidden || f.chain === 'tunnel'; }))) continue;
       const r = end ? rows[rows.length - 1] : rows[0];
       if (Math.abs(r.s - (end ? e.len : 0)) > 0.5) continue;
       const ll = Math.hypot(r.lx, r.lz) || 1, ux = r.lx / ll, uz = r.lz / ll;

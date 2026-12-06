@@ -205,10 +205,10 @@ describe('long bridges and tunnels across chunks', () => {
   });
 
   it('a tunnel under a dip in the terrain and under water keeps its cover; a long bridge over water gets clearance', async () => {
-    // flat land at 20 m with a 200 m wide river (DEM 0) in the middle of the tile
+    // flat land at 5 m with a 400 m wide river (DEM 0) in the middle of the tile
     const xc = (b0.minX + b0.maxX) / 2;
-    const es = makeElevation((x) => (Math.abs(x - xc) < 100 ? 0 : 5));
-    const river = [xc - 100, b0.minZ - 50, xc + 100, b0.minZ - 50, xc + 100, b0.maxZ + 50, xc - 100, b0.maxZ + 50];
+    const es = makeElevation((x) => (Math.abs(x - xc) < 200 ? 0 : 5));
+    const river = [xc - 200, b0.minZ - 50, xc + 200, b0.minZ - 50, xc + 200, b0.maxZ + 50, xc - 200, b0.maxZ + 50];
     const zt = cz - 300, zb = cz + 300;
     const w = world(
       [
@@ -232,8 +232,8 @@ describe('long bridges and tunnels across chunks', () => {
     let g = 0;
     for (let x = xc - 495; x < xc + 495; x += 5) g = Math.max(g, Math.abs(chainH(rc, x + 5, zt) - chainH(rc, x, zt)) / 5);
     expect(g).toBeLessThan(0.085);
-    // bridge: 200 m over water → clearance 2 + 0.085·200 = 19 m (reached with ≤ 5 %)
-    expect(chainH(rc, xc, zb)).toBeGreaterThan(18.5);
+    // bridge: 400 m over water → clearance 1.5 + 400²/8000 = 21.5 m, limited by ≤ 5 % from the abutments (5 + 0.05·300 = 20)
+    expect(chainH(rc, xc, zb)).toBeGreaterThan(19.5);
     g = 0;
     for (let x = xc - 295; x < xc + 295; x += 5) g = Math.max(g, Math.abs(chainH(rc, x + 5, zb) - chainH(rc, x, zb)) / 5);
     expect(g).toBeLessThan(0.055);

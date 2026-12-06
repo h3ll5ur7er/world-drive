@@ -8,7 +8,7 @@
 import { Surface, type GroundHit } from '../../core/types';
 import * as THREE from 'three';
 import { Grid } from './grid';
-import { fadeW, type RoadNet } from './network';
+import { fadeW, inRings, type RoadNet } from './network';
 import { drain, type Work } from './slice';
 
 /** Junction fill triangles (flat arrays) used by sample(). */
@@ -35,6 +35,8 @@ const LEVEL = 0.6;
 export const TUBE_H = 4.9;
 /** minimum ground above the tube roof for the lid to be put back */
 const LID_MIN_COVER = 0.6;
+/** under water the lid lies this far below the DEM (the water surface), below the carved bed: the water stays closed */
+const LID_UNDER_WATER = 2.6;
 /** surfaces at least this far apart are separate levels (a car fits between): below it, a car road wins over other ribbons on it */
 const SEP = 2.2;
 /** sample(): surfaces up to this far above yHint count as the one the wheel is on (kerbs, ramps) */
@@ -861,6 +863,20 @@ export class RoadQueries {
     const cut = new Uint8Array(V * V); // 1 = lowered by a tunnel, 2 = lowered but not enough cover
     const es = net.es;
     let any = false;
+    // water polygons near the tunnels (bounding boxes)
+    const wpolys = net.water.map((rings) => {
+      const r = rings[0];
+      let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+      for (let i = 0; i < r.length; i += 2) {
+        x0 = Math.min(x0, r[i]); x1 = Math.max(x1, r[i]);
+        z0 = Math.min(z0, r[i + 1]); z1 = Math.max(z1, r[i + 1]);
+      }
+      return { rings, x0, z0, x1, z1 };
+    });
+    const wet = (x: number, z: number) => {
+      for (const w of wpolys) if (x >= w.x0 && x <= w.x1 && z >= w.z0 && z <= w.z1 && inRings(w.rings, x, z)) return true;
+      return false;
+    };
     for (let j = 0; j <= N; j++) {
       if ((j & 7) === 7) yield 'lid';
       for (let i = 0; i <= N; i++) {
@@ -871,7 +887,9 @@ export class RoadQueries {
         noT[k] = fin;
         const [d, fh] = tun(x, z);
         if (d > 40) continue;
-        const nt = this.deformAt(x, z, raw === raw ? raw : fin, 1, true);
+        let nt = this.deformAt(x, z, raw === raw ? raw : fin, 1, true);
+        // a tube under water: the lid stays below the water surface (no dam across the river)
+        if (nt - fin > 0.05 && wpolys.length && wet(x, z)) nt = Math.max(fin, nt - LID_UNDER_WATER);
         if (nt - fin > 0.05) {
           noT[k] = nt;
           cut[k] = nt >= fh + TUBE_H + LID_MIN_COVER ? 1 : 2;
