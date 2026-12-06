@@ -525,7 +525,7 @@ export class World implements GroundSampler {
         leftHandTraffic: this.leftHandTraffic,
         neighbours: neighbours.filter((n): n is VectorChunk => n !== null),
         // one slice per frame: about half a frame of work, so a slow device does not take forever
-        budgetMs: this.initialLoad ? 60 : Math.max(8, Math.min(40, this.frameMs * 0.5)),
+        budgetMs: this.initialLoad ? 150 : Math.max(8, Math.min(40, this.frameMs * 0.5)),
       });
       if (this.disposed) {
         roads.dispose();
