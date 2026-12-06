@@ -313,8 +313,14 @@ class Game {
       const cameraGround: GroundSampler = {
         sample: (x, z, out, yHint) => world.sample(x, z, out, yHint ?? vehicle.telemetry.position.y + 0.5),
         heightAt: (x, z) => {
-          world.sample(x, z, camHit, vehicle.telemetry.position.y + 0.5);
-          return camHit.height;
+          const y = vehicle.telemetry.position.y;
+          world.sample(x, z, camHit, y + 0.5);
+          const h = camHit.height;
+          // Ground well above the car a few metres behind it: a hillside, or the ground put back over a
+          // tunnel near its portal (which would lift the camera out of the tube, into the hill: a black
+          // screen). Ask again from below: a hillside answers the same, a tunnel answers with its floor.
+          if (h > y + 1.6 && world.sample(x, z, camHit, y - 1.2) && camHit.height < h) return camHit.height;
+          return h;
         },
       };
       const rig = new CameraRig(this.camera, cameraGround);

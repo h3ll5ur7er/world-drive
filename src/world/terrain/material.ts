@@ -308,11 +308,11 @@ export function makeFarMaterial(u: TerrainUniforms, cell: number): THREE.MeshSta
   m.onBeforeCompile = (shader) => {
     patchCommon(shader, u);
     patchFarVertex(shader, u, cellU);
-    // Open sea (elevation exactly 0) gets the colour of the water drawn near the player instead of the
+    // Open water (level elevation data: sea, lakes; see FarTerrain.buildTile) gets the colour of the water drawn near the player instead of the
     // satellite picture of the sea, which is nearly black: otherwise the nearby sea is a bright square.
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying float vSea;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vSea = abs(position.y) < 0.02 ? 1.0 : 0.0;');
+      .replace('#include <common>', '#include <common>\nattribute float aWater;\nvarying float vSea;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vSea = aWater;');
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', '#include <common>\nvarying float vSea;')
       .replace(
@@ -325,6 +325,6 @@ export function makeFarMaterial(u: TerrainUniforms, cell: number): THREE.MeshSta
   diffuseColor.rgb = mix(diffuseColor.rgb, vec3(${FAR_SEA.join(', ')}), smoothstep(0.35, 0.65, vSea));`,
       );
   };
-  m.customProgramCacheKey = () => 'wd-terrain-far-v3';
+  m.customProgramCacheKey = () => 'wd-terrain-far-v4';
   return m;
 }

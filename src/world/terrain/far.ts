@@ -345,6 +345,16 @@ export class FarTerrain {
         skirt[e * (C + 1) + k] = Math.min(maxSk, Math.max(minSk, h - lo + minSk));
       }
     const geo = buildGridGeometry(C, size, hb, skirt);
+    // open water: the elevation data is exactly level there (sea = 0, lakes at their surface). The material
+    // draws such vertices in the colour of the water near the player instead of the satellite picture.
+    const water = new Float32Array(geo.getAttribute('position').count);
+    for (let j = 0; j <= C; j++)
+      for (let i = 0; i <= C; i++) {
+        const k = (j + 1) * B + i + 1, h = hb[k];
+        if (Math.abs(hb[k - 1] - h) < 0.02 && Math.abs(hb[k + 1] - h) < 0.02 && Math.abs(hb[k - B] - h) < 0.02 && Math.abs(hb[k + B] - h) < 0.02)
+          water[j * (C + 1) + i] = 1;
+      }
+    geo.setAttribute('aWater', new THREE.BufferAttribute(water, 1));
     const mat = this.makeMaterial(cell);
     const shown = t.oldTex ?? t.tex;
     if (shown) mat.map = shown.texture;
