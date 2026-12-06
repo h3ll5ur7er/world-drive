@@ -7,7 +7,7 @@
  *   scripts/slot.sh timeout 1500 node scripts/survey.mjs --name=spiez --lat=46.6866 --lon=7.6801 --out=<dir>
  *       [--points="46.6547,7.7747,leissigen;46.66,7.76,tunnel"]   more spots, visited in the same browser session
  *       [--tour=10] [--drive=6] [--soak=1] [--q=medium] [--w=1280] [--h=720] [--base=http://localhost:4173]
- *       [--settle=4000] [--time=14]
+ *       [--settle=4000] [--time=14] [--ready=300 (s to wait for a spot to load)]
  *
  * Writes <out>/<name>/NN-*.jpg and <out>/<name>/report.json and prints a summary. Always run it through
  * scripts/slot.sh: only a few headless browsers may run at the same time.
@@ -266,7 +266,7 @@ for (let si = 0; si < spots.length; si++) {
       await page.evaluate((line) => window.cheat(line), `goto ${sp.lat} ${sp.lon}`);
       await sleep(2500);
     }
-    await page.waitForFunction(() => !!window.__ready && !!window.__game.session && window.__game.session.ready, null, { timeout: 300000 });
+    await page.waitForFunction(() => !!window.__ready && !!window.__game.session && window.__game.session.ready, null, { timeout: Number(flags.ready ?? 300) * 1000 });
     spot.readyMs = Date.now() - t0;
     spot.idleMs = await idle();
     if (flags.time) await page.evaluate((h) => window.cheat(`time ${h}`), Number(flags.time));
