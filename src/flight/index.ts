@@ -213,6 +213,9 @@ export class Aircraft {
   }
 
   private onCameraKey = (e: KeyboardEvent) => {
+    const t = e.target as HTMLElement | null;
+    // not while typing (dev console, search boxes)
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
     if (e.code === 'KeyC' && !e.repeat && this.isPiloted && this.handleCameraKey && !e.ctrlKey && !e.metaKey) this.cycleCamera();
   };
   private listening = false;

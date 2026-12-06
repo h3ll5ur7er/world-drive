@@ -4803,7 +4803,9 @@
     min-width: 200px;
     max-width: min(380px, calc(100vw - 2 * 240px));
   }
-  .wd-root.wd-touch .wd-hud .wd-top {
+  .wd-root.wd-touch .wd-hud .wd-top,
+  .wd-root.wd-touch .wd-hud.is-taxi .wd-top {
+    left: 50%;
     top: calc(var(--sat) + var(--pad));
     width: min(280px, calc(100vw - 2 * 250px));
     gap: 2px;
@@ -5113,8 +5115,23 @@
   .wd-career-stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .wd-sel {
-    flex-wrap: wrap;
-    row-gap: 6px;
+  .wd-cs-v {
+    font-size: 15px;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  /* "Use my location" becomes an icon button (name kept for screen readers) */
+  .wd-sel > .wd-btn {
+    min-width: 40px;
+    min-height: 40px;
+    padding: 0 10px;
+  }
+  .wd-sel > .wd-btn > span:not(.wd-icon) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 }

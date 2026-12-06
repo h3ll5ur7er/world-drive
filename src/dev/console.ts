@@ -32,7 +32,7 @@ const STYLE = `
 .devc-quick{display:flex;flex-wrap:wrap;gap:6px;overflow:auto;max-height:min(30vh,150px)}
 .devc-quick button{all:unset;cursor:pointer;padding:7px 10px;border-radius:6px;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.14);font-size:12px}
 .devc-quick button:hover{background:rgba(255,255,255,.2)}
-@media (max-height:420px){.devc-log{max-height:22vh}.devc-quick{max-height:26vh}}
+@media (max-height:420px){.devc{gap:5px;padding:8px}.devc-log{max-height:17vh;min-height:1.5em}.devc-quick{max-height:42vh}.devc-in{padding:6px 8px}}
 `;
 
 export class DevConsole {
