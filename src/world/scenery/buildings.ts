@@ -426,6 +426,8 @@ export class BuildingBuilder {
     const r5 = rnd(5);
     if (area < 40 && H < 4.2) style = FacadeStyle.Shed;
     else if (area > 1200 && H < 13) style = r5 < 0.75 ? FacadeStyle.Industrial : FacadeStyle.Office;
+    // slim and tall: a church or gate tower, a chimney, a bridge pylon — plain masonry, not a windowed office block
+    else if (H >= 14 && area < 180 && H > 1.5 * Math.sqrt(area)) style = FacadeStyle.Plain;
     else if (H >= 16 || area > 1500) style = r5 < 0.6 ? FacadeStyle.Office : FacadeStyle.Modern;
     else if (pitched && area < 260) style = r5 < 0.55 ? FacadeStyle.Swiss : r5 < 0.7 ? FacadeStyle.Chalet : FacadeStyle.Modern;
     else if (H >= 9) style = r5 < 0.4 ? FacadeStyle.OldTown : r5 < 0.75 ? FacadeStyle.Swiss : FacadeStyle.Modern;

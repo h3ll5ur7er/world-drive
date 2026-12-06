@@ -16,6 +16,7 @@ import { Grid } from './grid';
 import type { StitchedRoad } from './stitch';
 import type { HeightField } from './heightField';
 import { drain, type Work } from './slice';
+import { CHAIN_JOIN, type ChainHints } from './chainTrace';
 
 export type ChainType = 'bridge' | 'tunnel' | 'pier' | null;
 
@@ -130,6 +131,8 @@ export interface Branch {
 export interface BuildOpts {
   terrainCellSize: number;
   quality: Quality;
+  /** far anchors / clearance pins of the structures in the context (chainTrace.ts) */
+  chainHints?: ChainHints;
 }
 
 const SMALL = 0.05;
@@ -148,6 +151,10 @@ const RUN_L = 40;
 const BLEND_WF = 10;
 /** through-chain profiles: max vertical curvature (grade change per metre) */
 const CHAIN_KMAX = 0.01;
+/** a tunnel that reaches no anchor at all (data missing): floor this far below the smoothed DEM, never on it */
+const TUNNEL_FALLBACK_DEPTH = 25;
+/** foot / cycle bridge ways beside a road bridge take its deck height, faded in over this graph distance from their anchors (m) */
+const DECK_SHARE_FADE = 25;
 /** car-road sample spacing (max chord, m) within DENSE_R of a junction / end node */
 const DENSE_L = 2;
 const DENSE_R = 16;
@@ -192,6 +199,10 @@ export class RoadNet {
 
   /** extent of the road data beyond the chunk bounds (neighbour context) */
   readonly margin: number;
+  /** far anchors of the structures (see chainTrace.ts), or null */
+  hints: ChainHints | null = null;
+  /** dangling bridge / tunnel ends joined to another structure node (split ways, see chainJoins) */
+  joined = new Set<number>();
 
   /**
    * `stitched`: the chunk's roads merged with its neighbours' (see stitch.ts), with explicit cut
@@ -212,6 +223,7 @@ export class RoadNet {
   /** the network build, as a generator yielding at cheap checkpoints (drain() runs it at once) */
   *build(vc: VectorChunk, opts: BuildOpts, stitched?: StitchedRoad[]): Work {
     const t: number[] = [performance.now()];
+    this.hints = opts.chainHints ?? null;
     this.buildGraph(stitched ?? vc.roads, opts, !!stitched);
     yield 'net:graph';
     // pedestrian / cycle tunnels: not built, no terrain effect, not exported
@@ -783,9 +795,14 @@ export class RoadNet {
     const anchorH = new Map<number, number>();
     const stopsOf = new Map<number, Stop[]>();
     let virt = nodes.length;
+    // split ways: a dangling bridge / tunnel end close to another node of the same kind of structure
+    // continues it (two OSM ways whose ends do not quite meet inside a tube): linked, not an end
+    const joins = this.chainJoins(chainEdges);
+    this.joined = new Set(joins.keys());
+    for (const j of joins.values()) this.joined.add(j.to);
     const isAnchorNode = (nid: number, type: ChainType): boolean => {
       const nd = nodes[nid];
-      if (nd.clip) return false;
+      if (nd.clip || joins.has(nid)) return false;
       if (nd.ends.length === 1) return type !== 'tunnel'; // dangling end (a tunnel's inner end is no portal)
       for (const r of nd.ends) if (edges[r >> 1].chain !== type) return true;
       return false;
@@ -843,6 +860,11 @@ export class RoadNet {
       if (isAnchorNode(e.n1, e.chain)) anchorH.set(e.n1, portalH(e.n1, e.chain));
       stopsOf.set(e.id, stops);
     }
+    // far anchors (chainTrace.ts): hint heights for the anchors it knows, clearance pins as extra
+    // stops, and every clip node linked to the fixed points beyond it by the remaining graph length
+    const extra: [number, number, number][] = [];
+    for (const [a, j] of joins) if (a < j.to || !joins.has(j.to)) extra.push([a, j.to, j.d]);
+    if (this.hints && this.hints.fixed.length) virt = this.applyHints(this.hints, chainEdges, stopsOf, anchorH, extra, virt);
     // adjacency
     const adj = new Map<number, { to: number; w: number }[]>();
     const link = (a: number, b: number, w: number) => {
@@ -850,6 +872,10 @@ export class RoadNet {
       if (!l) adj.set(a, (l = []));
       l.push({ to: b, w });
     };
+    for (const [a, b, w] of extra) {
+      link(a, b, w);
+      link(b, a, w);
+    }
     let yk851 = 0;
     for (const e of chainEdges) {
       if (++yk851 % 16 === 0) yield 'net:chains';
@@ -884,18 +910,21 @@ export class RoadNet {
       dist.set(a, d);
     }
     let yk880 = 0;
+    const anchorDist = new Map<Edge, Float64Array>();
     for (const e of chainEdges) {
       if (++yk880 % 8 === 0) yield 'net:chains';
       const st = stopsOf.get(e.id)!;
       let k = 0;
       let minRaw = Infinity;
       const surfaceH = e.chain === 'tunnel' ? e.h.slice() : null; // smoothed-DEM profile (for surface routing)
+      const nearD = e.chain === 'bridge' && e.style.kind === 'path' ? new Float64Array(e.n) : null;
+      if (nearD) anchorDist.set(e, nearD);
       for (let i = 0; i < e.n; i++) {
         const s = e.s[i];
         while (k + 2 < st.length && st[k + 1].s <= s) k++;
         const u = st[k].v, v = st[k + 1].v;
         const su = s - st[k].s, sv = st[k + 1].s - s;
-        let num = 0, den = 0, exact = NaN;
+        let num = 0, den = 0, exact = NaN, nearest = Infinity;
         for (const [a, ha] of anchorH) {
           const d = dist.get(a)!;
           let best = Infinity;
@@ -903,11 +932,13 @@ export class RoadNet {
           if (du !== undefined && (u === a || !anchorH.has(u))) best = du + su;
           if (dv !== undefined && (v === a || !anchorH.has(v))) best = Math.min(best, dv + sv);
           if (best === Infinity) continue;
+          if (best < nearest) nearest = best;
           if (best < 1e-6) { exact = ha; continue; }
           num += ha / best;
           den += 1 / best;
         }
-        e.h[i] = exact === exact ? exact : den > 0 ? num / den : hf.at(e.x[i], e.z[i]);
+        e.h[i] = exact === exact ? exact : den > 0 ? num / den : hf.at(e.x[i], e.z[i]) - (e.chain === 'tunnel' ? TUNNEL_FALLBACK_DEPTH : 0);
+        if (nearD) nearD[i] = nearest;
         if (e.chain === 'pier') {
           const r = this.es.sampleRaw(e.x[i], e.z[i]);
           if (r === r && r < minRaw) minRaw = r;
@@ -921,6 +952,8 @@ export class RoadNet {
       // profile bent, inside the span only.
       if (e.chain === 'tunnel' && surfaceH && this.deepTunnel(e, surfaceH)) continue;
     }
+    this.shareDecks(chainEdges, anchorDist);
+    yield 'net:chains';
     // ramp the approaches down to the lowered portal anchors (graph distance, ≤ 10 %)
     if (portalDrop.size) {
       const m = new Map<Edge, Float64Array>();
@@ -937,6 +970,227 @@ export class RoadNet {
   }
 
   /**
+   * Split ways: a dangling (non-clip, single-edge) bridge / tunnel end with another node of the same
+   * kind of structure within CHAIN_JOIN (not along its own edge) is linked to the nearest one.
+   * Mirrors chainTrace.ts buildGraph. Returns dangling node → { joined node, distance }.
+   */
+  private chainJoins(chainEdges: Edge[]): Map<number, { to: number; d: number }> {
+    const nodes = this.nodes, edges = this.edges;
+    const out = new Map<number, { to: number; d: number }>();
+    const typeAt = new Map<number, ChainType | 'mixed'>();
+    for (const nid of new Set(chainEdges.flatMap((e) => [e.n0, e.n1]))) {
+      const nd = nodes[nid];
+      if (nd.clip) continue;
+      let t: ChainType | 'mixed' | undefined;
+      for (const r of nd.ends) {
+        const f = edges[r >> 1];
+        if (f.hidden) continue;
+        const c = f.chain === 'bridge' || f.chain === 'tunnel' ? f.chain : 'mixed';
+        t = t === undefined || t === c ? c : 'mixed';
+      }
+      if (t) typeAt.set(nid, t);
+    }
+    const cells = new Map<string, number[]>();
+    const C = CHAIN_JOIN;
+    for (const nid of typeAt.keys()) {
+      const k = Math.floor(nodes[nid].x / C) + ',' + Math.floor(nodes[nid].z / C);
+      const l = cells.get(k);
+      if (l) l.push(nid); else cells.set(k, [nid]);
+    }
+    for (const [nid, t] of typeAt) {
+      const nd = nodes[nid];
+      if (t === 'mixed' || nd.ends.length !== 1) continue;
+      const own = edges[nd.ends[0] >> 1];
+      const far = own.n0 === nid ? own.n1 : own.n0;
+      let best = -1, bd = C;
+      const cx = Math.floor(nd.x / C), cz = Math.floor(nd.z / C);
+      for (let i = -1; i <= 1; i++)
+        for (let j = -1; j <= 1; j++)
+          for (const o of cells.get(cx + i + ',' + (cz + j)) ?? []) {
+            if (o === nid || typeAt.get(o) !== t || (o === far && own.len < 2 * C)) continue;
+            const d = Math.hypot(nodes[o].x - nd.x, nodes[o].z - nd.z);
+            if (d < bd || (d === bd && best >= 0 && (nodes[o].x < nodes[best].x || (nodes[o].x === nodes[best].x && nodes[o].z < nodes[best].z)))) {
+              bd = d;
+              best = o;
+            }
+          }
+      if (best >= 0) out.set(nid, { to: best, d: bd });
+    }
+    return out;
+  }
+
+  /**
+   * Far anchors (chainTrace.ts) into the chain graph of chains(): hint heights override the anchors
+   * they match (so every chunk uses the same value), pins become stops on the edges they lie on, and
+   * clip nodes are linked to the fixed points beyond them. Returns the next free virtual vertex id.
+   */
+  private applyHints(
+    hints: ChainHints,
+    chainEdges: Edge[],
+    stopsOf: Map<number, { v: number; s: number }[]>,
+    anchorH: Map<number, number>,
+    extra: [number, number, number][],
+    virt: number,
+  ): number {
+    const nodes = this.nodes;
+    const G = 4;
+    const cells = new Map<string, number[]>();
+    const add = (k: string, id: number) => {
+      const l = cells.get(k);
+      if (l) { if (!l.includes(id)) l.push(id); } else cells.set(k, [id]);
+    };
+    const ck = (x: number, z: number) => Math.floor(x / G) + ',' + Math.floor(z / G);
+    for (const e of chainEdges) for (const nid of [e.n0, e.n1]) add(ck(nodes[nid].x, nodes[nid].z), nid);
+    const nearNode = (x: number, z: number, r: number, clip: boolean): number => {
+      let best = -1, bd = r;
+      const cx = Math.floor(x / G), cz = Math.floor(z / G);
+      for (let i = -1; i <= 1; i++)
+        for (let j = -1; j <= 1; j++)
+          for (const nid of cells.get(cx + i + ',' + (cz + j)) ?? []) {
+            if (nodes[nid].clip !== clip) continue;
+            const d = Math.hypot(nodes[nid].x - x, nodes[nid].z - z);
+            if (d < bd) { bd = d; best = nid; }
+          }
+      return best;
+    };
+    const box = chainEdges.map((e) => {
+      let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+      for (let i = 0; i < e.n; i++) {
+        x0 = Math.min(x0, e.x[i]); x1 = Math.max(x1, e.x[i]);
+        z0 = Math.min(z0, e.z[i]); z1 = Math.max(z1, e.z[i]);
+      }
+      return [x0 - 1, z0 - 1, x1 + 1, z1 + 1];
+    });
+    const vid = new Map<number, number>();
+    hints.fixed.forEach((f, k) => {
+      if (!(f.h === f.h)) return;
+      if (!f.pin) {
+        const nid = nearNode(f.x, f.z, 0.5, false);
+        if (nid >= 0) { anchorH.set(nid, f.h); vid.set(k, nid); }
+        return;
+      }
+      let be = -1, bs = 0, bd = 1;
+      chainEdges.forEach((e, ei) => {
+        const b = box[ei];
+        if (f.x < b[0] || f.x > b[2] || f.z < b[1] || f.z > b[3]) return;
+        for (let i = 0; i + 1 < e.n; i++) {
+          const dx = e.x[i + 1] - e.x[i], dz = e.z[i + 1] - e.z[i], L2 = dx * dx + dz * dz;
+          if (L2 === 0) continue;
+          let t = ((f.x - e.x[i]) * dx + (f.z - e.z[i]) * dz) / L2;
+          t = t < 0 ? 0 : t > 1 ? 1 : t;
+          const d = Math.hypot(e.x[i] + dx * t - f.x, e.z[i] + dz * t - f.z);
+          if (d < bd) { bd = d; be = ei; bs = e.s[i] + (e.s[i + 1] - e.s[i]) * t; }
+        }
+      });
+      if (be < 0) return;
+      const e = chainEdges[be];
+      let v: number;
+      if (bs < 0.5 && !nodes[e.n0].clip) v = e.n0;
+      else if (e.len - bs < 0.5 && !nodes[e.n1].clip) v = e.n1;
+      else {
+        v = virt++;
+        const st = stopsOf.get(e.id)!;
+        let q = 1;
+        while (q < st.length - 1 && st[q].s < bs) q++;
+        st.splice(q, 0, { v, s: Math.min(Math.max(bs, 1e-3), e.len - 1e-3) });
+      }
+      anchorH.set(v, f.h);
+      vid.set(k, v);
+    });
+    // clip nodes: links to the fixed points beyond them
+    const ends = new Map<string, number[]>();
+    hints.ends.forEach((en, i) => {
+      const k = ck(en.x, en.z);
+      const l = ends.get(k);
+      if (l) l.push(i); else ends.set(k, [i]);
+    });
+    const done = new Set<number>();
+    for (const e of chainEdges)
+      for (const nid of [e.n0, e.n1]) {
+        const nd = nodes[nid];
+        if (!nd.clip || done.has(nid)) continue;
+        done.add(nid);
+        let best = -1, bd = 1.5;
+        const cx = Math.floor(nd.x / G), cz = Math.floor(nd.z / G);
+        for (let i = -1; i <= 1; i++)
+          for (let j = -1; j <= 1; j++)
+            for (const q of ends.get(cx + i + ',' + (cz + j)) ?? []) {
+              const d = Math.hypot(hints.ends[q].x - nd.x, hints.ends[q].z - nd.z);
+              if (d < bd) { bd = d; best = q; }
+            }
+        if (best < 0) continue;
+        for (const { k, d } of hints.ends[best].links) {
+          const f = hints.fixed[k];
+          if (!f || !(f.h === f.h)) continue;
+          let v = vid.get(k);
+          if (v === undefined) {
+            v = virt++;
+            anchorH.set(v, f.h);
+            vid.set(k, v);
+          }
+          extra.push([nid, v, Math.max(d, 1e-3)]);
+        }
+      }
+    return virt;
+  }
+
+  /**
+   * Parallel ways of one bridge: foot / cycle bridge edges running right beside a road bridge edge
+   * (gap ≤ 2.5 m, faded out to 5 m; roughly parallel) take the road deck's height, faded in over
+   * DECK_SHARE_FADE of graph distance from their own anchors (so their ends still meet the paths).
+   */
+  private shareDecks(chainEdges: Edge[], anchorDist: Map<Edge, Float64Array>): void {
+    const edges = this.edges, grid = this.grid;
+    const walks = chainEdges.filter((e) => e.chain === 'bridge' && e.style.kind === 'path' && e.n >= 2);
+    if (!walks.length || !chainEdges.some((e) => e.chain === 'bridge' && e.style.kind === 'road')) return;
+    const seen = new Int32Array(this.nSeg);
+    let stamp = 0;
+    for (const e of walks) {
+      const nearD = anchorDist.get(e);
+      const hw = e.style.hw;
+      const nh = e.h.slice();
+      for (let i = 0; i < e.n; i++) {
+        const x = e.x[i], z = e.z[i];
+        let j0 = i, j1 = i;
+        while (j0 > 0 && e.s[i] - e.s[j0] < 2) j0--;
+        while (j1 < e.n - 1 && e.s[j1] - e.s[i] < 2) j1++;
+        let tx = e.x[j1] - e.x[j0], tz = e.z[j1] - e.z[j0];
+        const tl = Math.hypot(tx, tz) || 1;
+        tx /= tl; tz /= tl;
+        let bestW = 0, sw = 0, swh = 0;
+        const r = hw + 5 + 12;
+        stamp++;
+        grid.forBox(x - r, z - r, x + r, z + r, (k) => {
+          if (seen[k] === stamp) return;
+          seen[k] = stamp;
+          const f = edges[this.sEdge[k]];
+          if (f.chain !== 'bridge' || f.style.kind !== 'road' || f.hidden) return;
+          const par = Math.abs(tx * this.sdx[k] + tz * this.sdz[k]);
+          if (par < 0.8) return;
+          const L = this.slen[k];
+          let tp = (x - this.sx0[k]) * this.sdx[k] + (z - this.sz0[k]) * this.sdz[k];
+          tp = tp < 0 ? 0 : tp > L ? L : tp;
+          const px = this.sx0[k] + this.sdx[k] * tp - x, pz = this.sz0[k] + this.sdz[k] * tp - z;
+          const gap = Math.sqrt(px * px + pz * pz) - hw - f.style.hw;
+          const q = k - f.seg0;
+          const hh = f.h[q] + ((f.h[q + 1] - f.h[q]) * tp) / (L || 1);
+          const w = fadeW(gap, 2.5, 2.5) * fadeW(0.9 - par, 0, 0.1) * fadeW(Math.abs(hh - e.h[i]), 12, 3);
+          if (w > 0) {
+            if (w > bestW) bestW = w;
+            sw += w;
+            swh += w * hh;
+          }
+        });
+        if (bestW <= 0) continue;
+        const dA = nearD ? nearD[i] : Infinity;
+        const t = Math.min(1, dA / DECK_SHARE_FADE);
+        nh[i] = e.h[i] + (swh / sw - e.h[i]) * bestW * t * t * (3 - 2 * t);
+      }
+      e.h.set(nh);
+    }
+  }
+
+  /**
    * Car tunnels under more than TUNNEL_MAX_COVER of ground are not carved (that would be a
    * canyon). Service / dead-end tunnels are dropped (the approach ends at the portal); through
    * roads are routed over the surface along the tunnel polyline if that stays drivable
@@ -948,7 +1202,8 @@ export class RoadNet {
     void surfaceH;
     const nodes = this.nodes;
     const others = (nid: number) => nodes[nid].ends.filter((r) => (r >> 1) !== e.id && !this.edges[r >> 1].hidden).length;
-    const deadEnd = (!nodes[e.n0].clip && others(e.n0) === 0) || (!nodes[e.n1].clip && others(e.n1) === 0);
+    const open = (nid: number) => !nodes[nid].clip && !this.joined.has(nid) && others(nid) === 0;
+    const deadEnd = open(e.n0) || open(e.n1);
     if (!deadEnd) return false;
     let cover = 0;
     for (let i = 0; i < e.n; i++) {

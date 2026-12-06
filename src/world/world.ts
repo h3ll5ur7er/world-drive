@@ -26,7 +26,7 @@ import { ElevationSource } from '../data/elevation';
 import { VectorTileSource } from '../data/vectorTiles';
 import { buildAirportChunk, type AirportChunk } from './airport';
 import { WorldGraph } from './graph';
-import { buildRoadChunkAsync, type RoadChunk, type RoadSpawn } from './roads';
+import { buildRoadChunkAsync, traceChainHints, type RoadChunk, type RoadSpawn } from './roads';
 import { buildScenery, buildWater, type SceneryChunk, type WaterChunk } from './scenery';
 import { SurfaceMask } from './surfaceMask';
 import { Terrain, type TerrainChunk } from './terrain';
@@ -519,11 +519,19 @@ export class World implements GroundSampler {
 
       // built in slices of a few milliseconds so driving stays smooth while a chunk streams in
       // (bigger slices behind the loading screen, where only the total time matters)
+      const nbs = neighbours.filter((n): n is VectorChunk => n !== null);
+      // long bridges / tunnels: their far ends, followed through further tiles (cached per session)
+      const chainHints = await traceChainHints(vc, nbs, this.elevation, (x, y) => this.vector.load(x, y)).catch((err) => {
+        console.warn('[roads] chain trace', err);
+        return undefined;
+      });
+      if (this.disposed) return;
       const roads = await buildRoadChunkAsync(vc, this.elevation, {
         terrainCellSize: cell,
         quality,
         leftHandTraffic: this.leftHandTraffic,
-        neighbours: neighbours.filter((n): n is VectorChunk => n !== null),
+        neighbours: nbs,
+        chainHints,
         // one slice per frame: about half a frame of work, so a slow device does not take forever
         budgetMs: this.initialLoad ? 150 : Math.max(8, Math.min(40, this.frameMs * 0.5)),
       });
