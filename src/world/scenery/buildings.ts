@@ -178,8 +178,6 @@ const evalH = (planes: Plane[], x: number, z: number): number => {
 
 /** a road deck is this thick (m): a building under it ends this far below the road surface */
 const DECK_DEPTH = 1.6;
-/** clear height (m) above a road deck: raised building parts starting lower than this are left out */
-const DECK_HEADROOM = 4.5;
 
 export class BuildingBuilder {
   // walls
@@ -373,7 +371,8 @@ export class BuildingBuilder {
       // itself, a station roof, or stands under the viaduct), or is left out if nothing sensible remains
       const clear = deck - DECK_DEPTH;
       if (minH >= 0.5) {
-        if (groundRef + minH < deck + DECK_HEADROOM && top > clear) return;
+        // a raised part reaching above the deck would float: what carried it is cut off below the deck
+        if (top > clear) return;
       } else if (top > clear) {
         if (clear < gMax + 2.3) return;
         top = clear;
