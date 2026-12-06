@@ -14,6 +14,7 @@
  * still be loading anywhere).
  */
 import * as THREE from 'three';
+import { SKY_UNIFORMS } from '../environment/skyState';
 
 export const DETAIL_N = 8; // detail patch is DETAIL_N × DETAIL_N imagery tiles
 export const MASK_N = 64; // near-chunk coverage mask, MASK_N² chunks
@@ -22,8 +23,29 @@ const MAX_BLOCK_VEC4 = 36;
 const LOD_BLOCK_GLSL = 32; // = nearChunk LOD_BLOCK
 /** depth (m) of the curtains far terrain forms at the edge of loaded near chunks */
 const FAR_SINK = 80;
-/** albedo (linear) of the open sea on far terrain: matches the near water seen from above */
+/** albedo (linear) of the open sea on far terrain (only what the lighting sees; the final colour is FAR_SEA_SHADE) */
 const FAR_SEA = ['0.014', '0.135', '0.215'];
+/** body colours of the water drawn near the player (scenery/water.ts uDeep / uShallow) */
+const SEA_DEEP = new THREE.Color(0x0f3f4a);
+const SEA_SHALLOW = new THREE.Color(0x2f8a88);
+/**
+ * Far open water is shaded like the near water (scenery/water.ts, without ripples): body colour lit by the sky, sky
+ * reflection growing towards the horizon. So the water around the player and the sea beyond it are one surface
+ * from every height and at every time of day.
+ */
+const FAR_SEA_SHADE = /* glsl */ `#include <opaque_fragment>
+{
+  float seaK = smoothstep(0.35, 0.65, vSea);
+  if (seaK > 0.0) {
+    vec3 upV = normalize((viewMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
+    float ndv = max(dot(normalize(vViewPosition), upV), 0.0);
+    float fres = min(0.02 + 0.98 * pow(1.0 - ndv, 5.0), 0.85);
+    vec3 sky = mix(uSkyHorizon, uSkyZenith, pow(ndv, 0.45));
+    vec3 amb = uSkyHorizon * 0.55 + uSkyZenith * 0.45;
+    vec3 body = mix(uSeaDeep, uSeaShallow, 0.35) * (amb * 1.1 + uSunColor * max(uSunDir.y, 0.0) * 0.16);
+    gl_FragColor.rgb = mix(gl_FragColor.rgb, mix(body, sky, fres), seaK);
+  }
+}`;
 
 export interface TerrainUniforms {
   uFlatten: THREE.IUniform<number>;
@@ -310,11 +332,21 @@ export function makeFarMaterial(u: TerrainUniforms, cell: number): THREE.MeshSta
     patchFarVertex(shader, u, cellU);
     // Open water (level elevation data: sea, lakes; see FarTerrain.buildTile) gets the colour of the water drawn near the player instead of the
     // satellite picture of the sea, which is nearly black: otherwise the nearby sea is a bright square.
+    shader.uniforms.uSkyHorizon = SKY_UNIFORMS.uSkyHorizon;
+    shader.uniforms.uSkyZenith = SKY_UNIFORMS.uSkyZenith;
+    shader.uniforms.uSunColor = SKY_UNIFORMS.uSunColor;
+    shader.uniforms.uSunDir = SKY_UNIFORMS.uSunDir;
+    shader.uniforms.uSeaDeep = { value: SEA_DEEP };
+    shader.uniforms.uSeaShallow = { value: SEA_SHALLOW };
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nattribute float aWater;\nvarying float vSea;')
       .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vSea = aWater;');
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying float vSea;')
+      .replace(
+        '#include <common>',
+        '#include <common>\nvarying float vSea;\nuniform vec3 uSkyHorizon;\nuniform vec3 uSkyZenith;\nuniform vec3 uSunColor;\nuniform vec3 uSunDir;\nuniform vec3 uSeaDeep;\nuniform vec3 uSeaShallow;',
+      )
+      .replace('#include <opaque_fragment>', FAR_SEA_SHADE)
       .replace(
         '#include <map_fragment>',
         `#ifdef USE_MAP
@@ -325,6 +357,6 @@ export function makeFarMaterial(u: TerrainUniforms, cell: number): THREE.MeshSta
   diffuseColor.rgb = mix(diffuseColor.rgb, vec3(${FAR_SEA.join(', ')}), smoothstep(0.35, 0.65, vSea));`,
       );
   };
-  m.customProgramCacheKey = () => 'wd-terrain-far-v4';
+  m.customProgramCacheKey = () => 'wd-terrain-far-v5';
   return m;
 }

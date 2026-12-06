@@ -52,6 +52,8 @@ import { World } from './world/world';
 
 const PHYSICS_DT = 1 / 120;
 const MAX_SUBSTEPS = 8;
+/** collision groups of the chase camera's wall ray: static world only (membership 0x0008, filter 0x0001) */
+const CAMERA_RAY_GROUPS = (0x0008 << 16) | 0x0001;
 /** Re-centre the world frame when the player teleports farther than this from the origin. */
 const REFRAME_DISTANCE = 20000;
 /** …and when the aircraft has flown this far from it. */
@@ -274,6 +276,9 @@ class Game {
    * Build the world around `place`. With `arrival` the player comes by air: the aircraft continues its
    * flight there (on final for the destination after a fast-forward) and the taxi is brought along.
    */
+  /** a journey requested while another world was loading (see teleportTo) */
+  private pendingTravel: Place | null = null;
+
   private async start(place: Place, arrival: FlightArrival | null = null): Promise<void> {
     if (this.starting) return;
     this.starting = true;
@@ -329,7 +334,19 @@ class Game {
           return h;
         },
       };
-      const rig = new CameraRig(this.camera, cameraGround);
+      // solid things between the car and the chase camera (static world only: houses, tree trunks, tunnel walls)
+      const camRay = new RAPIER.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 1 });
+      const cameraObstacle = (ox: number, oy: number, oz: number, dx: number, dy: number, dz: number, max: number): number => {
+        camRay.origin.x = ox;
+        camRay.origin.y = oy;
+        camRay.origin.z = oz;
+        camRay.dir.x = dx;
+        camRay.dir.y = dy;
+        camRay.dir.z = dz;
+        const hit = physics.castRay(camRay, max, true, undefined, CAMERA_RAY_GROUPS);
+        return hit ? hit.timeOfImpact : max;
+      };
+      const rig = new CameraRig(this.camera, cameraGround, cameraObstacle);
 
       const parking = new ParkingPractice({
         scene,
@@ -538,6 +555,7 @@ class Game {
         this.cruise = null;
         (this.ui as unknown as Partial<FlightUi>).setCruise?.(null);
       }
+      this.travelPending();
     }
   }
 
@@ -985,12 +1003,16 @@ class Game {
 
   /** Teleport: within the current frame if close enough, otherwise rebuild the world around the new place. */
   private async teleportTo(place: Place): Promise<void> {
+    // asked while a world is still loading: go there as soon as that load is done (the last request wins)
+    if (this.starting) {
+      this.pendingTravel = place;
+      return;
+    }
     const s = this.session;
     if (!s || !s.ready) return this.start(place);
     if (s.flight.flying) return;
     const p = s.frame.toLocal(place.lat, place.lon);
     if (Math.hypot(p.x, p.z) > REFRAME_DISTANCE) return this.start(place);
-    if (this.starting) return;
     this.starting = true;
     s.ready = false;
     this.input.setEnabled(false);
@@ -1010,7 +1032,15 @@ class Game {
       this.input.setEnabled(true);
       this.last = performance.now();
       this.acc = 0;
+      this.travelPending();
     }
+  }
+
+  /** A journey asked for during a load starts now. */
+  private travelPending(): void {
+    const next = this.pendingTravel;
+    this.pendingTravel = null;
+    if (next) void this.teleportTo(next);
   }
 
   /** Put the car on the nearest road to (x,z), or on the terrain there if no road is near. */

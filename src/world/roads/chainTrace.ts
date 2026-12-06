@@ -381,11 +381,15 @@ class Graph {
 
 function buildGraph(tiles: TileData[]): Graph {
   const g = new Graph();
+  // vertices that are nodes of the road network too (way ends, shared vertices): the only join targets,
+  // as in RoadNet.chainJoins (a mere interior vertex of another way is no node there)
+  const junc: boolean[] = [];
   for (const t of tiles)
     for (const pc of t.pieces) {
       let prev = -1;
       for (const v of pc.verts) {
         const id = g.node(v.x, v.z, pc.type, v.border);
+        if (v.isEnd) junc[id] = true;
         if (!v.border) {
           g.border[id] = false;
           g.tile[id] = t;
@@ -395,6 +399,7 @@ function buildGraph(tiles: TileData[]): Graph {
             if (tc.types.some((ty) => ty !== pc.type)) g.anchor[id] = true;
             if (tc.types.includes('tunnel')) g.tunnel[id] = true;
             if (v.isEnd && tc.count === 1) g.dangling[id] = true;
+            if (tc.types.length >= 2 || tc.count >= 3) junc[id] = true;
           }
         }
         if (prev >= 0 && prev !== id) {
@@ -423,7 +428,7 @@ function buildGraph(tiles: TileData[]): Graph {
       if (g.adj[cur].length !== 2) break;
     }
     g.near(g.x[id], g.z[id], CHAIN_JOIN, (o) => {
-      if (own.has(o) || g.type[o] !== g.type[id] || g.anchor[o] && !g.dangling[o]) return;
+      if (own.has(o) || !junc[o] || g.border[o] || g.type[o] !== g.type[id] || g.anchor[o] && !g.dangling[o]) return;
       const d = Math.hypot(g.x[o] - g.x[id], g.z[o] - g.z[id]);
       if (d < bd || (d === bd && o < best)) { bd = d; best = o; }
     });

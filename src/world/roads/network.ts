@@ -203,6 +203,8 @@ export class RoadNet {
   hints: ChainHints | null = null;
   /** water polygons of the tile (rings), for covered tunnels under water (spatial.ts buildLid) */
   water: Float32Array[][] = [];
+  /** diagnostics: chain anchors at network nodes → height (set by chains()) */
+  anchorDebug: Map<number, number> | null = null;
   /** dangling bridge / tunnel ends joined to another structure node (split ways, see chainJoins) */
   joined = new Set<number>();
 
@@ -869,6 +871,8 @@ export class RoadNet {
     const extra: [number, number, number][] = [];
     for (const [a, j] of joins) if (a < j.to || !joins.has(j.to)) extra.push([a, j.to, j.d]);
     if (this.hints && this.hints.fixed.length) virt = this.applyHints(this.hints, chainEdges, stopsOf, anchorH, extra, virt);
+    // (diagnostics: the anchors at network nodes and their heights)
+    this.anchorDebug = new Map([...anchorH].filter(([v]) => v < nodes.length));
     // adjacency
     const adj = new Map<number, { to: number; w: number }[]>();
     const link = (a: number, b: number, w: number) => {

@@ -162,6 +162,33 @@ describe('long bridges and tunnels across chunks', () => {
     });
   }
 
+  it('a footway bridge ending next to the middle of a long road bridge does not pull the road deck (no join to a mere vertex)', async () => {
+    const xL = b0.minX - size + 500, xR = b0.minX + 500, xm = (xL + xR) / 2;
+    const es = makeElevation((x) => 600 + 0.03 * (x - xm) - 80 * Math.exp(-(((x - xm) / 500) ** 2)));
+    const zm = cz + 15; // the road bridge's z at xm
+    const w = world([
+      { cls: 'minor', pts: [xL - 300, cz, xL, cz] },
+      { cls: 'minor', brunnel: 'bridge', pts: [xL, cz, xR, cz + 30] },
+      { cls: 'minor', pts: [xR, cz + 30, xR + 300, cz + 30] },
+      { cls: 'path', pts: [xm - 400, zm + 300, xm - 60, zm + 80] },
+      { cls: 'path', brunnel: 'bridge', pts: [xm - 60, zm + 80, xm + 3, zm + 4] },
+    ]);
+    const txs = [T0.x - 1, T0.x];
+    const built = [];
+    for (const tx of txs) built.push(await build(w, es, tx));
+    const hL = endH(built[0].hints, xL, cz), hR = endH(built[0].hints, xR, cz + 30);
+    const lin = (x: number) => hL + ((hR - hL) * (x - xL)) / (xR - xL);
+    const xb = frame.tileBounds(Z, txs[0], T0.y).maxX;
+    for (const dx of [-300, -20, 0, 20, 300]) {
+      const x = xb + dx, z = cz + (30 * (x - xL)) / (xR - xL);
+      built.forEach(({ rc }, i) => {
+        const b = frame.tileBounds(Z, txs[i], T0.y);
+        if (x >= b.minX - 30 && x <= b.maxX + 30) expect(Math.abs(chainH(rc, x, z) - lin(x)), `chunk ${i} at ${dx}`).toBeLessThan(0.1);
+      });
+    }
+    for (const { rc } of built) rc.dispose();
+  });
+
   it('a tunnel through a mountain spanning 3 chunks: continuous, straight, below ground', async () => {
     const xL = b0.minX - 500, xR = b0.maxX + 450;
     const xm = (xL + xR) / 2;

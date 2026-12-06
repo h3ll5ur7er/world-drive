@@ -13,6 +13,8 @@ export type CameraMode = 'chase' | 'cockpit' | 'hood' | 'top' | 'orbit';
 const ORDER: CameraMode[] = ['chase', 'cockpit', 'hood', 'top', 'orbit'];
 
 const FAR = 200000;
+/** shortest chase boom (m) in front of a wall: the camera stays just behind the car's tail */
+const CHASE_MIN_BOOM = 2.9;
 const TAU = Math.PI * 2;
 
 const _f = new THREE.Vector3();
@@ -74,6 +76,9 @@ export class CameraRig {
   private revTimer = 0;
   private reversing = false;
   private camY = 0;
+  /** chase boom length (m) after walls, and for how long (s) something has been in its way */
+  private boom = 99;
+  private blocked = 0;
   // cockpit
   private head = new Spring(7);
   private headTarget = new THREE.Vector3();
@@ -92,7 +97,12 @@ export class CameraRig {
   private far = -1;
   private fovSet = -1;
 
-  constructor(readonly camera: THREE.PerspectiveCamera, private ground: GroundSampler) {
+  constructor(
+    readonly camera: THREE.PerspectiveCamera,
+    private ground: GroundSampler,
+    /** free length (m, at most `max`) of a ray from (ox,oy,oz) along the unit vector (dx,dy,dz) before it hits something solid */
+    private obstacle?: (ox: number, oy: number, oz: number, dx: number, dy: number, dz: number, max: number) => number,
+  ) {
     this.camera.rotation.order = 'YXZ';
   }
 
@@ -192,10 +202,30 @@ export class CameraRig {
     const pv = this.pivot.x;
     const dx = Math.sin(this.az);
     const dz = -Math.cos(this.az);
-    const hd = dist * Math.cos(el);
+    // Walls: nothing solid (house, tunnel wall) may stand between the car and the camera, or the picture is the
+    // inside of a building. The boom shortens after a moment (a tree trunk sweeping through it does not count)
+    // and grows back slowly.
+    let boom = dist;
+    if (this.obstacle) {
+      const ce = Math.cos(el);
+      const free = this.obstacle(pv.x, pv.y + 0.85, pv.z, -dx * ce, Math.sin(el), -dz * ce, dist + 0.5) - 0.5;
+      const want = THREE.MathUtils.clamp(free, CHASE_MIN_BOOM, dist);
+      if (snap) {
+        this.boom = want;
+        this.blocked = 0;
+      } else if (want < this.boom - 0.2) {
+        this.blocked += dt;
+        if (this.blocked > 0.1) this.boom += (want - this.boom) * k(14, dt);
+      } else {
+        this.blocked = 0;
+        this.boom += (want - this.boom) * k(2.2, dt);
+      }
+      boom = Math.min(dist, this.boom);
+    }
+    const hd = boom * Math.cos(el);
     const cx = pv.x - dx * hd;
     const cz = pv.z - dz * hd;
-    let cy = pv.y + 0.85 + dist * Math.sin(el);
+    let cy = pv.y + 0.85 + boom * Math.sin(el);
     // keep above the terrain (camera point and the midpoint of the sight line)
     const g0 = this.groundAt(cx, cz) + 0.45;
     const g1 = this.groundAt((cx + pv.x) / 2, (cz + pv.z) / 2) + 0.35;
