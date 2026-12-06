@@ -731,6 +731,11 @@ export class FlightOps {
     this.hud.landingScore = this.score;
     this.hud.phase = this.phase(a);
     g.message = this.school ? '' : this.message(a);
+    if (this.school) {
+      // the lesson card says what to do; "to BRN 0.9 km" would only be noise in the circuit
+      g.iata = '';
+      g.name = '';
+    }
     this.ctx.ui.setFlight?.(this.hud);
     if (this.school) this.updateSchool(this.school, dt, paused);
   }
@@ -791,6 +796,7 @@ export class FlightOps {
       this.trainer = true;
       this.lessonRw = { x: rw.x, z: rw.z, heading: rw.heading, length: rw.length, width: rw.width, elevation: thY, name: rw.ident };
       this.school = new FlightLesson({ runway: this.lessonRw, touch: this.ctx.touch?.() ?? false, units: this.ctx.units?.() ?? 'kmh' });
+      this.school.hud.title = 'Flight school';
       this.dest = f.airport;
       this.destLayout = f.layout;
       this.rw = rw;
@@ -1006,7 +1012,7 @@ export class FlightOps {
     if (this.approachAssist) return `Autopilot landing, runway ${g.runway} — move the stick to take over`;
     if (g.runway) {
       if (g.thresholdDistance > 0 && g.thresholdDistance < 9000 && !t.gearDown) return `Runway ${g.runway}: gear down (X), flaps (])`;
-      return `Runway ${g.runway}: follow the needles`;
+      return this.canAutoland() && !a.autopilot ? `Runway ${g.runway}: follow the needles — or Z: the autopilot lands` : `Runway ${g.runway}: follow the needles`;
     }
     return '';
   }

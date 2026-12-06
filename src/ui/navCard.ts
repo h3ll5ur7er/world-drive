@@ -65,6 +65,8 @@ export class NavCard {
       h('div', { class: 'wd-nav-foot' }, h('span', { class: 'wd-nav-sub' }, rem, dest), close),
     );
     this.el.hidden = true;
+    // phones show a one-line card; tapping it unfolds the footer (remaining distance, ETA, end button)
+    this.el.firstElementChild!.addEventListener('click', () => this.el.classList.toggle('is-open'));
   }
 
   get visible(): boolean {
@@ -76,6 +78,7 @@ export class NavCard {
       if (this.shown) {
         this.shown = false;
         this.el.hidden = true;
+        this.el.classList.remove('is-open');
       }
       return;
     }

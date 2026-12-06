@@ -368,6 +368,8 @@ export class ExamStrip {
   private remarkShow: Show;
   private lastRemark = '';
   private remarkUntil = 0;
+  private title: T;
+  private head: HTMLElement;
 
   constructor() {
     const task = h('span', { class: 'wd-ex-task' });
@@ -382,11 +384,12 @@ export class ExamStrip {
     this.el = h(
       'div',
       { class: 'wd-ex', role: 'region', 'aria-label': 'Driving test' },
-      h('div', { class: 'wd-ex-head' }, h('span', { class: 'wd-lplate wd-lplate-sm', 'aria-hidden': 'true', text: 'L' }), h('span', { class: 'wd-ex-title', text: 'Driving test' }), this.faultEl),
+      (this.head = h('div', { class: 'wd-ex-head' }, h('span', { class: 'wd-lplate wd-lplate-sm', 'aria-hidden': 'true', text: 'L' }), h('span', { class: 'wd-ex-title' }), this.faultEl)),
       task,
       h('span', { class: 'wd-ex-bar' }, this.bar),
       remarkEl,
     );
+    this.title = new T(this.head.querySelector('.wd-ex-title') as HTMLElement);
     this.shown = new Show(this.el);
     this.shown.set(false);
   }
@@ -397,6 +400,11 @@ export class ExamStrip {
       return;
     }
     this.shown.set(true);
+    const title = s.title ?? 'Driving test';
+    if (title !== this.title.el.textContent) {
+      this.title.set(title);
+      this.el.setAttribute('aria-label', title);
+    }
     this.task.set(s.task);
     const q = Math.round(Math.max(0, Math.min(1, s.progress)) * 200);
     if (q !== this.q) {

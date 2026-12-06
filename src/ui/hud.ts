@@ -225,6 +225,8 @@ export class Hud {
       'div',
       { class: 'wd-hud' },
       h('div', { class: 'wd-tl' }, pauseBtn, fps),
+      // portrait phones only (CSS): a short-lived nudge towards landscape, never blocks anything
+      h('div', { class: 'wd-rotate', 'aria-hidden': 'true' }, h('span', { class: 'wd-rotate-ico', text: '⟲' }), h('span', { text: 'Rotate your phone for a wider view' })),
       top,
       this.hintRow,
       h('div', { class: 'wd-bl' }, this.minimap.el),

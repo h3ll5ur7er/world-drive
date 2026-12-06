@@ -155,6 +155,8 @@ export interface ExamResult {
 /** What the HUD shows while the exam runs. */
 export interface ExamHudState {
   active: boolean;
+  /** heading of the card (default 'Driving test'); the flight school sets 'Flight school' */
+  title?: string;
   /** current task, e.g. 'Follow the route to Seestrasse' */
   task: string;
   /** examiner remark shown for a few seconds ('' if none) */

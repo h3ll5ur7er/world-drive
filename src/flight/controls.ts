@@ -319,6 +319,7 @@ class TouchLayout {
 
     // ── stick ──
     const zone = this.el(root, { position: 'absolute', left: '0', bottom: '0', width: '44%', height: '78%', pointerEvents: 'auto' });
+    zone.className = 'wd-ft-zone';
     const base = (this.base = this.el(zone, {
       position: 'absolute', left: '32px', bottom: '32px', width: '132px', height: '132px', borderRadius: '50%',
       background: 'rgba(20,20,20,0.3)', border: BTN_BORDER, boxSizing: 'border-box',
@@ -364,6 +365,7 @@ class TouchLayout {
       position: 'absolute', right: '12px', bottom: '16px', width: '62px', height: 'min(62vh, 270px)', borderRadius: '12px',
       background: BTN_BG, border: BTN_BORDER, boxSizing: 'border-box', pointerEvents: 'auto', overflow: 'hidden',
     }));
+    track.className = 'wd-ft-thr';
     this.thrFill = this.el(track, { position: 'absolute', left: '0', right: '0', bottom: '0', height: '0%', background: 'rgba(247,198,0,0.45)' });
     this.thrHandle = this.el(track, {
       position: 'absolute', left: '4px', right: '4px', height: '22px', bottom: '0%', marginBottom: '-11px', borderRadius: '8px',
@@ -414,6 +416,7 @@ class TouchLayout {
       };
       b.addEventListener('pointerup', up);
       b.addEventListener('pointercancel', up);
+      b.className = `wd-ft wd-ft-${id}`; // class hook for the phone layouts in src/ui/style.css
       this.btns[id] = b;
       return b;
     };

@@ -4364,3 +4364,757 @@
     transition-duration: 0.001s !important;
   }
 }
+
+/* ══════════════════════ PHONES IN PLAY (touch) ══════════════════════
+ * Gameplay layout for touch phones: compact HUD pinned to the edges, the middle of the screen
+ * (road / runway ahead) stays clear, nothing overlaps the touch controls. Gated on `.wd-touch`
+ * (coarse pointer, or the first real touch) plus the phone-size media queries, so desktop and
+ * small mouse windows keep the layout above. Touch-control buttons carry inline styles from
+ * src/input and src/flight/controls.ts; the class hooks below re-pack them (hence !important).
+ * Landscape:  [pause][speed·gear·limit]   [nav one-liner]   [minimap]
+ *             [taxi / exam column]                          [hint]
+ *                                                  [prompt]       [buttons]
+ * Portrait:   [pause][nav one-liner][minimap] / [speed] / [taxi / exam full width] / road / controls
+ */
+@media (max-height: 500px), (max-width: 640px) {
+  .wd-root.wd-touch {
+    --pad: 8px;
+    --mini: 84px;
+    --pcol: min(290px, 36vw);
+  }
+  .wd-root.wd-touch .wd-hbtn {
+    width: 44px;
+    height: 44px;
+  }
+  .wd-root.wd-touch .wd-tl {
+    top: calc(var(--sat) + var(--pad));
+    left: calc(var(--sal) + var(--pad));
+  }
+  .wd-root.wd-touch .wd-fps {
+    display: none;
+  }
+
+  /* ── instruments: one compact digital pill instead of two dials + pedal bars ── */
+  .wd-root.wd-touch .wd-hud .wd-br {
+    top: calc(var(--sat) + var(--pad));
+    left: calc(var(--sal) + var(--pad) + 52px);
+    right: auto;
+    bottom: auto;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+  }
+  .wd-root.wd-touch .wd-hud .wd-inputs {
+    display: none; /* the pressed touch pedals already show it */
+  }
+  .wd-root.wd-touch .wd-cluster {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+  }
+  .wd-root.wd-touch .wd-dials {
+    order: 0;
+    align-items: center;
+    gap: 6px;
+    height: 44px;
+    padding: 0 10px 0 6px;
+    border-radius: 12px;
+    background: var(--glass);
+    border: 1px solid var(--line);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+  .wd-root.wd-touch .wd-tt-row {
+    order: 1;
+    padding: 0;
+  }
+  .wd-root.wd-touch .wd-dial {
+    width: auto;
+    height: auto;
+    filter: none;
+  }
+  .wd-root.wd-touch .wd-gauge-canvas {
+    display: none;
+  }
+  .wd-root.wd-touch .wd-dial-c {
+    position: static;
+    flex-direction: row;
+    align-items: baseline;
+    gap: 3px;
+    padding: 0;
+  }
+  .wd-root.wd-touch .wd-speed-num {
+    min-width: 1.6em;
+    text-align: right;
+    font-size: 24px;
+  }
+  .wd-root.wd-touch .wd-speed-unit {
+    margin: 0;
+    font-size: 10px;
+  }
+  .wd-root.wd-touch .wd-dials > .wd-dial + .wd-dial {
+    padding-left: 8px;
+    border-left: 1px solid var(--line-2);
+  }
+  .wd-root.wd-touch .wd-gear-main {
+    font-size: 24px;
+  }
+  .wd-root.wd-touch .wd-gear-sub {
+    font-size: 13px;
+  }
+  .wd-root.wd-touch .wd-mode {
+    display: none;
+  }
+  .wd-root.wd-touch .wd-dials .wd-limit-slot {
+    width: auto;
+    margin: 0;
+    align-self: center;
+  }
+  .wd-root.wd-touch .wd-limit {
+    --ls: 32px;
+  }
+  .wd-root.wd-touch .wd-limit:not(.is-on) {
+    display: none;
+  }
+  /* tell-tales: only the lit ones */
+  .wd-root.wd-touch .wd-tt-row .wd-ind:not(.is-on),
+  .wd-root.wd-touch .wd-tt-mid .wd-tt:not(.is-on),
+  .wd-root.wd-touch .wd-tt-mid .wd-stall:not(.is-on) {
+    display: none;
+  }
+  .wd-root.wd-touch .wd-tt-mid:not(:has(.is-on)) {
+    display: none;
+  }
+  .wd-root.wd-touch .wd-walk {
+    padding: 6px 10px 6px 8px;
+  }
+  .wd-root.wd-touch .wd-walk .wd-icon {
+    width: 22px;
+    height: 22px;
+  }
+
+  /* ── minimap: small, top-right ── */
+  .wd-root.wd-touch .wd-hud .wd-bl {
+    top: calc(var(--sat) + var(--pad));
+    right: calc(var(--sar) + var(--pad));
+    left: auto;
+    bottom: auto;
+  }
+  .wd-root.wd-touch .wd-mini-car {
+    width: 24px;
+    height: 24px;
+    margin: -12px 0 0 -12px;
+  }
+  .wd-root.wd-touch .wd-mini-attr {
+    font-size: 8px;
+  }
+
+  /* ── compass / road name: slim ── */
+  .wd-root.wd-touch .wd-head-num,
+  .wd-root.wd-touch .wd-place {
+    display: none;
+  }
+  .wd-root.wd-touch .wd-compass {
+    height: 26px;
+  }
+  .wd-root.wd-touch .wd-road {
+    font-size: 13px;
+  }
+
+  /* ── sat-nav: a one-line instruction; tap to unfold remaining distance / ETA / end ── */
+  .wd-root.wd-touch .wd-hud .wd-nav {
+    top: calc(var(--sat) + var(--pad));
+    border-radius: 12px;
+    pointer-events: auto;
+    cursor: pointer;
+  }
+  .wd-root.wd-touch .wd-nav-main {
+    min-height: 44px;
+    gap: 8px;
+    padding: 3px 10px 3px 4px;
+  }
+  .wd-root.wd-touch .wd-nav-ico {
+    width: 36px;
+    height: 36px;
+  }
+  .wd-root.wd-touch .wd-nav-txt {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .wd-root.wd-touch .wd-nav-drow {
+    flex: none;
+    font-size: 21px;
+  }
+  .wd-root.wd-touch .wd-nav[data-state='rerouting'] .wd-nav-drow,
+  .wd-root.wd-touch .wd-nav[data-state='arrived'] .wd-nav-drow {
+    font-size: 15px;
+  }
+  .wd-root.wd-touch .wd-nav-unit {
+    font-size: 12px;
+  }
+  .wd-root.wd-touch .wd-nav-street {
+    min-width: 0;
+    font-size: 13.5px;
+  }
+  .wd-root.wd-touch .wd-nav-then {
+    flex-direction: row;
+    gap: 3px;
+    padding: 3px 5px;
+  }
+  .wd-root.wd-touch .wd-nav-then-ico {
+    width: 18px;
+    height: 18px;
+  }
+  .wd-root.wd-touch .wd-nav-foot {
+    display: none;
+    padding: 2px 4px 2px 10px;
+  }
+  .wd-root.wd-touch .wd-nav.is-open .wd-nav-foot {
+    display: flex;
+  }
+  .wd-root.wd-touch .wd-nav-sub {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .wd-root.wd-touch .wd-nav-rem {
+    font-size: 12px;
+  }
+  .wd-root.wd-touch .wd-nav-dest {
+    font-size: 11px;
+  }
+  .wd-root.wd-touch .wd-nav .wd-nav-x {
+    width: 40px;
+    height: 40px;
+    border: 0;
+    background: transparent;
+  }
+
+  /* ── taxi / exam column: condensed ── */
+  .wd-root.wd-touch .wd-hud .wd-tx-col {
+    transform: none;
+    gap: 5px;
+  }
+  .wd-root.wd-touch .wd-tx {
+    gap: 5px;
+  }
+  /* rating + cash are not needed while a passenger rides */
+  .wd-root.wd-touch .wd-tx[data-phase='ride'] .wd-tx-status,
+  .wd-root.wd-touch .wd-tx[data-phase='arrived'] .wd-tx-status {
+    display: none;
+  }
+  .wd-root.wd-touch .wd-tx-status {
+    gap: 8px;
+    padding: 4px 9px;
+    border-radius: 11px;
+  }
+  .wd-root.wd-touch .wd-tx-rnum,
+  .wd-root.wd-touch .wd-tx-cash {
+    font-size: 13px;
+  }
+  .wd-root.wd-touch .wd-tx-rank {
+    font-size: 10px;
+  }
+  .wd-root.wd-touch .wd-tx-banner {
+    padding: 5px 8px;
+    gap: 7px;
+    border-radius: 10px;
+    font-size: 12px;
+  }
+  .wd-root.wd-touch .wd-tx-banner-t {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .wd-root.wd-touch .wd-tx-job {
+    border-radius: 12px;
+  }
+  .wd-root.wd-touch .wd-tx-meter {
+    margin: 4px 0 4px 4px;
+    padding: 4px 8px;
+  }
+  .wd-root.wd-touch .wd-tx-fare {
+    font-size: 17px;
+  }
+  .wd-root.wd-touch .wd-tx-trip {
+    font-size: 10px;
+  }
+  .wd-root.wd-touch .wd-tx-pax {
+    padding: 4px 8px 4px 6px;
+    gap: 6px;
+  }
+  .wd-root.wd-touch .wd-tx-avatar {
+    width: 24px;
+    height: 24px;
+    font-size: 10px;
+  }
+  .wd-root.wd-touch .wd-tx-name {
+    font-size: 12.5px;
+  }
+  .wd-root.wd-touch .wd-tx-trait {
+    display: none;
+  }
+  .wd-root.wd-touch .wd-tx-face {
+    width: 20px;
+    height: 20px;
+  }
+  .wd-root.wd-touch .wd-tx-dest {
+    padding: 3px 9px 4px;
+    font-size: 11.5px;
+  }
+  .wd-root.wd-touch .wd-tx-bubble {
+    left: 6px;
+    right: 6px;
+    max-width: none;
+    padding: 5px 9px;
+    font-size: 12px;
+  }
+  .wd-root.wd-touch .wd-tx-receipt {
+    padding: 7px 10px 8px;
+  }
+  .wd-root.wd-touch .wd-rc-title {
+    font-size: 13.5px;
+  }
+  .wd-root.wd-touch .wd-rc-head {
+    margin-bottom: 3px;
+  }
+  .wd-root.wd-touch .wd-rc-comment {
+    margin-top: 4px;
+    font-size: 11.5px;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .wd-root.wd-touch .wd-ex {
+    gap: 4px;
+    padding: 6px 9px 7px;
+    border-radius: 12px;
+  }
+  .wd-root.wd-touch .wd-ex-title {
+    font-size: 10px;
+  }
+  .wd-root.wd-touch .wd-ex-faults {
+    font-size: 11px;
+  }
+  .wd-root.wd-touch .wd-ex-task {
+    font-size: 13px;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .wd-root.wd-touch .wd-ex-remark {
+    position: static;
+    padding: 5px 9px;
+    font-size: 12px;
+  }
+
+  /* ── messages ── */
+  .wd-root.wd-touch .wd-hud .wd-hint {
+    left: auto;
+    right: calc(var(--sar) + var(--pad));
+    bottom: auto;
+    transform: translateY(-6px);
+    max-width: min(300px, 38vw);
+    padding: 6px 10px 6px 8px;
+    gap: 7px;
+    font-size: 12px;
+  }
+  .wd-root.wd-touch .wd-hud .wd-hint.is-on {
+    transform: none;
+  }
+  .wd-root.wd-touch .wd-toasts {
+    gap: 4px;
+  }
+  .wd-root.wd-touch .wd-toast {
+    padding: 5px 11px;
+    font-size: 12.5px;
+  }
+  .wd-root.wd-touch .wd-hud .wd-prompt {
+    left: 50%;
+    right: auto;
+    top: auto;
+    transform: translateX(-50%);
+    max-width: 34vw;
+    min-height: 44px;
+    padding: 5px 14px 5px 8px;
+    gap: 8px;
+    font-size: 14px;
+  }
+  .wd-root.wd-touch .wd-prompt-label {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  /* credits: one faint line, tap to read in full */
+  .wd-root.wd-touch .wd-attr {
+    max-height: 13px;
+    padding: 0 5px;
+    font-size: 8.5px;
+    line-height: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: rgba(255, 255, 255, 0.6);
+    background: rgba(0, 0, 0, 0.3);
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .wd-root.wd-touch .wd-attr.is-open {
+    max-height: 50vh;
+    max-width: calc(100vw - 16px);
+    padding: 4px 8px;
+    font-size: 10.5px;
+    line-height: 1.45;
+    white-space: normal;
+    text-align: center;
+    background: rgba(0, 0, 0, 0.78);
+    color: #fff;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  /* menus / maps / modals cover the screen: the credits would only sit on top of their buttons */
+  .wd-root.wd-touch.wd-layer-open .wd-attr {
+    display: none;
+  }
+
+  /* ── flight: the exam / lesson card stays visible next to the instruments ── */
+  .wd-root.wd-touch .wd-hud.is-flight.is-exam .wd-tx-col {
+    display: flex;
+  }
+
+  /* ── pause menu + sheets ── */
+  .wd-root.wd-touch .wd-menu-dev {
+    min-height: 40px;
+  }
+}
+
+/* phones, landscape */
+@media (max-height: 500px) and (min-width: 641px) {
+  .wd-root.wd-touch .wd-hud .wd-nav {
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    width: auto;
+    min-width: 200px;
+    max-width: min(380px, calc(100vw - 2 * 240px));
+  }
+  .wd-root.wd-touch .wd-hud .wd-top {
+    top: calc(var(--sat) + var(--pad));
+    width: min(280px, calc(100vw - 2 * 250px));
+    gap: 2px;
+  }
+  .wd-root.wd-touch .wd-hud .wd-tx-col {
+    left: calc(var(--sal) + var(--pad));
+    right: auto;
+    top: calc(var(--sat) + var(--pad) + 52px);
+    width: var(--pcol);
+  }
+  .wd-root.wd-touch .wd-hud .wd-hint,
+  .wd-root.wd-touch .wd-hud.is-taxi .wd-hint,
+  .wd-root.wd-touch .wd-hud.is-taxi.is-nav .wd-hint,
+  .wd-root.wd-touch .wd-hud.is-nav .wd-hint {
+    top: calc(var(--sat) + var(--pad) + var(--mini) + 22px);
+  }
+  .wd-root.wd-touch .wd-toasts,
+  .wd-root.wd-touch.wd-taxi-on .wd-toasts {
+    top: calc(var(--sat) + var(--pad) + 54px);
+    max-width: min(420px, calc(100vw - 2 * var(--pcol) - 40px));
+  }
+  .wd-root.wd-touch .wd-hud .wd-prompt {
+    bottom: calc(var(--sab) + 18px);
+    max-width: min(300px, 32vw);
+  }
+  .wd-root.wd-touch .wd-attr {
+    left: 50%;
+    right: auto;
+    bottom: calc(var(--sab) + 1px);
+    transform: translateX(-50%);
+    max-width: 30vw;
+  }
+  .wd-root.wd-touch .wd-attr.is-open {
+    max-width: calc(100vw - 16px);
+  }
+  .wd-root.wd-touch .wd-tx-receipt {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    column-gap: 12px;
+  }
+  .wd-root.wd-touch .wd-rc-rate {
+    grid-column: 2;
+    grid-row: 2 / 5;
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    margin: 0;
+  }
+  .wd-root.wd-touch .wd-rc-star {
+    width: 14px;
+    height: 14px;
+  }
+
+  /* drive touch controls: one compact block bottom-right (top edge ≈ 170 px above the bottom) */
+  .wd-touch-controls .wd-tc-gas { right: calc(12px + var(--sar, 0px)) !important; bottom: calc(10px + var(--sab, 0px)) !important; width: 66px !important; height: 104px !important; }
+  .wd-touch-controls .wd-tc-brake { right: calc(86px + var(--sar, 0px)) !important; bottom: calc(10px + var(--sab, 0px)) !important; width: 80px !important; height: 70px !important; }
+  .wd-touch-controls .wd-tc-hb { right: calc(174px + var(--sar, 0px)) !important; bottom: calc(10px + var(--sab, 0px)) !important; width: 52px !important; height: 52px !important; }
+  .wd-touch-controls .wd-tc-up { right: calc(12px + var(--sar, 0px)) !important; bottom: calc(124px + var(--sab, 0px)) !important; width: 52px !important; height: 44px !important; }
+  .wd-touch-controls .wd-tc-down { right: calc(72px + var(--sar, 0px)) !important; bottom: calc(124px + var(--sab, 0px)) !important; width: 52px !important; height: 44px !important; }
+  .wd-touch-controls .wd-tc-eng { right: calc(132px + var(--sar, 0px)) !important; bottom: calc(124px + var(--sab, 0px)) !important; width: 46px !important; height: 44px !important; }
+  .wd-touch-controls[data-mode='drive'] .wd-touch-door { right: calc(186px + var(--sar, 0px)) !important; bottom: calc(124px + var(--sab, 0px)) !important; width: 70px !important; height: 44px !important; }
+  .wd-touch-controls[data-mode='foot'] .wd-touch-door { right: calc(12px + var(--sar, 0px)) !important; bottom: calc(10px + var(--sab, 0px)) !important; }
+
+  /* flight touch controls: shorter throttle, 4 compact rows, EXIT to the left of the rows */
+  .wd-flight-touch .wd-ft-thr { right: calc(10px + var(--sar, 0px)) !important; bottom: calc(10px + var(--sab, 0px)) !important; width: 56px !important; height: min(52vh, 230px) !important; }
+  .wd-flight-touch .wd-ft { width: 56px !important; height: 44px !important; }
+  .wd-flight-touch .wd-ft-pbrk,
+  .wd-flight-touch .wd-ft-flapsDown,
+  .wd-flight-touch .wd-ft-ap,
+  .wd-flight-touch .wd-ft-cam { right: calc(74px + var(--sar, 0px)) !important; }
+  .wd-flight-touch .wd-ft-brake,
+  .wd-flight-touch .wd-ft-flapsUp,
+  .wd-flight-touch .wd-ft-gear,
+  .wd-flight-touch .wd-ft-eng { right: calc(136px + var(--sar, 0px)) !important; }
+  .wd-flight-touch .wd-ft-brake,
+  .wd-flight-touch .wd-ft-pbrk { bottom: calc(10px + var(--sab, 0px)) !important; }
+  .wd-flight-touch .wd-ft-flapsUp,
+  .wd-flight-touch .wd-ft-flapsDown { bottom: calc(60px + var(--sab, 0px)) !important; }
+  .wd-flight-touch .wd-ft-gear,
+  .wd-flight-touch .wd-ft-ap { bottom: calc(110px + var(--sab, 0px)) !important; }
+  .wd-flight-touch .wd-ft-eng,
+  .wd-flight-touch .wd-ft-cam { bottom: calc(160px + var(--sab, 0px)) !important; }
+  .wd-flight-touch .wd-ft-exit { right: calc(198px + var(--sar, 0px)) !important; bottom: calc(60px + var(--sab, 0px)) !important; width: 96px !important; }
+
+  /* flight instruments: top-left; route strip under them; lesson card top-right; centre free */
+  .wd-root.wd-touch .wd-fl-panel {
+    left: calc(var(--sal) + var(--pad) + 52px);
+    right: auto;
+    top: calc(var(--sat) + var(--pad));
+    bottom: auto;
+    gap: 4px;
+  }
+  .wd-root.wd-touch .wd-fl-pfd {
+    width: min(230px, 29vw);
+    height: 116px;
+    border-radius: 10px;
+  }
+  .wd-root.wd-touch .wd-fl-sys {
+    width: 74px;
+    padding: 5px 6px;
+    gap: 2px;
+    font-size: 10px;
+  }
+  .wd-root.wd-touch .wd-fl-strip {
+    left: calc(var(--sal) + var(--pad) + 52px);
+    top: calc(var(--sat) + var(--pad) + 122px);
+    width: min(320px, 40vw);
+  }
+  .wd-root.wd-touch .wd-hud.is-flight .wd-tx-col {
+    left: auto;
+    right: calc(var(--sar) + var(--pad));
+    top: calc(var(--sat) + var(--pad));
+    width: min(290px, 34vw);
+  }
+  .wd-root.wd-touch .wd-hud.is-flight ~ .wd-toasts,
+  .wd-root.wd-touch .wd-hud.is-flight ~ .wd-toasts {
+    left: auto;
+    right: calc(var(--sar) + var(--pad));
+    transform: none;
+    align-items: flex-end;
+    max-width: min(300px, 36vw);
+  }
+  .wd-root.wd-touch .wd-hud.is-flight.is-exam ~ .wd-toasts {
+    top: calc(var(--sat) + var(--pad) + 112px);
+  }
+  .wd-root.wd-touch .wd-hud.is-flight .wd-hint {
+    top: auto;
+    bottom: calc(var(--sab) + 70px);
+    right: auto;
+    left: 50%;
+    transform: translateX(-50%);
+    max-width: 30vw;
+  }
+}
+
+/* phones, portrait */
+@media (max-width: 640px) {
+  .wd-root.wd-touch .wd-hud .wd-br {
+    top: calc(var(--sat) + var(--pad) + 52px);
+    left: calc(var(--sal) + var(--pad));
+  }
+  .wd-root.wd-touch .wd-hud .wd-nav,
+  .wd-root.wd-touch .wd-hud .wd-top {
+    left: calc(var(--sal) + var(--pad) + 52px);
+    right: calc(var(--sar) + var(--pad) + var(--mini) + 8px);
+    width: auto;
+    transform: none;
+  }
+  .wd-root.wd-touch .wd-hud .wd-top {
+    gap: 2px;
+  }
+  .wd-root.wd-touch .wd-hud .wd-tx-col {
+    left: calc(var(--sal) + var(--pad));
+    right: calc(var(--sar) + var(--pad));
+    top: calc(var(--sat) + var(--pad) + 106px);
+    width: auto;
+  }
+  .wd-root.wd-touch .wd-hud .wd-hint,
+  .wd-root.wd-touch .wd-hud.is-taxi .wd-hint {
+    left: 50%;
+    right: auto;
+    top: auto;
+    bottom: calc(45% + 64px);
+    transform: translate(-50%, 6px);
+    max-width: calc(100vw - 32px);
+  }
+  .wd-root.wd-touch .wd-hud .wd-hint.is-on {
+    transform: translate(-50%, 0);
+  }
+  .wd-root.wd-touch .wd-toasts,
+  .wd-root.wd-touch.wd-taxi-on .wd-toasts {
+    top: auto;
+    bottom: calc(45% + 120px);
+    max-width: calc(100vw - 32px);
+  }
+  .wd-root.wd-touch .wd-hud .wd-prompt {
+    bottom: calc(45% + 10px);
+    max-width: calc(100vw - 32px);
+  }
+  .wd-root.wd-touch .wd-attr {
+    left: calc(var(--sal) + 4px);
+    right: auto;
+    bottom: calc(var(--sab) + 1px);
+    max-width: 46vw;
+    text-align: left;
+  }
+  .wd-root.wd-touch .wd-attr.is-open {
+    left: 8px;
+    right: 8px;
+    max-width: none;
+  }
+
+  /* drive touch controls: a two-column block at the right edge, steering keeps the left half */
+  .wd-touch-controls .wd-tc-gas { right: calc(10px + var(--sar, 0px)) !important; bottom: calc(10px + var(--sab, 0px)) !important; width: 64px !important; height: 104px !important; }
+  .wd-touch-controls .wd-tc-up { right: calc(10px + var(--sar, 0px)) !important; bottom: calc(122px + var(--sab, 0px)) !important; width: 64px !important; height: 46px !important; }
+  .wd-touch-controls .wd-tc-down { right: calc(10px + var(--sar, 0px)) !important; bottom: calc(176px + var(--sab, 0px)) !important; width: 64px !important; height: 46px !important; }
+  .wd-touch-controls .wd-tc-brake { right: calc(82px + var(--sar, 0px)) !important; bottom: calc(10px + var(--sab, 0px)) !important; width: 72px !important; height: 72px !important; }
+  .wd-touch-controls .wd-tc-hb { right: calc(82px + var(--sar, 0px)) !important; bottom: calc(90px + var(--sab, 0px)) !important; width: 72px !important; height: 46px !important; }
+  .wd-touch-controls .wd-tc-eng { right: calc(82px + var(--sar, 0px)) !important; bottom: calc(144px + var(--sab, 0px)) !important; width: 72px !important; height: 46px !important; }
+  .wd-touch-controls[data-mode='drive'] .wd-touch-door { right: calc(82px + var(--sar, 0px)) !important; bottom: calc(198px + var(--sab, 0px)) !important; width: 72px !important; height: 46px !important; }
+  .wd-touch-controls[data-mode='foot'] .wd-touch-door { right: calc(12px + var(--sar, 0px)) !important; bottom: calc(12px + var(--sab, 0px)) !important; }
+
+  /* flight */
+  .wd-root.wd-touch .wd-fl-panel {
+    left: calc(var(--sal) + var(--pad) + 52px);
+    right: calc(var(--sar) + var(--pad));
+    top: calc(var(--sat) + var(--pad));
+  }
+  .wd-root.wd-touch .wd-fl-pfd {
+    height: 150px;
+  }
+  .wd-root.wd-touch .wd-fl-strip {
+    top: calc(var(--sat) + var(--pad) + 158px);
+  }
+  .wd-root.wd-touch .wd-hud.is-flight .wd-tx-col {
+    top: calc(var(--sat) + var(--pad) + 158px);
+  }
+  .wd-root.wd-touch .wd-hud.is-flight.is-exam .wd-fl-strip {
+    top: calc(var(--sat) + var(--pad) + 270px);
+  }
+  .wd-root.wd-touch .wd-flight-touch .wd-ft-exit,
+  .wd-flight-touch .wd-ft-exit { bottom: 248px; }
+
+  /* rotate nudge: shows for a few seconds each time the phone is held upright */
+  .wd-root.wd-touch .wd-rotate {
+    display: flex;
+  }
+}
+
+/* rotate nudge (portrait phones only, see above) */
+.wd-rotate {
+  display: none;
+  position: absolute;
+  left: 50%;
+  top: 42%;
+  transform: translateX(-50%);
+  align-items: center;
+  gap: 8px;
+  padding: 7px 13px 7px 10px;
+  border-radius: 999px;
+  background: var(--glass-strong);
+  border: 1px solid var(--line-2);
+  font-size: 12.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  text-shadow: none;
+  pointer-events: none;
+  opacity: 0;
+  animation: wd-rotate-hint 6s ease-out 1s both;
+}
+.wd-rotate-ico {
+  font-size: 17px;
+  line-height: 1;
+  color: var(--accent);
+}
+@keyframes wd-rotate-hint {
+  0% { opacity: 0; transform: translate(-50%, 6px); }
+  8%, 80% { opacity: 1; transform: translate(-50%, 0); }
+  100% { opacity: 0; transform: translate(-50%, 0); visibility: hidden; }
+}
+.wd-hud.is-foot .wd-rotate,
+.wd-hud.is-flight .wd-rotate {
+  animation-delay: 0.3s;
+}
+
+/* flight school: aeroplane plate (lesson sheets) */
+.wd-lplate-fly {
+  font-size: 0;
+}
+.wd-lplate-fly svg {
+  display: block;
+}
+.wd-head-ico .wd-lplate-fly {
+  width: 24px;
+  height: 24px;
+}
+
+/* pause menu: low-key "Dev console" at the bottom of the main view */
+.wd-menu-dev {
+  align-self: center;
+  margin-top: 6px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--faint);
+  font: 600 12px var(--mono);
+  cursor: pointer;
+}
+.wd-menu-dev:hover,
+.wd-menu-dev:focus-visible {
+  color: var(--dim);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+/* flight: the lesson card (exam strip) coexists with the instruments; the taxi panel stays hidden */
+.wd-hud.is-flight.is-exam .wd-tx-col {
+  display: flex;
+}
+.wd-hud.is-flight .wd-tx-col .wd-tx {
+  display: none;
+}
+
+/* menus on small phones */
+@media (max-width: 420px) {
+  .wd-career-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .wd-sel {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+}

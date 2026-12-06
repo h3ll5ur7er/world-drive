@@ -120,6 +120,7 @@ export class UI implements TaxiUi, GarageUi, FlightUi {
   private taxiHud = new TaxiHud();
   private examStrip = new ExamStrip();
   private txOn = false;
+  private examOn = false;
   private promptEl!: HTMLElement;
   private promptKey!: HTMLElement;
   private promptLabel!: HTMLElement;
@@ -168,6 +169,8 @@ export class UI implements TaxiUi, GarageUi, FlightUi {
     } catch {
       /* ignore */
     }
+    // some phones report a fine primary pointer: switch to the touch layout on the first real touch
+    if (!root.classList.contains('wd-touch')) window.addEventListener('pointerdown', this.onFirstTouch, true);
 
     this.hud = new Hud(
       () => this.setPaused(true),
@@ -273,6 +276,13 @@ export class UI implements TaxiUi, GarageUi, FlightUi {
 
     this.toastsEl = h('div', { class: 'wd-toasts', 'aria-live': 'polite' });
     this.attrEl = h('div', { class: 'wd-attr' });
+    // phones: the credits sit collapsed to one line; a tap shows them in full (links stay usable once open)
+    this.attrEl.addEventListener('click', (e) => {
+      if (!this.root.classList.contains('wd-touch')) return;
+      const open = this.attrEl.classList.contains('is-open');
+      if (!open && e.target instanceof HTMLAnchorElement) e.preventDefault();
+      this.attrEl.classList.toggle('is-open', !open);
+    });
 
     root.append(this.hud.el, this.cruise.el, this.startEl, this.pauseEl, this.bigEl, this.modalEl, this.loadingEl, this.toastsEl, this.attrEl);
     this.applySettings();
@@ -300,6 +310,11 @@ export class UI implements TaxiUi, GarageUi, FlightUi {
   /** Examiner strip while the driving test runs (null hides it). */
   setExam(state: ExamHudState | null): void {
     this.examStrip.update(state, performance.now());
+    const ex = !this.examStrip.el.hidden;
+    if (ex !== this.examOn) {
+      this.examOn = ex;
+      this.hud.el.classList.toggle('is-exam', ex);
+    }
     if (state && state.active) this.syncTxClass(true);
   }
 
@@ -741,6 +756,7 @@ export class UI implements TaxiUi, GarageUi, FlightUi {
 
   dispose(): void {
     window.removeEventListener('keydown', this.onKeyCapture, true);
+    window.removeEventListener('pointerdown', this.onFirstTouch, true);
     this.root.removeEventListener('keydown', this.isolateTyping);
     this.root.removeEventListener('keyup', this.isolateTyping);
     this.hud.dispose();
@@ -754,8 +770,15 @@ export class UI implements TaxiUi, GarageUi, FlightUi {
 
   // ───────────────────────── internals ─────────────────────────
 
+  private onFirstTouch = (e: PointerEvent): void => {
+    if (e.pointerType !== 'touch') return;
+    this.root.classList.add('wd-touch');
+    window.removeEventListener('pointerdown', this.onFirstTouch, true);
+  };
+
   private emitPause(): void {
     const p = this.paused;
+    this.root.classList.toggle('wd-layer-open', p);
     if (p !== this.wasPaused) {
       this.wasPaused = p;
       this.cb.onPauseChange(p);

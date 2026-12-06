@@ -499,6 +499,7 @@ class TouchControls {
     root.appendChild(look);
 
     const zone = this.el('div', { position: 'absolute', left: '0', bottom: '0', width: '50%', height: '100%', pointerEvents: 'auto' });
+    zone.className = 'wd-tc-zone';
     const knob = (this.knob = this.el('div', {
       position: 'absolute', left: '50%', bottom: '18%', width: '64px', height: '64px', marginLeft: '-32px', borderRadius: '50%',
       background: 'rgba(255,255,255,0.18)', border: '2px solid rgba(255,255,255,0.45)',
@@ -563,9 +564,12 @@ class TouchControls {
       btn('−', { right: '80px', bottom: '150px', width: '56px', height: '48px' }, (d) => d && (this.down = true)),
       btn('⏻', { right: '144px', bottom: '150px', width: '48px', height: '48px' }, (d) => d && (this.engine = true)),
     );
+    // class hooks: phone layouts (src/ui/style.css) re-pack these buttons for small screens
+    ['gas', 'brake', 'hb', 'up', 'down', 'eng'].forEach((n, i) => (this.driveButtons[i].className = `wd-tc wd-tc-${n}`));
     // door: left of the ignition button in the car, bottom-right corner on foot
     this.door = btn('🚪 EXIT', { right: '200px', bottom: '150px', width: '72px', height: '48px', fontSize: '12px' }, (d) => d && (this.enterExit = true));
-    this.door.className = 'wd-touch-door';
+    this.door.className = 'wd-tc wd-touch-door';
+    root.dataset.mode = this.mode;
     parent.appendChild(root);
   }
 
@@ -577,6 +581,7 @@ class TouchControls {
 
   setMode(mode: InputMode): void {
     this.mode = mode;
+    this.root.dataset.mode = mode;
     const foot = mode === 'foot';
     for (const b of this.driveButtons) b.style.display = foot ? 'none' : 'flex';
     this.lookZone.style.display = foot ? '' : 'none';
