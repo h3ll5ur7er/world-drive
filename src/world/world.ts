@@ -23,6 +23,7 @@ import {
   type VectorChunk,
 } from '../core/types';
 import { ElevationSource } from '../data/elevation';
+import { builtUpRaster } from '../data/builtUp';
 import { VectorTileSource } from '../data/vectorTiles';
 import { buildAirportChunk, type AirportChunk } from './airport';
 import { WorldGraph } from './graph';
@@ -114,6 +115,8 @@ export class World implements GroundSampler {
   /** flying: low-resolution elevation for the ground far below, where no chunk is loaded */
   private coarse: ElevationSource | null = null;
   private coarseAt = { x: NaN, z: NaN };
+  /** tower rasters for the elevation fallback, per tile */
+  private towers = new Map<string, Promise<Float32Array | null>>();
 
   constructor(o: WorldOptions) {
     this.frame = o.frame;
@@ -124,6 +127,8 @@ export class World implements GroundSampler {
     this.leftHandTraffic = isLeftHandTraffic(o.frame.lat0, o.frame.lon0);
     this.elevation = new ElevationSource(o.frame, SOURCES.elevation.maxZoom);
     this.vector = new VectorTileSource(o.frame, CHUNK_ZOOM);
+    // where the elevation is only a coarse surface model (roofs included), the map's towers tell it what is no ground
+    if (this.elevation.zoom === CHUNK_ZOOM) this.elevation.builtUp = (tx, ty, n) => this.towersOf(tx, ty, n);
     this.terrain = new Terrain({
       frame: o.frame,
       elevation: this.elevation,
@@ -204,6 +209,21 @@ export class World implements GroundSampler {
   setNight(on: boolean): void {
     this.night = on;
     for (const c of this.chunks.values()) c.airport?.setNight?.(on);
+  }
+
+  /** Share of each cell of an n×n raster of a tile under towers (elevation.ts BuiltUpProvider); cached, a few are kept. */
+  private towersOf(tx: number, ty: number, n: number): Promise<Float32Array | null> {
+    const key = tx + '/' + ty + '/' + n;
+    let p = this.towers.get(key);
+    if (p) return p;
+    p = this.vector.load(tx, ty).then((vc) => {
+      // (a tile that failed to load is asked for again next time)
+      if (!vc) this.towers.delete(key);
+      return vc ? builtUpRaster(vc, n) : null;
+    });
+    this.towers.set(key, p);
+    if (this.towers.size > 160) this.towers.delete(this.towers.keys().next().value!);
+    return p;
   }
 
   /** Start streaming around (x,z) without waiting for anything to be built (arriving in the air). */

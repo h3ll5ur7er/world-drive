@@ -155,6 +155,33 @@ const FALLBACK_MARGIN = 16;
 const OPEN_RADIUS_M = 70;
 /** how much (m) of the height above the cleaned surface is kept: enough for embankments, causeways and quays */
 const OPEN_KEEP = 2.5;
+/**
+ * Tower districts are too wide for that: in a surface model a quarter of high-rises reads as a plateau tens of
+ * metres above its streets, because the sensor (30 m pixels) never saw a street between them. Where the map knows
+ * that towers stand (BuiltUpProvider), everything narrower than twice this radius (m) that stands above its
+ * surroundings is taken off as well. Slopes are kept as they are; a hill narrower than that under such a district
+ * is lost, which is the lesser evil there. Everything else is not touched: packed low houses raise a surface model
+ * evenly and leave it as good as the ground under them (cutting there would level real hills, e.g. Istanbul's).
+ */
+const BUILT_RADIUS_M = 280;
+/** share of the surroundings under towers from which this starts / at which it has its full width */
+const BUILT_D0 = 0.03;
+const BUILT_D1 = 0.15;
+/** "the surroundings": a window this far (m) each way, weighted towards its centre */
+const BUILT_REACH_M = 210;
+/** the surface model is flat at sea level over water: up to this height (m) a pixel is water */
+const BUILT_WATER = 0.5;
+/** smoothing passes over the wide cleaning (its square windows leave corners) */
+const BUILT_SMOOTH = 6;
+/** ancestor pixels read around the cut-out on top of twice the radius (smoothing, enlargement) */
+const BUILT_MARGIN_EXTRA = 12;
+
+/**
+ * Share (0…1) of each cell of an n×n raster (row-major, north first) of tile (tx,ty) at the source's zoom that
+ * stands under towers. null = not known (taken as none).
+ * Must be a pure function of the place, so that neighbouring tiles agree.
+ */
+export type BuiltUpProvider = (tx: number, ty: number, n: number) => Promise<Float32Array | null>;
 
 const ancestors = new Map<string, Promise<DemTile | null>>();
 
@@ -224,6 +251,87 @@ function blur121(h: Float32Array, side: number): void {
   }
 }
 
+/** Mean over a (2r+1)² window, twice (a smooth, compact kernel reaching 2r pixels). */
+function boxBlur2(h: Float32Array, side: number, r: number): void {
+  const tmp = new Float32Array(h.length);
+  for (let rep = 0; rep < 2; rep++)
+    for (let pass = 0; pass < 2; pass++) {
+      const a = pass ? tmp : h;
+      const b = pass ? h : tmp;
+      const step = pass ? side : 1;
+      for (let k = 0; k < side; k++) {
+        const base = pass ? k : k * side;
+        let sum = 0;
+        let cnt = 0;
+        for (let t = 0; t <= r && t < side; t++) { sum += a[base + t * step]; cnt++; }
+        for (let t = 0; t < side; t++) {
+          b[base + t * step] = sum / cnt;
+          const add = t + r + 1;
+          const sub = t - r;
+          if (add < side) { sum += a[base + add * step]; cnt++; }
+          if (sub >= 0) { sum -= a[base + sub * step]; cnt--; }
+        }
+      }
+    }
+}
+
+/**
+ * Tower districts (see BUILT_RADIUS_M): lowers `h` (the cut-out after the narrow cleaning, radius `r0` pixels) to
+ * the lower envelope of the raw cut-out `region`, as wide as the surroundings are towers. `towers`: share of each
+ * pixel under them; `maxR`, `reach`: BUILT_RADIUS_M and BUILT_REACH_M in pixels. Every value depends only on the
+ * pixels within 2·maxR + BUILT_SMOOTH of it (and `reach` ≤ 2·maxR).
+ */
+function cleanBuiltUp(h: Float32Array, region: Float32Array, side: number, r0: number, towers: Float32Array, maxR: number, reach: number): void {
+  const n = h.length;
+  // the width of the cleaning at each pixel
+  const rho = towers.slice();
+  boxBlur2(rho, side, Math.max(1, Math.min(maxR, Math.round(reach / 2))));
+  let any = false;
+  for (let i = 0; i < n; i++) {
+    let t = (rho[i] - BUILT_D0) / (BUILT_D1 - BUILT_D0);
+    t = t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t);
+    rho[i] = t * maxR;
+    if (rho[i] > r0) any = true;
+  }
+  if (!any) return;
+  // the cleaning at doubling widths; each pixel takes the width its surroundings ask for
+  const radii: number[] = [];
+  for (let r = r0 * 2; r < maxR; r *= 2) radii.push(r);
+  radii.push(maxR);
+  // (water is no ground to come down to: a pier, a small island or a headland keeps its own level)
+  // (nor is the pixel on the shore, which is half water)
+  const land = region.slice();
+  for (let j = 0; j < side; j++)
+    for (let i = 0; i < side; i++) {
+      let wet = false;
+      for (let dj = -1; dj <= 1 && !wet; dj++)
+        for (let di = -1; di <= 1; di++) {
+          const jj = j + dj, ii = i + di;
+          if (jj >= 0 && jj < side && ii >= 0 && ii < side && region[jj * side + ii] <= BUILT_WATER) { wet = true; break; }
+        }
+      if (wet) land[j * side + i] = Infinity;
+    }
+  let prevR = r0;
+  let prev: Float32Array = h.slice();
+  const out = h.slice();
+  for (const R of radii) {
+    const lo = minMaxFilter(land, side, R, false);
+    for (let i = 0; i < n; i++) if (lo[i] === Infinity) lo[i] = region[i];
+    const o = minMaxFilter(lo, side, R, true);
+    for (let k = 0; k < BUILT_SMOOTH; k++) blur121(o, side);
+    for (let i = 0; i < n; i++) {
+      // (never above the narrower cleaning: the surface model errs upwards)
+      if (o[i] > prev[i]) o[i] = prev[i];
+      if (rho[i] <= prevR) continue;
+      const t = rho[i] >= R ? 1 : (rho[i] - prevR) / (R - prevR);
+      out[i] = prev[i] + (o[i] - prev[i]) * t;
+    }
+    prev = o;
+    prevR = R;
+  }
+  h.set(out);
+}
+
 /**
  * Enlarge a square cut-out of a coarser tile `factor` times.
  *
@@ -233,10 +341,21 @@ function blur121(h: Float32Array, side: number): void {
  * a morphological opening, of which `OPEN_KEEP` metres are kept) and smoothed. The enlargement is a cubic B-spline:
  * smooth, without overshoot.
  *
- * Every output value depends only on the pixels within 2·openRadius + 4 of it, so two neighbouring cut-outs (with
- * a margin at least that wide) agree exactly along their common border.
+ * `built` (where the map knows towers stand: their share per pixel of the cut-out, and BUILT_RADIUS_M /
+ * BUILT_REACH_M in pixels) widens the cleaning in tower districts, see cleanBuiltUp().
+ *
+ * Every output value depends only on the pixels within 2·openRadius + 4 of it (2·built.radius + BUILT_MARGIN_EXTRA
+ * with `built`), so two neighbouring cut-outs (with a margin at least that wide) agree exactly along their common
+ * border.
  */
-export function enlargeDem(region: Float32Array, side: number, margin: number, factor: number, openRadius = 0): Float32Array {
+export function enlargeDem(
+  region: Float32Array,
+  side: number,
+  margin: number,
+  factor: number,
+  openRadius = 0,
+  built?: { towers: Float32Array; radius: number; reach: number },
+): Float32Array {
   let h = region;
   if (openRadius > 0) {
     const opened = minMaxFilter(minMaxFilter(region, side, openRadius, false), side, openRadius, true);
@@ -245,6 +364,7 @@ export function enlargeDem(region: Float32Array, side: number, margin: number, f
       const d = region[i] - opened[i];
       h[i] = opened[i] + OPEN_KEEP * (1 - Math.exp(-d / OPEN_KEEP));
     }
+    if (built) cleanBuiltUp(h, region, side, openRadius, built.towers, built.radius, built.reach);
     blur121(h, side);
     blur121(h, side);
   }
@@ -290,7 +410,7 @@ export function enlargeDem(region: Float32Array, side: number, margin: number, f
  * A tile the server does not have, made from the nearest ancestor that exists. `pixelSize` is the size of one
  * pixel of the wanted tile in metres. Flat sea level if there is no ancestor either.
  */
-async function fallbackDemTile(z: number, x: number, y: number, pixelSize: number): Promise<DemTile> {
+async function fallbackDemTile(z: number, x: number, y: number, pixelSize: number, builtUp?: BuiltUpProvider | null): Promise<DemTile> {
   const ts = SOURCES.elevation.tileSize;
   for (let dz = 1; z - dz >= FALLBACK_MIN_ZOOM; dz++) {
     const pz = z - dz;
@@ -300,7 +420,10 @@ async function fallbackDemTile(z: number, x: number, y: number, pixelSize: numbe
     const py = Math.floor(y / f);
     const own = await ancestorTile(pz, px, py);
     if (!own) continue;
-    const m = FALLBACK_MARGIN;
+    const r = pz <= SURFACE_MODEL_ZOOM ? Math.max(2, Math.min(5, Math.round(OPEN_RADIUS_M / (pixelSize * f)))) : 0;
+    // the wide cleaning of dense quarters (where the map is known)
+    const wideR = r > 0 && builtUp ? Math.max(2 * r, Math.round(BUILT_RADIUS_M / (pixelSize * f))) : 0;
+    const m = wideR ? Math.max(FALLBACK_MARGIN, 2 * wideR + BUILT_MARGIN_EXTRA) : FALLBACK_MARGIN;
     const side = inner + 2 * m;
     // top-left of the cut-out in the ancestor zoom's global pixel grid
     const g0x = x * inner - m;
@@ -336,8 +459,37 @@ async function fallbackDemTile(z: number, x: number, y: number, pixelSize: numbe
         }
       }
     }
-    const r = pz <= SURFACE_MODEL_ZOOM ? Math.max(2, Math.min(5, Math.round(OPEN_RADIUS_M / (pixelSize * f)))) : 0;
-    const data = enlargeDem(region, side, m, f, r);
+    let built: { towers: Float32Array; radius: number; reach: number } | undefined;
+    if (wideR && builtUp) {
+      // towers per ancestor pixel: one raster per tile of the wanted zoom the cut-out touches
+      const c0x = Math.floor(g0x / inner), c1x = Math.floor((g0x + side - 1) / inner);
+      const c0y = Math.floor(g0y / inner), c1y = Math.floor((g0y + side - 1) / inner);
+      const towers = new Float32Array(side * side);
+      let any = false;
+      const tasks: Promise<void>[] = [];
+      for (let cy = c0y; cy <= c1y; cy++)
+        for (let cx = c0x; cx <= c1x; cx++)
+          tasks.push(
+            builtUp(cx, cy, inner)
+              .catch(() => null)
+              .then((ras) => {
+                if (!ras) return;
+                const i0 = Math.max(0, cx * inner - g0x), i1 = Math.min(side, (cx + 1) * inner - g0x);
+                const j0 = Math.max(0, cy * inner - g0y), j1 = Math.min(side, (cy + 1) * inner - g0y);
+                for (let j = j0; j < j1; j++)
+                  for (let i = i0; i < i1; i++) {
+                    const v = ras[(j + g0y - cy * inner) * inner + (i + g0x - cx * inner)];
+                    if (v > 0) {
+                      towers[j * side + i] = v;
+                      any = true;
+                    }
+                  }
+              }),
+          );
+      await Promise.all(tasks);
+      if (any) built = { towers, radius: wideR, reach: Math.round(BUILT_REACH_M / (pixelSize * f)) };
+    }
+    const data = enlargeDem(region, side, m, f, r, built);
     let min = Infinity;
     let max = -Infinity;
     for (let i = 0; i < data.length; i++) {
@@ -382,6 +534,8 @@ export class ElevationSource {
   private lastTile: DemTile | null = null;
   /** coarsest zoom a loaded tile had to be made from (the own zoom if the server had them all; -1 = open sea) */
   coarsestZoom: number;
+  /** where the map knows towers stand: lets the fallback take tower districts off a surface model (set before loading) */
+  builtUp: BuiltUpProvider | null = null;
 
   constructor(frame: GeoFrame, zoom: number = SOURCES.elevation.maxZoom) {
     this.frame = frame;
@@ -399,7 +553,7 @@ export class ElevationSource {
     } catch (err) {
       if (!(err instanceof DemMissingError) || this.zoom <= FALLBACK_MIN_ZOOM) throw err;
     }
-    const t = await fallbackDemTile(this.zoom, tx, ty, this.pixelSize);
+    const t = await fallbackDemTile(this.zoom, tx, ty, this.pixelSize, this.builtUp);
     if (t.from !== undefined && t.from < this.coarsestZoom) this.coarsestZoom = t.from;
     return t;
   }
