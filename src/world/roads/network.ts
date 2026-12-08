@@ -144,6 +144,10 @@ const SMOOTH_W = 14;
 export const TUNNEL_MAX_COVER = 7;
 /** max grade for routing a deep tunnel's road over the surface instead */
 const SURFACE_MAX_GRADE = 0.18;
+/** where the ground is a coarse surface model (roofs, canopy): the steepest a car road follows it */
+const DSM_MAX_GRADE = 0.25;
+/** paths etc. meeting a lowered road node follow it down over this length (m) */
+const DSM_FADE = 30;
 /** junction-blend bake: target max vertical curvature (grade change per metre) and spline length scale (m) */
 const BLEND_KMAX = 0.012;
 const BLEND_ELL = 5;
@@ -209,6 +213,8 @@ export class RoadNet {
   anchorDebug: Map<number, number> | null = null;
   /** dangling bridge / tunnel ends joined to another structure node (split ways, see chainJoins) */
   joined = new Set<number>();
+  /** how far a node was lowered below the smoothed DEM by gradeLimit() (≤ 0), or null: nothing was */
+  nodeDrop: Float64Array | null = null;
 
   /**
    * `stitched`: the chunk's roads merged with its neighbours' (see stitch.ts), with explicit cut
@@ -250,6 +256,7 @@ export class RoadNet {
       if (!e.chain) smoothProfile(e, 8);
       if (++k % 64 === 0) yield 'net:profiles';
     }
+    if (!((globalThis as { __roadsSkip?: string }).__roadsSkip ?? '').includes('grade')) yield* this.gradeLimit();
     this.buildSegments();
     this.grid = this.segGrid();
     t.push(performance.now());
@@ -526,6 +533,157 @@ export class RoadNet {
   }
 
   // ───────────────────────────── geometry ─────────────────────────────
+
+  /**
+   * Car roads on a coarse surface model do not climb its roofs.
+   *
+   * Where the server has no terrain model at this depth, the ground is made from a ~30 m surface model
+   * (elevation.ts): tower blocks and tree canopy survive as lumps, and a street beside one would climb
+   * tens of metres within a few car lengths. Such a road is real ground at its low points and too high
+   * on the lumps — a surface model errs upwards, never downwards — so every at-grade car-road vertex on
+   * such ground is held to  min over road points u of  h(u) + DSM_MAX_GRADE · distance along the roads(u, v):
+   * the road cuts through the lump (the terrain follows roads anyway). Real terrain data is never
+   * touched. Two chunks agree on it at their border as far as the lump lies within the road context
+   * (a lump over 0.25 × 100 m high right at a border can leave a step there — still far better than
+   * the cliff it replaces).
+   * Bridges and tunnels pass the bound on from end to end; paths meeting a lowered node follow it down.
+   */
+  private *gradeLimit(): Work {
+    const es = this.es, f = es.frame, edges = this.edges, nodes = this.nodes;
+    // DEM tiles made from a coarser level, around the chunk
+    const b = this.bounds;
+    const tc = f.tileAt((b.minX + b.maxX) / 2, (b.minZ + b.maxZ) / 2, es.zoom);
+    const boxes: Bounds2[] = [];
+    for (let ty = tc.y - 1; ty <= tc.y + 1; ty++)
+      for (let tx = tc.x - 1; tx <= tc.x + 1; tx++) {
+        const t = es.getTile(tx, ty);
+        if (t && t.from !== undefined && t.from >= 0 && t.from < es.zoom) boxes.push(f.tileBounds(es.zoom, tx, ty));
+      }
+    if (!boxes.length) return;
+    const coarse = (x: number, z: number): boolean => {
+      for (const q of boxes) if (x >= q.minX && x < q.maxX && z >= q.minZ && z < q.maxZ) return true;
+      return false;
+    };
+    // (car roads, and rails: a tram runs in its street and must come down with it)
+    const car = (e: Edge) => !e.hidden && ((e.style.kind === 'road' && e.style.drivable) || e.style.kind === 'rail') && e.n >= 2;
+    // vertices: the nodes, then the interior vertices of at-grade car edges
+    const off = new Int32Array(edges.length);
+    let nv = nodes.length;
+    for (const e of edges) {
+      off[e.id] = nv - 1;
+      if (car(e) && !e.chain) nv += Math.max(0, e.n - 2);
+    }
+    const vid = (e: Edge, i: number) => (i === 0 ? e.n0 : i === e.n - 1 ? e.n1 : off[e.id] + i);
+    const H0 = new Float64Array(nv).fill(NaN);
+    const ok = new Uint8Array(nv); // may be lowered (on coarse ground)
+    const deg = new Int32Array(nv + 1);
+    for (const e of edges) {
+      if (!car(e)) continue;
+      if (e.chain) { deg[e.n0]++; deg[e.n1]++; continue; }
+      for (let i = 0; i < e.n; i++) {
+        const v = vid(e, i);
+        H0[v] = e.h[i];
+        ok[v] = coarse(e.x[i], e.z[i]) ? 1 : 0;
+        if (i > 0) deg[v]++;
+        if (i < e.n - 1) deg[v]++;
+      }
+    }
+    // (a node only structures meet at: its anchor is the smoothed DEM there)
+    for (const e of edges) {
+      if (!car(e) || !e.chain) continue;
+      for (const nid of [e.n0, e.n1]) if (H0[nid] !== H0[nid]) H0[nid] = this.hf.at(nodes[nid].x, nodes[nid].z);
+    }
+    const start = new Int32Array(nv + 1);
+    for (let v = 0; v < nv; v++) start[v + 1] = start[v] + deg[v];
+    const fill = start.slice(0, nv);
+    const to = new Int32Array(start[nv]), len = new Float64Array(start[nv]);
+    const link = (a: number, c: number, l: number) => { to[fill[a]] = c; len[fill[a]++] = l; to[fill[c]] = a; len[fill[c]++] = l; };
+    for (const e of edges) {
+      if (!car(e)) continue;
+      if (e.chain) { link(e.n0, e.n1, e.len); continue; }
+      for (let i = 0; i + 1 < e.n; i++) link(vid(e, i), vid(e, i + 1), e.s[i + 1] - e.s[i]);
+    }
+    yield 'net:grade';
+    const G = DSM_MAX_GRADE;
+    const H = H0.slice();
+    // min-plus closure: every vertex, lowest first, holds its neighbours down (multi-source Dijkstra)
+    // (binary heap of (height, vertex) pairs; a vertex may be in it more than once, the stale ones are skipped)
+    const hk: number[] = [], hv: number[] = [];
+    const push = (key: number, v: number) => {
+      let i = hk.length;
+      hk.push(key);
+      hv.push(v);
+      while (i > 0) {
+        const p = (i - 1) >> 1;
+        if (hk[p] <= key) break;
+        hk[i] = hk[p];
+        hv[i] = hv[p];
+        i = p;
+      }
+      hk[i] = key;
+      hv[i] = v;
+    };
+    let topK = 0, topV = 0;
+    const pop = () => {
+      topK = hk[0];
+      topV = hv[0];
+      const lk = hk.pop()!, lv = hv.pop()!;
+      const n = hk.length;
+      if (!n) return;
+      let i = 0;
+      for (;;) {
+        let c = 2 * i + 1;
+        if (c >= n) break;
+        if (c + 1 < n && hk[c + 1] < hk[c]) c++;
+        if (hk[c] >= lk) break;
+        hk[i] = hk[c];
+        hv[i] = hv[c];
+        i = c;
+      }
+      hk[i] = lk;
+      hv[i] = lv;
+    };
+    // (only vertices that hold a neighbour down start; the others come in when they are lowered)
+    for (let u = 0; u < nv; u++) {
+      const hu = H0[u];
+      if (hu !== hu) continue;
+      for (let k = start[u]; k < start[u + 1]; k++)
+        if (ok[to[k]] && H0[to[k]] > hu + G * len[k] + 0.02) { push(hu, u); break; }
+    }
+    let lowered = false, steps = 0;
+    while (hk.length) {
+      pop();
+      const v = topV;
+      if (topK > H[v]) continue; // stale
+      if ((++steps & 4095) === 0) yield 'net:grade';
+      for (let k = start[v]; k < start[v + 1]; k++) {
+        const w = to[k], c = topK + G * len[k];
+        if (ok[w] && c < H[w] - 0.02) { H[w] = c; lowered = true; push(c, w); }
+      }
+    }
+    if (!lowered) return;
+    yield 'net:grade';
+    const drop = (this.nodeDrop = new Float64Array(nodes.length));
+    for (let n = 0; n < nodes.length; n++) if (H0[n] === H0[n]) drop[n] = H[n] - H0[n];
+    for (const e of edges) {
+      if (e.chain || e.n < 2) continue;
+      if (car(e)) {
+        let any = false;
+        for (let i = 0; i < e.n; i++) {
+          const h = H[vid(e, i)];
+          if (h < e.h[i] - 1e-6) { e.h[i] = h; any = true; }
+        }
+        // (the cones meet in kinks: rounded like any at-grade profile, the ends stay on their nodes)
+        if (any) smoothProfile(e, 8);
+        continue;
+      }
+      // a path / rail / footway meeting lowered road nodes follows them down near its ends
+      const d0 = drop[e.n0], d1 = drop[e.n1];
+      if (d0 > -1e-6 && d1 > -1e-6) continue;
+      const L = Math.min(DSM_FADE, e.len) || 1;
+      for (let i = 0; i < e.n; i++) e.h[i] += d0 * Math.max(0, 1 - e.s[i] / L) + d1 * Math.max(0, 1 - (e.len - e.s[i]) / L);
+    }
+  }
 
   private processGeometry(e: Edge, opts: BuildOpts): void {
     const nodes = this.nodes;
@@ -821,7 +979,7 @@ export class RoadNet {
     const portalDrop = new Map<number, number>();
     const portalH = (nid: number, type: ChainType): number => {
       const nd = nodes[nid];
-      const h0 = hf.at(nd.x, nd.z);
+      const h0 = hf.at(nd.x, nd.z) + (this.nodeDrop ? this.nodeDrop[nid] : 0);
       if (type !== 'tunnel') return h0;
       let lo = h0;
       for (const r of nd.ends) {
