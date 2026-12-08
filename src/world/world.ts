@@ -282,16 +282,25 @@ export class World implements GroundSampler {
       return false;
     }
     if (c.roads.sample(x, z, out, yHint)) {
-      // a road that crosses a runway or an apron at its level: the pavement is the surface (no step for aircraft)
+      // a road that crosses a runway or an apron at its level: the pavement is the surface (no step for
+      // aircraft). A road leaving that level (a ramp down to a service tunnel, up to a deck) takes over
+      // gradually — pavement up to 0.15 m apart, the road from 0.6 m — instead of in one step.
       const ap = c.airport;
-      if (ap && ap.sample(x, z, this.apHit) && Math.abs(this.apHit.height - out.height) < 0.6) {
+      if (ap && ap.sample(x, z, this.apHit)) {
         const h = this.apHit;
-        out.height = h.height;
-        out.nx = h.nx;
-        out.ny = h.ny;
-        out.nz = h.nz;
-        out.surface = h.surface;
-        out.onRoad = h.onRoad;
+        const d = Math.abs(h.height - out.height);
+        if (d < 0.6) {
+          let t = d <= 0.15 ? 0 : (d - 0.15) / 0.45;
+          t = t * t * (3 - 2 * t);
+          out.height = h.height + (out.height - h.height) * t;
+          if (t < 0.5) {
+            out.nx = h.nx;
+            out.ny = h.ny;
+            out.nz = h.nz;
+            out.surface = h.surface;
+            out.onRoad = h.onRoad;
+          }
+        }
       }
       return true;
     }
@@ -532,24 +541,27 @@ export class World implements GroundSampler {
         return undefined;
       });
       if (this.disposed) return;
+      // airport pavement first: roads on an apron or across a taxiway lie on it
+      const airport = buildAirportChunk(vc, this.elevation, this.frame, { terrainCellSize: cell, quality });
+      airport?.setNight?.(this.night);
       const roads = await buildRoadChunkAsync(vc, this.elevation, {
         terrainCellSize: cell,
         quality,
         leftHandTraffic: this.leftHandTraffic,
         neighbours: nbs,
         chainHints,
+        ground: airport ? (x, z, h) => airport.roadGround(x, z, h) : undefined,
         // one slice per frame: about half a frame of work, so a slow device does not take forever
         budgetMs: this.initialLoad ? 150 : Math.max(8, Math.min(80, this.frameMs * 0.5)),
       });
       if (this.disposed) {
         roads.dispose();
+        airport?.dispose();
         return;
       }
       await nextFrame();
       const water = buildWater(vc, this.elevation, { quality });
       await nextFrame();
-      const airport = buildAirportChunk(vc, this.elevation, this.frame, { terrainCellSize: cell, quality });
-      airport?.setNight?.(this.night);
       const terrain = await this.terrain.addChunk(
         tx,
         ty,

@@ -5,6 +5,7 @@ import { ElevationSource } from '../../data/elevation';
 import { findAirport } from '../../flight/airports';
 import { airportLayout, buildAirportChunk, refineStand, type AirportChunk } from './index';
 import { rectDistance, runwayGeo } from './runways';
+import { buildRoadChunk } from '../roads/index';
 
 // ── synthetic world at Bern-Belp: real runway from the dataset, analytic rolling DEM ──
 const BRN = findAirport('BRN')!;
@@ -134,6 +135,45 @@ describe('airport surfaces', () => {
     expect(maxStep).toBeLessThan(0.03);
     // beside the taxiway: not pavement
     expect(sampleWorld(tA.x + rw.rx * 150 + rw.ux * 40, tA.z + rw.rz * 150 + rw.uz * 40)).toBeNaN();
+  });
+
+  it('roadGround: a service road across a taxiway lies on the pavement, on the plain DEM away from it', () => {
+    // the road crosses the taxiway at its middle, parallel to the runway
+    const cx = tA.x + rw.rx * 150, cz = tA.z + rw.rz * 150;
+    const t = frame.tileAt(cx, cz, Z);
+    const c = chunk(t.x, t.y);
+    const vc = emptyChunk(t.x, t.y, [taxi]);
+    vc.roads.push({
+      id: 0, cls: 'service', subclass: '', brunnel: 'none', oneway: 0, ramp: false, layer: 0, surface: 'paved', name: '',
+      points: Float32Array.from([cx - rw.ux * 180, cz - rw.uz * 180, cx - rw.ux * 60, cz - rw.uz * 60, cx, cz, cx + rw.ux * 60, cz + rw.uz * 60, cx + rw.ux * 180, cz + rw.uz * 180]),
+    });
+    const on = buildRoadChunk(vc, es, { terrainCellSize: CELL, quality: 'medium', ground: (x, z, h) => c.roadGround(x, z, h) });
+    const off = buildRoadChunk(vc, es, { terrainCellSize: CELL, quality: 'medium' });
+    const r = makeGroundHit(), a = makeGroundHit();
+    let worstOn = 0, worstOff = 0, n = 0;
+    for (let d = -40; d <= 40; d += 0.5) {
+      const x = cx + rw.ux * d, z = cz + rw.uz * d;
+      if (!c.sample(x, z, a)) continue;
+      n++;
+      expect(on.sample(x, z, r)).toBe(true);
+      worstOn = Math.max(worstOn, Math.abs(r.height - a.height));
+      expect(off.sample(x, z, r)).toBe(true);
+      worstOff = Math.max(worstOff, Math.abs(r.height - a.height));
+    }
+    expect(n).toBeGreaterThan(15);
+    expect(worstOn).toBeLessThan(0.08); // on the pavement (a hair above it)
+    expect(worstOff).toBeGreaterThan(0.2); // … which the plain DEM is not: that was a step at every apron edge
+    // well away from the pavement nothing changes
+    for (const d of [-170, -120, 120, 170]) {
+      const x = cx + rw.ux * d, z = cz + rw.uz * d;
+      expect(c.sample(x, z, a)).toBe(false);
+      on.sample(x, z, r);
+      const h = r.height;
+      off.sample(x, z, r);
+      expect(Math.abs(h - r.height)).toBeLessThan(0.02);
+    }
+    on.dispose();
+    off.dispose();
   });
 
   it('deform: flush under pavement, raw far away, terrain never above pavement', () => {

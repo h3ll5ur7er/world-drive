@@ -215,6 +215,12 @@ export interface RoadBuildOpts {
    * every chunk a long structure passes through computes the same profile.
    */
   chainHints?: ChainHints;
+  /**
+   * Ground a road sees instead of the plain DEM: (x, z, smoothed DEM height) → ground height. Used for
+   * man-made ground the roads lie on (airport pavement, see AirportChunk.roadGround); a pure function
+   * of position, identity where there is nothing.
+   */
+  ground?: (x: number, z: number, h: number) => number;
 }
 
 /** Build the roads of one chunk synchronously (tests, harnesses). Same result as buildRoadChunkAsync. */
@@ -248,6 +254,7 @@ function* buildSteps(vc: VectorChunk, elevation: ElevationSource, opts: RoadBuil
   const roadWidth = yield* streetWidths(vc, nb, stitched);
   const hm = HF_MARGIN + ctx;
   const hf = new HeightField(elevation, b.minX - hm, b.minZ - hm, b.maxX + hm, b.maxZ + hm, SIGMA_PX);
+  hf.conform = opts.ground ?? null;
   yield 'heightField';
   const t1 = performance.now();
   const nopts = roadWidth ? { ...opts, roadWidth } : opts;

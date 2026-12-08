@@ -185,6 +185,9 @@ export interface PrismCollider {
   /** bottom / top world Y */
   y0: number;
   y1: number;
+  /** diagnostics: what it is ('parapet', 'tube', 'portal', 'railing', 'guard', …) and the road edge it belongs to */
+  kind?: string;
+  edge?: number;
 }
 
 /** Vertical cylinder obstacle (tree trunk, pole, cone, bollard). */

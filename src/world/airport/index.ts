@@ -27,6 +27,11 @@ export interface AirportChunk {
   sample(x: number, z: number, out: GroundHit, yHint?: number): boolean;
   /** Terrain deformation: flatten the ground under and around airport surfaces. Position-based, seamless across chunks. */
   deform(x: number, z: number, rawH: number): number;
+  /**
+   * Ground for a road at (x,z): on pavement the pavement itself (a road on an apron or across a taxiway
+   * lies on it, a hair above), around it the same blend back to `h` as the terrain; `h` elsewhere.
+   */
+  roadGround(x: number, z: number, h: number): number;
   dispose(): void;
   /** Optional extra: show the runway edge / threshold / end lights (night). Off by default. */
   setNight?(on: boolean): void;
@@ -40,6 +45,8 @@ export interface AirportChunk {
 
 /** terrain sits this far below the pavement under and at its edges */
 const TERRAIN_EPS = 0.03;
+/** a road ribbon on pavement lies this far above it (drawn on top; the pavement stays the driving surface) */
+const ROAD_ON_PAVEMENT = 0.03;
 /** fall-off widths (beyond the flush zone) back to the raw DEM: runways / everything else */
 const FALL_RUNWAY = 50;
 const FALL_OTHER = 20;
@@ -284,7 +291,9 @@ export function buildAirportChunk(
     return true;
   };
 
-  const deform = (x: number, z: number, raw: number): number => {
+  const deform = (x: number, z: number, raw: number): number => flatten(x, z, raw, -TERRAIN_EPS);
+  const roadGround = (x: number, z: number, h: number): number => flatten(x, z, h, ROAD_ON_PAVEMENT);
+  const flatten = (x: number, z: number, raw: number, off: number): number => {
     const k = cellOf(x, z);
     if (k < 0) return raw;
     let dR = Infinity, dO = Infinity;
@@ -318,7 +327,7 @@ export function buildAirportChunk(
     const wO = dO <= d0 ? 1 : 1 - smooth01((dO - d0) / FALL_OTHER);
     const w = wR > wO ? wR : wO;
     if (w <= 0) return raw;
-    const h = field.height(x, z) - TERRAIN_EPS;
+    const h = field.height(x, z) + off;
     if (raw !== raw) return h;
     return raw + (h - raw) * w;
   };
@@ -583,6 +592,7 @@ export function buildAirportChunk(
     stats,
     sample: (x, z, out) => sample(x, z, out),
     deform,
+    roadGround,
     heightAt: (x, z) => (x < fMinX + PROJ || x > fMaxX - PROJ || z < fMinZ + PROJ || z > fMaxZ - PROJ ? NaN : field.height(x, z)),
     setNight(on: boolean) {
       if (lights) lights.visible = on;

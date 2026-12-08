@@ -20,6 +20,11 @@ export class HeightField {
   private readonly nz: number;
   private readonly pxPerMerc: number;
   private readonly es: ElevationSource;
+  /**
+   * Optional correction of the ground a road sees, applied to every lookup: (x, z, smoothed DEM) → ground.
+   * Must itself be a pure function of position (airport pavement: a road on an apron lies on the apron).
+   */
+  conform: ((x: number, z: number, h: number) => number) | null = null;
 
   constructor(es: ElevationSource, minX: number, minZ: number, maxX: number, maxZ: number, sigmaPx: number) {
     this.es = es;
@@ -119,7 +124,8 @@ export class HeightField {
     const i = Math.floor(fx), j = Math.floor(fz);
     const u = fx - i, v = fz - j;
     const d = this.data, o = j * this.nx + i;
-    return (d[o] * (1 - u) + d[o + 1] * u) * (1 - v) + (d[o + this.nx] * (1 - u) + d[o + this.nx + 1] * u) * v;
+    const h = (d[o] * (1 - u) + d[o + 1] * u) * (1 - v) + (d[o + this.nx] * (1 - u) + d[o + this.nx + 1] * u) * v;
+    return this.conform ? this.conform(x, z, h) : h;
   }
 }
 
