@@ -41,6 +41,8 @@ const LID_UNDER_WATER = 2.6;
 const SEP = 2.2;
 /** sample(): surfaces up to this far above yHint count as the one the wheel is on (kerbs, ramps) */
 const CLIMB = 0.6;
+/** sample(): a surface at most this far below yHint is the one the wheel is on (kept over one it would have to climb) */
+const AT_WHEEL = 0.2;
 /** share of the analytic sag / bend slack kept on the terrain lattice (the exact check catches the rest) */
 const LATTICE_SLACK = 0;
 /** fill above the DEM tolerated next to a ribbon before the shoulder starts to fall away */
@@ -312,10 +314,12 @@ export class RoadQueries {
     //    a kerb it climbs); only if there is none, the lowest surface within reach (lim).
     const hh = this.gH;
     const reach = lim - 1.5 + CLIMB;
-    // (a surface at most at the hint, i.e. at the wheel, is kept over one it would have to climb
+    // (a surface just at the hint, i.e. at the wheel, is kept over one it would have to climb
     //  onto: at a fork where a ramp rises over a tunnel or a lower branch, the wheel stays on its
-    //  own branch instead of following the rising one)
-    const atHint = lim - 1.5;
+    //  own branch instead of following the rising one. "At the wheel" = at most AT_WHEEL below the
+    //  hint: a road further down is another level — a wheel on a bridge deck never takes the road
+    //  under the bridge for its own.)
+    const atHint = lim - 1.5, inLo = atHint - AT_WHEEL;
     let top = -Infinity, lowest = Infinity, topCar = -Infinity, lowCar = Infinity, topIn = -Infinity, topCarIn = -Infinity;
     for (let j = 0; j < m; j++) {
       const it = gI[j];
@@ -323,20 +327,33 @@ export class RoadQueries {
       hh[j] = h;
       if (h !== h || h > lim) continue;
       if (h <= reach && h > top) top = h;
-      if (h <= atHint && h > topIn) topIn = h;
+      if (h <= atHint && h > inLo && h > topIn) topIn = h;
       if (h < lowest) lowest = h;
       if (it < nSeg) {
         const st = edges[sEdge[it]].style;
         if (st.kind === 'road' && st.drivable) {
           if (h <= reach && h > topCar) topCar = h;
-          if (h <= atHint && h > topCarIn) topCarIn = h;
+          if (h <= atHint && h > inLo && h > topCarIn) topCarIn = h;
           if (h < lowCar) lowCar = h;
         }
       }
     }
-    if (lim < Infinity) {
-      if (topIn > -Infinity && top > topIn + LEVEL) top = topIn;
-      if (topCarIn > -Infinity && topCar > topCarIn + LEVEL) topCar = topCarIn;
+    if (lim < Infinity && (top > topIn + LEVEL || topCar > topCarIn + LEVEL)) {
+      // the level of the surface at the wheel: everything connected to it within LEVEL
+      const capT = topIn > -Infinity && top > topIn + LEVEL ? topIn + LEVEL : Infinity;
+      const capC = topCarIn > -Infinity && topCar > topCarIn + LEVEL ? topCarIn + LEVEL : Infinity;
+      if (capT < Infinity) top = topIn;
+      if (capC < Infinity) topCar = topCarIn;
+      if (capT < Infinity || capC < Infinity)
+        for (let j = 0; j < m; j++) {
+          const h = hh[j];
+          if (h !== h) continue;
+          if (h <= capT && h > top) top = h;
+          if (h <= capC && h > topCar) {
+            const it = gI[j];
+            if (it < nSeg) { const st = edges[sEdge[it]].style; if (st.kind === 'road' && st.drivable) topCar = h; }
+          }
+        }
     }
     if (top === -Infinity) top = lowest;
     // on a carriageway the car road is the surface: paths / rail / fills less than a separate

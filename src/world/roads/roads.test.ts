@@ -163,6 +163,10 @@ describe('roads', () => {
     expect(Math.abs(low.height - road)).toBeLessThan(0.5); // the road below is not dipped
     expect(low.onRoad).toBe(true);
     expect(top.height - low.height).toBeGreaterThan(2.5); // ≥ 2.6 m required under a footbridge
+    // someone on the deck (hint a little below its surface) is not handed the road underneath
+    const on = makeGroundHit();
+    expect(A.sample(bx, bz, on, top.height - 0.4)).toBe(true);
+    expect(Math.abs(on.height - top.height)).toBeLessThan(0.01);
     // approaches are untouched: the path just outside the bridge follows the DEM
     const ax = curve[16] - 25, az = curve[17] - 2.5, ah = makeGroundHit();
     expect(A.sample(ax, az, ah)).toBe(true);
@@ -231,6 +235,16 @@ describe('roads', () => {
     const above = top.height;
     expect(C.sample(cx, cz, low, above - 2.0)).toBe(true);
     expect(above - low.height).toBeGreaterThan(2.2); // minimal in-span dip below the crossing road
+    // a wheel on the road above (the vehicle's hint: its last ground − 0.4) stays on it: the tunnel
+    // floor below is another level, never "the surface at the wheel"
+    for (const dx of [-3, 0, 3]) {
+      const w = makeGroundHit();
+      expect(C.sample(cx + dx, cz + 1, top)).toBe(true);
+      expect(C.sample(cx + dx, cz + 1, w, top.height - 0.4)).toBe(true);
+      expect(Math.abs(w.height - top.height)).toBeLessThan(0.01);
+      expect(C.sample(cx + dx, cz + 1, w, top.height)).toBe(true);
+      expect(Math.abs(w.height - top.height)).toBeLessThan(0.01);
+    }
     // terrain right next to the tunnel road (between the crossing road and the portals) is carved down
     const x = cx + 20, z = cz + 2;
     const t = C.deform(x, z, es.sampleRaw(x, z));
