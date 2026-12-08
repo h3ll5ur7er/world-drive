@@ -178,6 +178,15 @@ Elevation tiles are decoded by the game's own lossless-WebP decoder
 with fingerprinting protection (Brave, Safari, Firefox) add ±1 noise to canvas
 read-backs, which in a height-encoded tile becomes ±256 m spikes.
 
+Where no detailed elevation model is published (much of Asia, Africa and Latin
+America), the tiles end at the global 30 m surface model, which includes roofs
+and tree tops. There the game makes its own ground from it
+(`src/data/elevation.ts`): single buildings are filtered out, districts the
+map knows to be high-rises are lowered to the level around them
+(`src/data/builtUp.ts`), and streets are kept from climbing what is left
+(`gradeLimit()` in `src/world/roads/network.ts`). It is a reconstruction, not
+a survey: expect a few metres of error in such cities.
+
 ## Data sources and attribution
 
 | Data | Source | Licence / terms |
