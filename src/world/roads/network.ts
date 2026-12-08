@@ -1242,7 +1242,13 @@ export class RoadNet {
       if (!(f.h === f.h)) return;
       if (!f.pin) {
         const nid = nearNode(f.x, f.z, 0.5, false);
-        if (nid >= 0) { anchorH.set(nid, f.h); vid.set(k, nid); }
+        if (nid >= 0) {
+          // (an end whose street was lowered off a roof of the surface model, gradeLimit(), comes down with it)
+          const own = anchorH.get(nid);
+          const low = this.nodeDrop !== null && this.nodeDrop[nid] < -0.05;
+          anchorH.set(nid, low ? Math.min(f.h, own ?? f.h + this.nodeDrop![nid]) : f.h);
+          vid.set(k, nid);
+        }
         return;
       }
       let be = -1, bs = 0, bd = 1;

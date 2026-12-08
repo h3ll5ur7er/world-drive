@@ -40,13 +40,18 @@ const line = (x0: number, z0: number, x1: number, z1: number, step = 10): Float3
   return Float32Array.from(p);
 };
 
-function makeChunk(): VectorChunk {
-  const road = (id: number, cls: RoadFeature['cls'], points: Float32Array): RoadFeature =>
-    ({ id, cls, subclass: '', brunnel: 'none', oneway: 0, ramp: false, layer: 0, surface: 'paved', name: '', points });
+/** x of the two ends of the bridge in the second scene: one on the lump, one beyond it */
+const BR0 = cx + 20, BR1 = cx + 90;
+
+function makeChunk(bridge = false): VectorChunk {
+  const road = (id: number, cls: RoadFeature['cls'], points: Float32Array, brunnel: RoadFeature['brunnel'] = 'none'): RoadFeature =>
+    ({ id, cls, subclass: '', brunnel, oneway: 0, ramp: false, layer: brunnel === 'bridge' ? 1 : 0, surface: 'paved', name: '', points });
   const roads = [
     // the street, west → east through the lump; a side street leaving it at the lump; a footpath joining there too
     road(0, 'secondary', line(cx - 400, cz, cx, cz)),
-    road(1, 'secondary', line(cx, cz, cx + 400, cz)),
+    ...(bridge
+      ? [road(1, 'secondary', line(cx, cz, BR0, cz)), road(4, 'secondary', line(BR0, cz, BR1, cz), 'bridge'), road(5, 'secondary', line(BR1, cz, cx + 400, cz))]
+      : [road(1, 'secondary', line(cx, cz, cx + 400, cz))]),
     road(2, 'minor', line(cx, cz, cx, cz + 300)),
     road(3, 'path', line(cx, cz, cx - 120, cz - 160)),
   ];
@@ -54,8 +59,12 @@ function makeChunk(): VectorChunk {
 }
 
 const cell = (b.maxX - b.minX) / 256;
-const build = (from: number | undefined): RoadChunk =>
-  buildRoadChunk(makeChunk(), makeElevation(from), { terrainCellSize: cell, quality: 'medium' });
+const build = (from: number | undefined, bridge = false): RoadChunk =>
+  buildRoadChunk(makeChunk(bridge), makeElevation(from), {
+    terrainCellSize: cell, quality: 'medium',
+    // (the ends of the bridge as the structure tracer reports them: the elevation data at the end, roof and all)
+    chainHints: bridge ? { fixed: [BR0, BR1].map((x) => ({ x, z: cz, h: demH(x, cz), pin: false })), ends: [] } : undefined,
+  });
 
 /** road heights along a line, every metre */
 function profile(rc: RoadChunk, x0: number, z0: number, x1: number, z1: number): number[] {
@@ -106,6 +115,18 @@ describe('roads on a coarse surface model', () => {
     // the terrain under the street is cut down to it (roads deform the terrain as everywhere)
     const raw = demH(cx + 3, cz);
     expect(coarse.deform(cx + 3, cz, raw)).toBeLessThan(GROUND + 13);
+  });
+
+  it('a bridge starting on the lump starts where the lowered street is', () => {
+    const rc = build(12, true);
+    expect(demH(BR0, cz)).toBeGreaterThan(GROUND + LUMP - 3);
+    const p = profile(rc, cx - 380, cz, cx + 380, cz);
+    // the whole street, deck included, stays off the roof (the deck end: 25 % up from the far end, 70 m away),
+    // and there is no step where street and deck meet
+    expect(Math.max(...p)).toBeLessThan(GROUND + 19);
+    let step = 0;
+    for (let i = 1; i < p.length; i++) step = Math.max(step, Math.abs(p[i] - p[i - 1]));
+    expect(step).toBeLessThan(0.5);
   });
 
   it('real terrain data is left alone: the same hill in native data is climbed', () => {
